@@ -4,7 +4,7 @@
 
 [当前建设与运行状态](docs/implementation-status.md) · [机器状态](logs/project-current-state.json) · [本机运行首页](reports/index.html) · [本机交易看板](reports/forward_current/index.html)
 
-公开 Git 仓库提供采集、策略、执行、账本、业务调度、本机首页/交易看板和菜单栏显示的核心程序。独立云端发布层 `src/china_stock_sim/publishing/`、其配置及模板、Web 部署目录、上传启动器和专用测试只保留本机，不随 Git 分发。公开克隆无需这些附加文件即可使用核心功能；本机现有三任务继续保留。数据、日志、生成页和真实部署信息也不提交，上述本机链接仅在已有运行环境有效。实际云端地址查本机 `logs/project-current-state.json` 的 `production_runtime.cloud_url`；本机运维说明 `deploy/web/README.txt` 同样不由 Git 提供。
+公开 Git 仓库提供采集、策略、执行、账本、业务调度、本机首页/交易看板和菜单栏显示的核心程序。独立云端发布层 `src/china_stock_sim/publishing/`、其配置及模板、Web 部署目录、上传启动器和专用测试只保留本机，不随 Git 分发。公开克隆无需这些附加文件即可使用核心功能；本机现有三任务继续保留。数据、日志、生成页和真实部署信息也不提交，上述本机链接仅在已有运行环境有效。实际发布目标查本机 `configs/publishing.toml`；本机运维说明 `deploy/web/README.txt` 同样不由 Git 提供。
 
 新会话先读当前状态，再读[总架构](docs/architecture.txt)及相关分层附件。方案、程序和配置只维护一套现行内容；[建设决策与验收索引](docs/architecture-change-log.md)及封口记录保留发生时事实，不作为另一套运行版本。数据用途就绪、计划冻结、实际成交和最终日结是不同状态，不能互相替代。
 
@@ -191,7 +191,7 @@ BaoStock提供日历/证券/行情及权益线索，腾讯提供备用价格与�
 ```
 `workflow-inspect`、`scheduler-status`只读；`workflow-run`即使不带`--download`也可能记账、规划和备份，只是不新增网络采集。自动入口额外带`--scheduled`并遵守enabled和避让。`scheduler-install`/`scheduler-uninstall`显式管理业务任务；`scheduler-render --output deploy/launchd/文件.plist`只写预览，不安装。
 
-默认每轮最多20个交易日、3600秒阶段预算；已开始的原子步骤按既有边界完成，不强杀。冷却、Retry-After、模型首次硬截止保持；单户失败隔离，报告/备份按修订去重。恢复按真实日历及旧到新待办推进，不提供历史规划入口。迟到现金权益或历史价格更正可触发必要重述，纯引用/编号/覆盖变化不制造新账单；保留原成交和证据。完整顺序见[流程方案](docs/workflow-design.txt)。
+默认每轮最多20个交易日、3600秒阶段预算；已有备份的完整校验按预算值最多120秒的协作软片段续办，未完成返回等待，不重复创建备份。单个已开始的有界原件检查及原子步骤按既有边界完成，不强杀。冷却、Retry-After、模型首次硬截止保持；单户失败隔离，报告/备份按修订去重。恢复按真实日历及旧到新待办推进，不提供历史规划入口。迟到现金权益或历史价格更正可触发必要重述，纯引用/编号/覆盖变化不制造新账单；保留原成交和证据。完整顺序见[流程方案](docs/workflow-design.txt)。
 
 ## 独立账本与执行命令
 ```sh
@@ -203,7 +203,7 @@ BaoStock提供日历/证券/行情及权益线索，腾讯提供备用价格与�
 ```
 程序新建schema4、同一21表账本，普通查询不迁移、不采集、不调用模型。`ledger-apply`接受完整JSON、操作ID和期望修订，不替策略生成交易。`ledger-migrate`保留源1/2兼容；源3须按隔离compact/受控切换流程处理，不重新初始化政策。
 
-`ledger-backup --label LABEL`的LABEL只允许daily/manual/migration；备份数据库、递归引用及自身非密钥规则配置，不含.env。`ledger-restore --backup-id ID --target-root EMPTY_DIR`只恢复到新的空隔离目录，不用今天配置补缺；市场索引有独立恢复边界。连续不完整备份不能挤掉最后完整备份。
+`ledger-backup --label LABEL`的LABEL只允许daily/manual/migration；备份数据库、递归引用及自身非密钥规则配置，不含.env。`ledger-restore --backup-id ID --target-root EMPTY_DIR`只恢复到新的空隔离目录，不用今天配置补缺；市场索引有独立恢复边界。连续不完整备份不能挤掉最后完整备份。完整只读核验与显式持久续办分离；分段证明、严格重绑定及完整性边界见[备份校验方案](docs/backup-verification-design.txt)。
 
 税务起点与权益身份通过`ledger-apply --action resolve_tax_holding_rule/resolve_event_identity`明确维护；`configs/tax_holding_rules.toml`默认空规则，缺依据保持UNKNOWN/RULE_PENDING。执行层纯查询为：
 
@@ -305,5 +305,6 @@ BaoStock提供日历/证券/行情及权益线索，腾讯提供备用价格与�
 | 金融与策略契约 | [账本](docs/ledger-design.txt)、[执行](docs/execution-design.txt)、[策略](docs/strategy-design.txt)、[模型](docs/model-layer.md) |
 | 流程、展示与发布 | [工作流](docs/workflow-design.txt)、[界面](docs/interface-design.txt)、[发布时点](docs/publishing-schedule-design.txt)、[关机就绪](docs/evening-readiness-design.txt) |
 | 存储、记录与维护 | [目录](docs/data-layout.md)、[运行观测](docs/runtime-observability-design.txt)、[存储治理](docs/storage-runtime-governance-design.txt) |
+| 调度性能与备份完整性 | [市场读取、策略与结算性能](docs/strategy-performance-design.txt)、[备份证明与分片核验](docs/backup-verification-design.txt) |
 | 已发生建设决策及验收入口 | [调整记录](docs/architecture-change-log.md) |
 | 配置与部署 | [默认配置](configs/default.toml)、[数据配置](configs/preparation.toml)、[模型配置](configs/models.toml)、[凭据模板](.env.example)、[launchd](deploy/launchd/README.txt)；Web运维说明`deploy/web/README.txt`仅本机留存，不随Git分发 |

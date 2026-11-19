@@ -289,7 +289,7 @@ class TradingMixin:
                 if order.get('result_hash') == result_hash:
                     return {'state': 'ALREADY_APPLIED', 'order_id': order['order_id']}
                 raise LedgerError('CONFLICT', '订单已终结，矛盾结果须显式更正')
-            verify_plan_decision(self.root, plan, market=self.market, materialize=False)
+            verify_plan_decision(self.root, plan, market=self.market, projection='freeze')
             result_id = identifier(payload['result_id'], '结果ID')
             computed = aware_time(payload.get('computed_at', tx.now))
             if computed > self._now() or computed < aware_time(plan['frozen_at']):
@@ -352,7 +352,7 @@ class TradingMixin:
                     raise LedgerError('INVALID_INPUT', '结果缺少或不匹配冻结政策摘要', field=key)
             if payload.get('execution_model') != plan['rule_policy']['model']:
                 raise LedgerError('INVALID_INPUT', '执行模型与冻结规则不符')
-            guard = assert_execution_guards(self, tx, plan, order,
+            guard = assert_execution_guards(self, tx, plan, order, _resolved_in_tx=True,
                 expense_fen=-calculated['net_cash_fen'] if order['side'] == 'BUY' else None)
             fill = {**saved_result, **calculated, 'commit_guard_hash': guard['view_hash'], 'fill_id': order['order_id'], 'result_id': result_id,
                     'effective_date': target, 'processed_at': tx.now, 'lot_allocations': [],

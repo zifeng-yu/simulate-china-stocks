@@ -353,3 +353,5 @@ verify_plan_decision仅显式projection='freeze'返回freeze_binding窄结构：
 freeze_plan事务外的幂等重放检查及事务内再次核验均保留。权威PROPOSED/FROZEN索引须先完整验证；仅已核compact提案可按原core/ref和提案摘要匹配，旧完整提案兼容。当前政策/实现身份、sequence/revision、账户快照和实际资金/持仓/税/预留、父任务窗口/政策衔接/剩余量、09:00截止及执行资格均继续检查，静态投影不得授权动态交易。唯一性能方案见docs/strategy-performance-design.txt第四章WP02—WP04；实际验证、性能与采用范围见logs/workflow-performance-2026-11-10-final-acceptance.json。
 撮合、限价、费用/税、SELL→税→BUY、T+1及原单截止规则全部保持。新见证以frozen_plan_binding绑定原plan_id/hash/account/target/document，当前守卫与订单经济投影参与view_hash；旧last_attempt/result中的历史完整view不递归复制。账本提交仍核对见证、账户修订和当前资源；验证后的见证以CAS保存，展示使用result_summary/order_projection。WAITING_DATA同一语义输入复跑不制造层层嵌套，输入或实现变化才重新处理；真实缺数据不能改作未成交或成功。
 plans数据库是有界header，执行通过统一resolve_plan显式取回完整冻结合同、原资源及规则，任何索引/原件损坏均先拒绝且不产生金融变动。旧完整计划和旧view兼容；历史巨型行保存原始字节引用而不是删证据。日结引用当时订单/成交摘要及snapshot，后续订单状态变化不能反写旧账单。完整审计和旧结果原件仍能按引用还原；正常显示不展开全部历史。实现、隔离迁移与真实恢复分别验收，参见docs/storage-runtime-governance-design.txt及当前状态入口。
+
+执行已冻结计划时，先核验计划原件和冻结决策绑定，再读取当前订单、资金、持仓和预留。每次提交后重新撮合，处理下一账户前释放本户结果；详细审计查询仍可读取完整决策。 实施与验证见 docs/strategy-performance-design.txt 第六章。

@@ -123,6 +123,10 @@ def build_execution_view(service, tx, plan_id):
     plan = resolve_plan(service.root, tx.get("plans", identifier(plan_id, "计划ID")))
     if not plan:
         raise LedgerError("INVALID_INPUT", "冻结计划不存在", plan_id=plan_id)
+    return _execution_view_for_plan(service, tx, plan, plan_id)
+
+
+def _execution_view_for_plan(service, tx, plan, plan_id):
     issues = []
     snapshot, original = plan.get("account_snapshot"), plan.get("original_resources")
     if not isinstance(snapshot, dict) or account_input_hash(snapshot) != plan.get("account_snapshot_hash"):
@@ -259,9 +263,12 @@ def build_execution_view(service, tx, plan_id):
     return view
 
 
-def assert_execution_guards(service, tx, plan, order, *, expense_fen=None):
+def assert_execution_guards(service, tx, plan, order, *, expense_fen=None, _resolved_in_tx=False):
     """Recheck inside the same transaction that will create the fill."""
-    view = build_execution_view(service, tx, plan["plan_id"])
+    # The caller resolved this plan in this write transaction. Read all
+    # mutable guards again and retain the identical full view hash.
+    view = (_execution_view_for_plan(service, tx, plan, plan["plan_id"]) if _resolved_in_tx
+            else build_execution_view(service, tx, plan["plan_id"]))
     row = next(r for r in view["orders"] if r["order_id"] == order["order_id"])
     if row["issues"]:
         raise LedgerError("WAITING_DATA", "原订单资源或前序阶段待核", issues=row["issues"])

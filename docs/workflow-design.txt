@@ -81,10 +81,12 @@ runtime-history [--date --task workflow/homepage/upload --invocation-id --run-id
 
 八、预算、报告与备份
 
+备份证明/重绑定及已有备份的分段校验统一遵守docs/backup-verification-design.txt（BP01—BP12）。片段预算耗尽即使整轮仍有余额也明确为待续/预算耗尽；budget_exhausted汇总任一工作预算，run_budget_exhausted单独标明整轮时间/交易日预算，片段原因明确BACKUP_VERIFICATION_BUDGET_EXHAUSTED；不把等待写成备份创建失败。新建备份仍沿原一致快照和原子创建边界，共用流式闭包扫描降低内存。
+
 max_run_seconds=3600是每轮60分钟软工作预算，不是运行到第3600秒强杀进程的定时器。新阶段以及权益处理、执行、日结等关键子步骤入口先检查剩余预算；执行在首次撮合前、每批账务提交前和提交后再次撮合前检查。采集传remaining与max_active_collection_seconds中的较小预算，已开始的模型调用仍按既有硬总截止收束。已开始的原子账本提交、页面发布或备份不被中途强杀，已成功提交的财务事实不因预算耗尽回滚或重做；单个已开始步骤可以越过软截止。耗尽后停止开启后续工作及报告/备份重核验，保存RUN_BUDGET_EXHAUSTED和待续状态，以轻量状态收尾，下一次调度按原冷却与权威业务状态继续。预算耗尽仍有待办时不能报告整体成功；max_sessions和时间预算都不能让流程跳过旧账。
 日结后先渲染今日账，即使随后LLM失败也应有账页；策略封存或确定失败后，再读取最新快照渲染计划/预留/原因。正常无变化tick比较report_revision和last_rendered_revision，不重复发布。renderer返回每账户实际捕获的rendered revision，成功后才record_step_result(report,SUCCEEDED,rendered_revision)确认；不能把渲染期间更晚的修订一并确认。发布确认自身不增report_revision。
 页面/CSV/审计写失败不回滚财务、不重做交易、不重问模型；保留最后完整页面及失败原因，重启仅补报告。部分账户审计损坏按已有AUDIT_UNAVAILABLE投影，不能伪造完整审计或清空其他账户。
-日常备份调用LedgerService.backup(label=daily)，按完成日+账务/报告修订指纹去重。只有manifest.COMPLETE记成功；复用前仍须调用只读verify_backup(backup_id)核验备份文件、摘要与归档配置/证据，已删或损坏不能因journal旧COMPLETE永久跳过，应重新备份；PARTIAL/失败留待重试并遵守冷却，不每15分钟制造无变化备份，不挤掉最后完整备份。同一事实的已APPLIED资格不因下一tick的cutoff改变重新登记、增财务/报表修订；真实来源条款或解释变化仍交账本校验并保留冲突。沿用最近30份完整成功日备份、迁移备份及递归证据/备份自身非密钥配置规则；不归档.env，不自动恢复覆盖生产库。
+日常备份调用LedgerService.backup(label=daily)，按完成日+账务/报告修订指纹去重。只有manifest.COMPLETE记成功；复用前调用显式verify_backup_step(backup_id,budget_seconds=min(remaining,120))核验备份文件、摘要与归档配置/证据；进度仅写派生验证目录。WAITING及片段预算耗尽保留原COMPLETE创建任务和backup_id，记录独立校验等待，下轮续办，不能创建替代备份。只有完整核验明确PARTIAL/INTEGRITY_ERROR才沿原规则重建；已删或损坏不能因journal旧COMPLETE永久跳过。普通verify_backup仍完整只读，恢复只接受完成终态；PARTIAL/失败留待重试并遵守冷却，不每15分钟制造无变化备份，不挤掉最后完整备份。同一事实的已APPLIED资格不因下一tick的cutoff改变重新登记、增财务/报表修订；真实来源条款或解释变化仍交账本校验并保留冲突。沿用最近30份完整成功日备份、迁移备份及递归证据/备份自身非密钥配置规则；不归档.env，不自动恢复覆盖生产库。
 备份可观察性扩展（RH11，程序和自动化验证完成）：进入账本快照/归档完整性预检前即记录备份预检RUNNING，成功核验后才记录复用/创建结果。长预检不是上一策略仍在计算，也不能因最后计划步骤COMPLETE把总run显示完成。独立首页采样不执行此完整校验，只读实际阶段；不改变备份完整性要求或金融去重规则。
 
 九、macOS自动调度与部署
@@ -197,3 +199,5 @@ CW07 必要验证一次：三plist无StartInterval、时间覆盖去重、next_c
 CW08 原位同步流程、发布、架构、界面与部署说明、README和两个当前入口，保存方案复核、测试、安装及逐项验收发生时回执。命令1/命令2及既有数据不变，无须重新下载；不复制一套旧方案或运行程序。历史封口记录保留原事实，不回写。
 
 历史实施、测试、安装及云端部署的发生时事实统一见 docs/architecture-change-log.md 的日期化证据索引；本附件只定义当前契约，不重复维护历史运行快照。
+
+备份校验因分片预算进入 WAITING 时，续办步骤单独持久化。备份阶段及续办步骤写 journal 时将两个分片耗时转为精确十进制表示。日终结算逐户消费完成状态，市场数据更新按请求标识读取重试记录。 实施与验证见 docs/strategy-performance-design.txt 第六章。

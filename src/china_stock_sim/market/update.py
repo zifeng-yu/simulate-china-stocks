@@ -236,7 +236,7 @@ class MarketUpdater:
         identity = {"source": source, "adapter": getattr(self.providers.get(source), "adapter_version", "1"),
                     "query": query, "params": params}
         key = digest(identity)
-        previous = self.repository.states("requests").get(key, {})
+        previous = self.repository.request_state(key)
         retry_failures = _retry_failures(previous, self.repository, self.providers.get(source))
         if key in self.seen:
             return self.seen[key]
@@ -413,11 +413,11 @@ class MarketUpdater:
     def _securities(self, as_of):
         from china_stock_sim.market.universe import normalize_securities
 
-        existing = self.repository.select("security", cutoff=self.clock(), verify=False)
+        latest, references = self.repository.security_freshness(self.clock())
         today = self.clock().date().isoformat()
-        if existing and max(row["fetched_at"][:10] for row in existing) >= today and not self.refresh:
+        if latest is not None and latest >= today and not self.refresh:
             try:
-                for reference in {row["raw_ref"] for row in existing}:
+                for reference in references:
                     self.repository.validate_raw(reference)
                 return
             except CorruptData:

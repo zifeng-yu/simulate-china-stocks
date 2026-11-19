@@ -51,12 +51,13 @@ def test_phase_starts_before_expensive_backup_snapshot_and_verification(settings
         assert account == 'a:含冒号'
         calls.append('revision')
         return {'account_revision': 1, 'report_revision': 2}
-    def verify(backup):
+    def verify(backup, *, budget_seconds):
         assert phases(app)[-1]['state'] == 'RUNNING'
         assert calls == ['revision'] and backup == 'existing'
+        assert 0 < budget_seconds <= 60
         calls.append('verify')
         return {'state': 'READY'}
-    app.ledger = SimpleNamespace(revision_state=snapshot, verify_backup=verify,
+    app.ledger = SimpleNamespace(revision_state=snapshot, verify_backup_step=verify,
         report_snapshot=lambda *a: pytest.fail('backup preflight expanded full report'))
     app.journal.get_task = lambda key: {'state': 'COMPLETE', 'result': {'backup_id': 'existing'}}
     assert app._backup('2026-10-30')['state'] == 'SKIPPED'

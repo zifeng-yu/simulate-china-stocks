@@ -85,10 +85,23 @@ def verify_decision_record(root, row, *, materialize=True):
             return deepcopy(resolve_decision_index(root, row) if materialize else row)
         row = resolve_decision_index(root, row)
         body, _ = read_business_document(root, row['document'])
-        body = resolve_decision_index(root, body)
-        for key, value in body.items():
-            if key not in {'recorded_at', 'action'} and canonical(row.get(key)) != canonical(value):
+        marker = stored.get('proposal')
+        # resolve_decision_index just authenticated this exact marker and
+        # its two inputs. A different archive representation takes the full path.
+        shared_proposal = (isinstance(marker, dict)
+            and marker.get('storage_format') == 'decision-core-proposal-v1'
+            and all(key in body and canonical(body[key]) == canonical(stored[key])
+                    for key in ('proposal', 'decision_core', 'decision_ref')))
+        if not shared_proposal:
+            body = resolve_decision_index(root, body)
+        for key in body:
+            if key in {'recorded_at', 'action'} or (shared_proposal and key == 'proposal'):
+                continue
+            if canonical(row.get(key)) != canonical(body[key]):
                 raise ValueError('index mismatch')
+        del body
+        if not materialize:
+            row = stored
         references = {row['document']['path']: {row['document']['content_hash']}}
         for sequence, item in enumerate(row['history'], 1):
             historical, _ = read_business_document(root, item['document'])
@@ -100,7 +113,7 @@ def verify_decision_record(root, row, *, materialize=True):
                     or historical['recorded_at'] != item['recorded_at']):
                 raise ValueError('history mismatch')
             references.setdefault(item['document']['path'], set()).add(item['document']['content_hash'])
-        closure = document_closure(root, references)
+        closure = document_closure(root, references, retain_bodies=())
         if row['decision_id'] != decision_identity(row['account_id'], row['target_session']):
             raise ValueError('identity mismatch')
         if (row['id'] != row['decision_id'] or len(row['history']) != row['sequence']
@@ -155,6 +168,15 @@ class StrategyDecisionsMixin:
 
         with verification_scope(self.root, persist=False):
             return self._read(account_id, read)
+
+    def get_strategy_decision_binding(self, account_id, *, decision_id):
+        def read(tx):
+            record = verify_decision_record(self.root, tx.get('strategy_decisions', decision_id),
+                                            materialize=False)
+            if record is None:
+                return None
+            return {k: record[k] for k in ('state', 'plan_id', 'decision_ref')}
+        return self._read(account_id, read)
 
     def get_strategy_decision(self, account_id, *, decision_id=None, target_session=None):
         if (decision_id is None) == (target_session is None):

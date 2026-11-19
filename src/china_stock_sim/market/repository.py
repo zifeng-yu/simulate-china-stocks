@@ -323,6 +323,27 @@ class MarketRepository:
             result.append(self._decode(row, verify=verify, verified=verified))
         return sorted(result, key=lambda row: (row["code"], row["session"], row["id"]))
 
+    def security_freshness(self, cutoff):
+        """Verify latest visible security facts, retaining only the update summary."""
+        upper = aware_time(cutoff).astimezone(ZoneInfo("UTC")).isoformat()
+        seen, references = set(), set()
+        latest = None
+        with self.connection() as connection:
+            if connection is not None:
+                rows = connection.execute(
+                    "SELECT * FROM observations WHERE kind='security' AND available_at<=? "
+                    "ORDER BY available_at DESC,rowid DESC", (upper,))
+                for row in rows:
+                    if row["record_key"] in seen:
+                        continue
+                    seen.add(row["record_key"])
+                    fact = self._decode(row, verify=False)
+                    fetched = fact["fetched_at"][:10]
+                    if latest is None or fetched > latest:
+                        latest = fetched
+                    references.add(fact["raw_ref"])
+        return latest, references
+
     def by_ids(self, identities: list[str]) -> list[dict]:
         with self.connection() as connection:
             if connection is None and identities:
@@ -354,6 +375,16 @@ class MarketRepository:
                 error_code=detail.get('category') or detail.get('pause_reason'),
                 **{key: detail[key] for key in ('attempts', 'retry_failures', 'started_at',
                     'finished_at', 'next_retry_at', 'server_retry_at') if key in detail})
+
+    def request_state(self, identity):
+        """Read one request inside the updater's already validated writer session."""
+        with self.connection() as connection:
+            if connection is not None:
+                row = connection.execute(
+                    "SELECT detail FROM requests WHERE request_id=?", (identity,)).fetchone()
+                if row is not None:
+                    return json.loads(row[0])
+        return {}
 
     def states(self, table: str) -> dict:
         if table not in {"requests", "jobs"}:

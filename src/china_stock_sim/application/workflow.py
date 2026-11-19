@@ -29,6 +29,7 @@ from china_stock_sim.scheduler.workspace import writer_lock
 
 SUCCESS = {'APPLIED', 'ALREADY_APPLIED', 'COMPLETE', 'READY', 'FROZEN', 'SKIPPED', 'UNCHANGED'}
 STRATEGY_KEYS = {'S1': 's1', 'S1-LT': 's1_lt', 'LLM-Daily': 'llm'}
+BACKUP_VERIFICATION_SLICE_SECONDS = 120
 
 
 def compact(value):
@@ -37,7 +38,8 @@ def compact(value):
             'plan_id', 'session', 'target_session', 'account_id', 'backup_id', 'manifest',
             'requests_this_run', 'next_retry_at', 'changed', 'exception_type', 'published',
             'accounting_status', 'valuation_status', 'budget_exhausted', 'cooldown'}
-    keys.update({'failure_fingerprint', 'deterministic_failure', 'validation_metrics'})
+    keys.update({'failure_fingerprint', 'deterministic_failure', 'validation_metrics',
+                 'verification_phase', 'verification_progress', 'run_budget_exhausted'})
     if not isinstance(value, dict):
         return {'state': 'FAILED', 'reason': 'INVALID_STEP_RESULT'}
     return {k: v for k, v in value.items() if k in keys}
@@ -417,10 +419,25 @@ class WorkflowApplication:
         if previous and previous['state'] == 'COMPLETE':
             if self._remaining() <= 0:
                 return self._step(key, lambda: None)
-            prior_verification = stage('backup.verify', lambda: self.ledger.verify_backup(
-                previous['result'].get('backup_id')), run_id=self.run_id, session=day)
+            backup_id = previous['result'].get('backup_id')
+            prior_verification = stage('backup.verify', lambda: self.ledger.verify_backup_step(
+                backup_id, budget_seconds=min(max(0, self._remaining()),
+                                              BACKUP_VERIFICATION_SLICE_SECONDS)),
+                run_id=self.run_id, session=day)
             if prior_verification['state'] == 'READY':
                 return {'state': 'SKIPPED', 'reason': 'COMPLETE_BACKUP_ALREADY_EXISTS'}
+            if prior_verification['state'] not in {'PARTIAL', 'INTEGRITY_ERROR'}:
+                # Incomplete checking is not evidence of a broken recovery point.
+                # Keep the original COMPLETE creation task and its backup_id;
+                # the verifier owns its separate, bounded continuation record.
+                waiting = {**prior_verification, 'state': 'WAITING', 'backup_id': backup_id,
+                    'reason': prior_verification.get('reason') or 'BACKUP_VERIFICATION_NOT_COMPLETE'}
+                summary = compact(waiting)
+                verification_key = 'backup-verify:' + str(backup_id)
+                self.journal.step(self.run_id, verification_key, now=self._now(),
+                                  state='WAITING', result=summary)
+                self.steps.append({'step': verification_key, **summary})
+                return waiting
         def backup():
             result = stage('backup.write', lambda: self.ledger.backup(label='daily'),
                            run_id=self.run_id, session=day)
@@ -533,11 +550,11 @@ class WorkflowApplication:
                             account_errors[account] = refreshed
                             blocked.add(account)
                             continue
-                    result = self._observe('settlement', lambda a=account, d=old_day:
+                    settlement_state = self._observe('settlement', lambda a=account, d=old_day:
                         self._step('settle:' + d + ':' + a, lambda: self._settle_day(a, d),
                             fingerprint=lambda: self._failure_fingerprint(a, d, 'settle')),
-                        session=old_day, account_id=account)
-                    if result['state'] != 'COMPLETE':
+                        session=old_day, account_id=account)['state']
+                    if settlement_state != 'COMPLETE':
                         blocked.add(account)
         self._report()
         # Use a fresh real clock after data/settlement: crossing 09:00 cannot backdate plans.
@@ -579,8 +596,10 @@ class WorkflowApplication:
                     reasons.append({'kind': 'ACCOUNT_RECOVERY_PENDING', 'account_id': account})
             except Exception:
                 reasons.append({'kind': 'ACCOUNT_UNAVAILABLE', 'account_id': account})
-        exhausted = self._remaining() <= 0 or len(all_days) > maximum
+        run_exhausted = self._remaining() <= 0 or len(all_days) > maximum
+        exhausted = run_exhausted or any(step.get('budget_exhausted') for step in self.steps)
         waiting = bool(reasons or exhausted or any(step.get('state') not in SUCCESS for step in self.steps))
         return {'state': 'PARTIAL' if waiting else 'COMPLETE', 'session': day,
                 'target_session': schedule.get('planning_target'),
-                'budget_exhausted': exhausted, 'reasons': reasons}
+                'budget_exhausted': exhausted, 'run_budget_exhausted': run_exhausted,
+                'reasons': reasons}

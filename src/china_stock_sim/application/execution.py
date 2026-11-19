@@ -105,10 +105,11 @@ class ExecutionApplication:
         expected = {k: v for k, v in plan.items() if k not in {'document', 'id'}}
         if policy_digest(expected) != reference.get('content_hash'):
             raise ExecutionSupportError('INTEGRITY_ERROR', '封存原件与账本内容不一致')
-        verify_plan_decision(self.root, plan, market=self.market, materialize=False)
+        verify_plan_decision(self.root, plan, market=self.market, projection='freeze')
         if plan.get('decision_ref'):
-            decision = self.ledger.get_strategy_decision(account_id,
-                decision_id=plan['decision_ref']['decision_id'])
+            read_decision = getattr(self.ledger, 'get_strategy_decision_binding',
+                                    self.ledger.get_strategy_decision)
+            decision = read_decision(account_id, decision_id=plan['decision_ref']['decision_id'])
             if decision is not None and (decision['state'] != 'FROZEN'
                     or decision['plan_id'] != plan_id or decision['decision_ref'] != plan['decision_ref']):
                 raise ExecutionSupportError('INTEGRITY_ERROR', '冻结计划与权威决策不一致')
@@ -225,16 +226,15 @@ class ExecutionApplication:
         if terminal['state'] == 'READY':
             return {**terminal, 'state': 'APPLIED', 'submission_status': 'UNCHANGED',
                     'receipts': [], 'calculations': [], 'results': []}
-        initial = self.match(account_id, plan_id, knowledge_cutoff=cutoff)
-        if initial.get('completion_status') == 'COMPLETE':
+        current = self.match(account_id, plan_id, knowledge_cutoff=cutoff)
+        if current.get('completion_status') == 'COMPLETE':
             terminal = self.ledger.terminal_execution_status(account_id, plan_id)
             if terminal['state'] == 'READY':
                 return {**terminal, 'state': 'APPLIED', 'submission_status': 'UNCHANGED',
                         'receipts': [], 'calculations': [], 'results': []}
-        current = initial
-        if initial['state'] != 'CALCULATED':
-            return {**initial, 'receipts': receipts}
-        maximum = len(initial['account_view']['orders']) + 2
+        if current['state'] != 'CALCULATED':
+            return {**current, 'receipts': receipts}
+        maximum = len(current['account_view']['orders']) + 2
         for _ in range(maximum):
             if exhausted():
                 return stopped()
@@ -256,17 +256,18 @@ class ExecutionApplication:
                             _waiting_identity(r) != prior[r['order_id']]]
             if not selected:
                 break
+            revision = view['account_revision']
+            before = sum(s in TERMINAL for s in current['order_states'].values())
+            del current, view
             receipt = self.ledger.apply_execution_results(account_id, {'results': selected},
-                operation_id=operation_id, expected_revision=view['account_revision'])
+                operation_id=operation_id, expected_revision=revision)
             receipts.append(receipt)
             if exhausted():
                 return stopped()
-            fresh = self.match(account_id, plan_id, knowledge_cutoff=cutoff)
-            if fresh['state'] != 'CALCULATED':
-                return {**fresh, 'receipts': receipts, 'calculations': calculations}
-            before = sum(s in TERMINAL for s in current['order_states'].values())
-            after = sum(s in TERMINAL for s in fresh.get('order_states', {}).values())
-            current = fresh
+            current = self.match(account_id, plan_id, knowledge_cutoff=cutoff)
+            if current['state'] != 'CALCULATED':
+                return {**current, 'receipts': receipts, 'calculations': calculations}
+            after = sum(s in TERMINAL for s in current.get('order_states', {}).values())
             errors = [r for r in receipt.get('results', [receipt])
                       if r['state'] not in {'APPLIED', 'ALREADY_APPLIED', 'WAITING_DATA'}]
             if errors:

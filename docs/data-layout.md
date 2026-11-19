@@ -198,7 +198,7 @@ signal_prices.issues的对象格式、观测ID保留及不重建/重下载边界
 
 `plans`是`frozen-plan-header-v1`小索引，`strategy_decisions.proposal`是既有core提案引用；原完整查询显式resolve。`original_record_ref`保存旧行原始字节，`account_view_evidence`保存有界执行见证；日结`record_reference.snapshot`绑定当时可变订单快照。备份闭包归档两类opaque原件而不展开，所有权威业务文档根及其他普通CAS仍递归核验。新库/显式子迁移创建日期/状态查询索引，读查询不建索引。
 
-`data/state/verification/`仅为按内容、核验程序和依赖文件身份绑定的可重建证明，缺失重新核验，不能成为金融事实。`data/state/workflow/journal.json`为storage_version2小索引，完整run/task由内容地址对象引用；read_current不展开全历史。具体文件布局由公开journal管理，不从私有对象文件猜当前业务状态。
+`data/state/verification/`仅为按内容、核验程序和依赖文件身份绑定的可重建证明，缺失重新核验，不能成为金融事实。完整备份根为`<proof-key>.json`，固定分段位于`backup-segments/<proof-key>/<index>.json`，小根绑定全部段摘要与成员集合；续办资料位于`backup-progress/<root与backup_id派生key>.json`，使用专属非阻塞`backup-progress.lock`；仅显式维护接口原子替换，每件≤32MiB，READY且持久证明成功后回收。合法PARTIAL或已完整核验但证明发布失败可保留完成进度。根/段回收每次≤64候选/8MiB，进度回收每次≤32候选/64MiB，只删严格核验归属的可重建残留，存在的有效归档进度及未知资料保留；不写封口备份目录。普通只读核验不创建这些资料，旧/坏/不完整资料只能使优化失效；现行契约见[备份校验方案](backup-verification-design.txt)。`data/state/workflow/journal.json`为storage_version2小索引，完整run/task由内容地址对象引用；read_current不展开全历史。具体文件布局由公开journal管理，不从私有对象文件猜当前业务状态。
 
 `data/backups/ledger/`仍保留最近30份COMPLETE日恢复点及单列manual/migration；每份manifest包含自身配置、DB、全部实际依赖。不可变CAS/原件核验后可hardlink共享，DB/配置不硬链，恢复独立复制。`data/backups/runtime/`保存运行归档；`configs/runtime_retention.toml`默认30天原始明细/180天压缩归档、10MiB×5软轮换，保护引用优先。
 

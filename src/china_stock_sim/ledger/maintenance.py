@@ -17,9 +17,6 @@ from china_stock_sim.config import local_path
 from china_stock_sim.ledger.backup_links import VerifiedLinkBatch, owned_regular, permitted
 from china_stock_sim.ledger.backup_links import identity as link_identity
 from china_stock_sim.ledger.decision_evidence import (
-    cached_validation,
-    document_closure,
-    read_business_document,
     rebind_verified_dependencies,
     remember_validation,
     verification_scope,
@@ -27,7 +24,6 @@ from china_stock_sim.ledger.decision_evidence import (
 from china_stock_sim.ledger.document_objects import document_layout, file_identity
 from china_stock_sim.ledger.kernel import (
     LedgerError,
-    canonical,
     digest,
     ledger_lock,
     reject_credentials,
@@ -41,7 +37,6 @@ from china_stock_sim.ledger.schema import (
     validate_accounts,
 )
 from china_stock_sim.ledger.store import readonly_connection
-from china_stock_sim.market.contracts import aware_time, session_date
 from china_stock_sim.market.storage import write_json
 
 BACKUP_CONFIGS = ('default.toml', 'execution_rules.toml', 'tax_holding_rules.toml',
@@ -66,180 +61,10 @@ def _config_files(root):
 
 
 def _strategy_integrity(root, db):
-    """Validate authoritative indexes against the archived or live originals."""
-    if db.execute('PRAGMA user_version').fetchone()[0] < 3:
-        return []
-    from china_stock_sim.common.strategy_transitions import verify_transition_chain
-    from china_stock_sim.ledger.account_policies import verified_policy
-    from china_stock_sim.ledger.plan_storage import resolve_plan
-    from china_stock_sim.ledger.strategy_decisions import (
-        resolve_decision_index,
-        verify_decision_record,
-    )
+    """Validate all authoritative relationships without retaining every index body."""
+    from china_stock_sim.ledger.backup_verification import strategy_integrity
 
-    issues = []
-    accounts = dict(db.execute('SELECT account_id,strategy_id FROM accounts'))
-    bases = dict(db.execute("""SELECT account_id,COUNT(*) FROM account_policies
-        WHERE json_extract(data,'$.effective_session') IS NULL GROUP BY account_id"""))
-    if set(bases) != set(accounts) or any(count != 1 for count in bases.values()):
-        issues.append({'kind': 'ACCOUNT_POLICY_INTEGRITY_ERROR', 'reason': '账户缺少唯一base政策'})
-    records = {}
-    for table in ('account_policies', 'strategy_decisions', 'model_attempts', 'plans', 'rebalance_tasks'):
-        records[table] = {}
-        for saved in db.execute(f'SELECT id,account_id,data FROM {table}'):
-            try:
-                records[table][saved['account_id'], saved['id']] = {
-                    **json.loads(saved['data']), 'id': saved['id'], 'account_id': saved['account_id']}
-            except (ValueError, TypeError):
-                issues.append({'kind': 'STRATEGY_INDEX_INTEGRITY_ERROR', 'table': table,
-                               'account_id': saved['account_id'], 'id': saved['id']})
-
-    def issue(table, row):
-        issues.append({'kind': 'STRATEGY_INDEX_INTEGRITY_ERROR', 'table': table,
-                       'account_id': row['account_id'], 'id': row['id']})
-
-    def selected_policy(account_id, target):
-        target = session_date(target)
-        applicable = [row for (account, _), row in records['account_policies'].items()
-                      if account == account_id and (row['effective_session'] is None
-                                                    or row['effective_session'] <= target)]
-        return max(applicable, key=lambda row: (row['effective_session'] or '', row['policy_revision']))
-
-    def original_hash(reference, expected):
-        body, _ = read_business_document(root, reference)
-        if digest(body) != expected:
-            raise ValueError('索引摘要与原件不一致')
-        return body
-
-    for table, validator in (('account_policies', verified_policy),
-                             ('strategy_decisions', verify_decision_record)):
-        for row in records[table].values():
-            try:
-                if table == 'strategy_decisions':
-                    validator(root, row, materialize=False)
-                else:
-                    validator(root, row)
-                if table == 'account_policies' and 'transition' in row:
-                    verify_transition_chain(row,
-                        {identity: policy for (account, identity), policy in records['account_policies'].items()
-                         if account == row['account_id']},
-                        {identity: task for (account, identity), task in records['rebalance_tasks'].items()
-                         if account == row['account_id']})
-                if table == 'account_policies' and row['policy']['strategy_id'] != accounts[row['account_id']]:
-                    raise ValueError('政策策略与账户登记不一致')
-            except (ValueError, OSError, KeyError, TypeError):
-                issue(table, row)
-    for row in records['strategy_decisions'].values():
-        try:
-            policy = selected_policy(row['account_id'], row['target_session'])
-            if (row['policy_id'] != policy['policy_id'] or row['policy_hash'] != policy['policy_hash']
-                    or canonical(row['policy_document']) != canonical(policy['document'])
-                    or row['strategy_id'] != policy['policy']['strategy_id']
-                    or row['strategy_version'] != policy['policy']['strategy_version']
-                    or row['strategy_implementation_hash'] != policy['definition']['implementation_hash']):
-                raise ValueError('决策引用的目标日权威政策不一致')
-            bound_plan = records['plans'].get((row['account_id'], row.get('plan_id')))
-            bound_attempts = [records['model_attempts'].get((row['account_id'], identity))
-                              for identity in row.get('model_attempt_ids', [])]
-            binding_hash = digest({'decision': row, 'policy': policy,
-                                   'plan': bound_plan, 'attempts': bound_attempts})
-            if cached_validation(root, 'strategy_index_binding', binding_hash):
-                continue
-            row = resolve_decision_index(root, row)
-            original_hash(row['input_document'], row['input_hash'])
-            ref = row.get('decision_ref')
-            if ref is not None:
-                if (ref['decision_id'] != row['decision_id'] or ref['input_hash'] != row['input_hash']
-                        or ref['account_policy_id'] != policy['policy_id']
-                        or ref['account_policy_hash'] != policy['policy_hash']
-                        or canonical(ref['decision_core']) != canonical(row['decision_core'])
-                        or canonical(row['proposal']['decision_ref']) != canonical(ref)):
-                    raise ValueError('决策引用不一致')
-                core, _ = read_business_document(root, row['decision_core'])
-                if (canonical(core['account_policy']) != canonical(policy['policy'])
-                        or digest(core['input_bundle']) != row['input_hash']):
-                    raise ValueError('决策原件政策或输入不一致')
-            for identity in row.get('model_attempt_ids', []):
-                attempt = records['model_attempts'][row['account_id'], identity]
-                if attempt.get('decision_id') != row['decision_id'] or attempt.get('input_hash') != row['input_hash']:
-                    raise ValueError('决策所列模型尝试不一致')
-            # Only new decision indexes require this link. Historical plans may
-            # legitimately predate schema3 and have no strategy_decisions row.
-            if row['state'] == 'FROZEN':
-                plan = resolve_plan(root, records['plans'][row['account_id'], row['plan_id']])
-                body, _ = read_business_document(root, plan['document'])
-                if (ref is None or plan['target_session'] != row['target_session']
-                        or plan['provenance_mode'] != 'STRATEGY'
-                        or canonical(plan['decision_ref']) != canonical(ref)
-                        or canonical(row['plan_document']) != canonical(plan['document'])
-                        or body['plan_id'] != row['plan_id'] or body['account_id'] != row['account_id']
-                        or body['target_session'] != row['target_session']
-                        or canonical(body['decision_ref']) != canonical(ref)):
-                    raise ValueError('冻结决策与计划不一致')
-            references = {}
-            for value in (row.get('input_document'), row.get('decision_core'),
-                          row.get('document'), policy.get('document'),
-                          (bound_plan or {}).get('document')):
-                if value is not None:
-                    references.setdefault(value['path'], set()).add(value['content_hash'])
-            closure = document_closure(root, references)
-            remember_validation(root, 'strategy_index_binding', binding_hash, closure['files'])
-        except (ValueError, OSError, KeyError, TypeError):
-            issue('strategy_decisions', row)
-    policy_fields = {'account_policy_id', 'account_policy_hash', 'account_policy',
-                     'strategy_definition', 'definition_status', 'account_revision_at_claim'}
-    for row in records['model_attempts'].values():
-        try:
-            policy = selected_policy(row['account_id'], row['target_session'])
-            if not policy_fields.intersection(row):
-                base = next(p for (account, _), p in records['account_policies'].items()
-                            if account == row['account_id'] and p['effective_session'] is None)
-                if aware_time(row['claimed_at']) < aware_time(base['policy']['known_at']):
-                    continue  # A pre-migration attempt retains its original schema2 contract.
-                raise ValueError('新模型尝试缺少持久政策绑定')
-            if (row['account_policy_id'] != policy['policy_id']
-                    or row['account_policy_hash'] != policy['policy_hash']
-                    or canonical(row['account_policy']) != canonical(policy['policy'])
-                    or canonical(row['strategy_definition']) != canonical(policy['definition'])
-                    or row['definition_status'] != 'REGISTERED'
-                    or policy['definition'].get('uses_model') is not True
-                    or row['strategy_id'] != policy['policy']['strategy_id']
-                    or row['strategy_version'] != policy['policy']['strategy_version']
-                    or row['model_ref'] != policy['policy']['parameters'].get('model_ref')):
-                raise ValueError('模型尝试政策绑定不一致')
-            original_hash(row['request_document'], row['request_hash'])
-            if row.get('response_document') is not None:
-                original_hash(row['response_document'], row['response_hash'])
-            elif row['status'] != 'CLAIMED':
-                raise ValueError('已完成模型尝试缺少响应原件')
-            decision_id = row.get('decision_id')
-            if decision_id is None:
-                if (any(row.get(key) is not None for key in ('input_hash', 'input_document', 'decision_sequence'))
-                        or any(d['account_id'] == row['account_id'] and d['target_session'] == row['target_session']
-                               for d in records['strategy_decisions'].values())):
-                    raise ValueError('独立模型尝试混入决策输入')
-                continue
-            decision = records['strategy_decisions'][row['account_id'], decision_id]
-            sequence = row['decision_sequence']
-            if (decision['target_session'] != row['target_session']
-                    or decision['input_hash'] != row['input_hash']
-                    or decision['policy_id'] != row['account_policy_id']
-                    or decision['policy_hash'] != row['account_policy_hash']
-                    or canonical(decision['input_document']) != canonical(row['input_document'])
-                    or decision['account_revision'] != row['account_revision_at_claim']
-                    or type(sequence) is not int or not 1 <= sequence <= decision['sequence']):
-                raise ValueError('模型尝试引用的决策输入不一致')
-            original_hash(row['input_document'], row['input_hash'])
-            history = next(item for item in decision['history'] if item['sequence'] == sequence)
-            prepared, _ = read_business_document(root, history['document'])
-            if (prepared['state'] != 'PREPARED' or prepared['decision_id'] != decision_id
-                    or prepared['input_hash'] != row['input_hash']
-                    or prepared['policy_hash'] != row['account_policy_hash']
-                    or row['status'] == 'SUCCEEDED' and row.get('accepted_decision_id') != decision_id):
-                raise ValueError('模型尝试与准备时原件不一致')
-        except (ValueError, OSError, KeyError, TypeError, StopIteration):
-            issue('model_attempts', row)
-    return issues
+    return strategy_integrity(root, db)
 
 
 def file_hash(path):
@@ -350,59 +175,10 @@ def _references(value, paths, snapshots, observations, documents, objects=None, 
 
 
 def _ledger_closure(root, db):
-    """Collect the union once; opaque historical records are streamed, never expanded."""
-    paths, snapshots, observations, documents, objects = set(), set(), set(), {}, {}
-    version = db.execute('PRAGMA user_version').fetchone()[0]
-    for table in tables_for_version(version):
-        for row in db.execute(f'SELECT data FROM {table}'):
-            _references(json.loads(row['data']), paths, snapshots, observations, documents, objects)
-    visited_documents, visited_objects, files = set(), {}, {}
+    """Collect complete evidence while releasing each expanded document promptly."""
+    from china_stock_sim.ledger.backup_verification import ledger_closure
 
-    def add(item):
-        previous = files.get(item['path'])
-        if previous and previous['sha256'] != item['sha256']:
-            raise ValueError('备份证据存在冲突摘要')
-        files[item['path']] = item
-
-    while paths - visited_documents or any(visited_objects.get(p) != item['expand']
-                                            for p, item in objects.items()):
-        if len(paths) + len(objects) > 100_000:
-            raise ValueError('备份引用闭包超出范围')
-        expected = {path: documents.get(path, {Path(path).stem}) for path in paths - visited_documents}
-        if expected:
-            closure = document_closure(root, expected)
-            for item in closure['files']:
-                add(item)
-            snapshots.update(closure['snapshots'])
-            observations.update(closure['observations'])
-            visited_documents.update(closure['bodies'])
-            for body in closure['bodies'].values():
-                _references(body, paths, snapshots, observations, documents, objects)
-        for relative, item in list(objects.items()):
-            if visited_objects.get(relative) == item['expand']:
-                continue
-            reference, expand = item['reference'], item['expand']
-            metadata = reference['_evidence_ref']
-            path = local_path(root, relative)
-            before = file_identity(path)
-            # Strict public verification rejects symlinks and both stored/raw digest damage.
-            if expand:
-                body = evidence_objects.read_json(root, reference)
-                _references(body, paths, snapshots, observations, documents, objects)
-            elif not cached_validation(root, 'opaque_evidence_object', digest(reference)):
-                evidence_objects.verify(root, reference)
-            info = {'path': relative, 'sha256': metadata['stored_sha256'],
-                    'kind': 'evidence_object', 'file_identity': before}
-            if file_identity(path) != before:
-                raise ValueError('备份CAS核验期间变化')
-            if not expand:
-                remember_validation(root, 'opaque_evidence_object', digest(reference), [info])
-            add(info)
-            visited_objects[relative] = expand
-    if any(len(hashes) != 1 or files.get(path, {}).get('content_hash') not in hashes
-           for path, hashes in documents.items()):
-        raise ValueError('备份递归业务原件存在冲突摘要')
-    return {'files': list(files.values()), 'snapshots': snapshots, 'observations': observations}
+    return ledger_closure(root, db)
 
 
 def _copy_evidence(root, destination_root, item, *, link_batch=None, verified_files=None):
@@ -694,94 +470,15 @@ class MaintenanceMixin:
             return self._verify_backup(backup_id)
 
     def _verify_backup(self, backup_id):
-        """Verify archived facts without restoring or consulting current configuration."""
-        result = {'backup_id': backup_id, 'read_only': True}
-        try:
-            if (not isinstance(backup_id, str) or not backup_id or backup_id in {'.', '..'}
-                    or Path(backup_id).name != backup_id):
-                raise ValueError('无效备份身份')
-            folder = local_path(self.root, f'data/backups/ledger/{backup_id}')
-            if (folder / 'failure.json').exists():
-                raise ValueError('备份尝试已记录失败')
-            manifest_path = owned_regular(folder, 'manifest.json')
-            manifest_guard = file_identity(manifest_path)
-            manifest_raw = manifest_path.read_bytes()
-            if file_identity(manifest_path) != manifest_guard:
-                raise ValueError('备份清单在读取期间变化')
-            manifest = json.loads(manifest_raw)
-            core_files = [{'path': 'manifest.json', 'sha256': hashlib.sha256(manifest_raw).hexdigest(),
-                           'file_identity': manifest_guard}]
-            reject_credentials(manifest)
-            if (manifest['backup_id'] != backup_id
-                    or manifest['state'] not in {'COMPLETE', 'PARTIAL'}):
-                raise ValueError('备份清单身份或状态无效')
-            if cached_validation(self.root, BACKUP_VALIDATION_KIND, digest(manifest)):
-                if file_identity(manifest_path) != manifest_guard:
-                    raise ValueError('备份清单在读取后变化')
-                return _backup_result(self.root, folder, manifest)
-            source = local_path(folder, 'ledger.sqlite3')
-            core_files.append(_verified_backup_file(folder, 'ledger.sqlite3', manifest['database_sha256']))
-            configuration = manifest.get('configuration', {}).get('files')
-            if not isinstance(configuration, list) or not configuration:
-                raise ValueError('备份缺少自身配置')
-            allowed = {f'configs/{name}' for name in BACKUP_CONFIGS}
-            seen, default = set(), None
-            for item in configuration:
-                relative = item['path']
-                if relative not in allowed or relative in seen:
-                    raise ValueError('备份配置路径未知或重复')
-                seen.add(relative)
-                copied = local_path(folder / 'configuration', relative)
-                core_files.append(_verified_backup_file(folder,
-                    'configuration/' + relative, item['sha256']))
-                parsed = tomllib.loads(copied.read_text(encoding='utf-8'))
-                reject_credentials(parsed)
-                if relative == 'configs/default.toml':
-                    default = parsed
-            if default is None:
-                raise ValueError('备份缺少必要配置')
-            configured = local_path(folder / 'configuration', default['paths']['database'])
-            if not configured.is_relative_to(folder / 'configuration/data/state'):
-                raise ValueError('备份自身账本路径无效')
-            evidence = manifest['evidence']
-            layouts, archived = _backup_evidence_layouts(folder / 'evidence', evidence['files'])
-            with closing(readonly_connection(source)) as db:
-                db.execute('BEGIN')
-                version = check_schema(db, legacy=True)
-                if version != manifest['schema_version']:
-                    raise ValueError('备份结构版本不符')
-                # validate_accounts deliberately uses only the database's identities
-                # and opening entries; a current TOML must never repair this archive.
-                validate_accounts(db, None)
-                balances = dict(db.execute(
-                    'SELECT account_id,SUM(amount_fen) FROM cash_entries GROUP BY account_id'))
-                if balances != manifest['balances_fen']:
-                    raise ValueError('备份账户余额不符')
-                if _strategy_integrity(folder / 'evidence', db):
-                    raise ValueError('备份政策或决策索引与原件不一致')
-                closure = _ledger_closure(folder / 'evidence', db)
-                if any(archived.get(item['path'], {}).get('sha256') != item['sha256']
-                       for item in closure['files']):
-                    raise ValueError('备份清单遗漏账本引用原件')
-                snapshots, observations = closure['snapshots'], closure['observations']
-                market = evidence['market_snapshots']
-                covered_snapshots = {identity for row in market if row.get('verified')
-                    for identity in ([row['snapshot_id']] if row.get('snapshot_id') else row.get('snapshot_ids', []))}
-                covered_observations = {identity for row in market if row.get('verified')
-                                        for identity in row.get('observation_ids', [])}
-                incomplete = (manifest['state'] != 'COMPLETE' or evidence.get('state') != 'COMPLETE'
-                    or bool(evidence['issues']) or not snapshots <= covered_snapshots
-                    or not observations <= covered_observations
-                    or any(row.get('verified') is not True for row in market))
-            _remember_backup(self.root, folder, manifest, core_files=core_files,
-                             evidence_files=archived.values(), remember=not incomplete)
-            return {**result, 'state': 'PARTIAL' if incomplete else 'READY',
-                    'schema_version': version, 'evidence_file_count': len(layouts),
-                    'market_archive_required': bool(market),
-                    'manifest': str((folder / 'manifest.json').relative_to(self.root)),
-                    'manifest_sha256': file_hash(folder / 'manifest.json')}
-        except (ValueError, OSError, sqlite3.Error, KeyError, TypeError, AttributeError):
-            return {**result, 'state': 'INTEGRITY_ERROR', 'reason': 'BACKUP_ARCHIVE_UNAVAILABLE'}
+        from china_stock_sim.ledger.backup_verification import verify_archive
+
+        return verify_archive(self, backup_id)
+
+    def verify_backup_step(self, backup_id, *, budget_seconds):
+        """Explicit bounded maintenance; only derived progress/proofs may be written."""
+        from china_stock_sim.ledger.backup_verification import verify_archive_step
+
+        return verify_archive_step(self, backup_id, budget_seconds=budget_seconds)
 
     def restore_backup(self, backup_id, target_root):
         """Restore only into a new isolated directory; never overwrite a running ledger."""
@@ -789,7 +486,7 @@ class MaintenanceMixin:
             raise ValueError('备份ID无效')
         folder = local_path(self.root, f'data/backups/ledger/{backup_id}')
         verification = self.verify_backup(backup_id)
-        if verification['state'] == 'INTEGRITY_ERROR':
+        if verification['state'] not in {'READY', 'PARTIAL'}:
             raise ValueError('备份摘要、配置或引用完整性核验失败')
         manifest = json.loads((folder / 'manifest.json').read_text())
         source = folder / 'ledger.sqlite3'

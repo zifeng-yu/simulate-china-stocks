@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 from copy import deepcopy
+from decimal import Decimal
 
 from china_stock_sim.common.fees import aware_time
 from china_stock_sim.common.wire import reject_credentials, to_wire
@@ -24,6 +25,19 @@ def _identity(value):
     if not isinstance(value, str) or not value.strip() or len(value) > 512:
         raise ValueError("流程身份须为不超过512字符的非空字符串")
     return value
+
+
+def _backup_result_wire(result):
+    # The verifier returns fractional wall-clock seconds. Keep their precision
+    # in the journal while retaining strict wire validation for all other data.
+    progress = (result or {}).get('verification_progress')
+    if isinstance(progress, dict):
+        progress = dict(progress)
+        for key in ('slice_elapsed_seconds', 'slice_overrun_seconds'):
+            if isinstance(progress.get(key), float):
+                progress[key] = Decimal(str(progress[key]))
+        result = {**result, 'verification_progress': progress}
+    return to_wire(result or {})
 
 
 def _time(now):
@@ -294,7 +308,7 @@ class WorkflowJournal:
         timestamp = _time(now)
         record = {'phase': phase, 'session': session, 'target_session': target_session,
                   'account_id': account_id, 'state': state, 'recorded_at': timestamp,
-                  'result': to_wire(result or {})}
+                  'result': _backup_result_wire(result) if phase == 'backup' else to_wire(result or {})}
         if len(json.dumps(record, ensure_ascii=False)) > 20000:
             raise ValueError('流程阶段摘要过大')
         with writer_lock(self.settings, reentrant=True):
@@ -319,7 +333,8 @@ class WorkflowJournal:
             if row is None or row["state"] != "RUNNING":
                 raise ValueError("流程尚未开始或已结束")
             record = {"step_id": step_id, "state": state, "recorded_at": timestamp,
-                      "result": to_wire(result or {})}
+                      "result": (_backup_result_wire(result) if step_id.startswith('backup-verify:')
+                                 else to_wire(result or {}))}
             row["attempts"][-1]["steps"].append(record)
             value["updated_at"] = timestamp
             self._write(value)
