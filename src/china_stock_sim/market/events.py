@@ -6,6 +6,7 @@ Missing values stay unknown unless a fully parsed simple plan proves a zero.
 """
 
 import re
+from contextvars import ContextVar
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
@@ -18,6 +19,29 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 AMOUNTS = ("cash_per_share", "bonus_per_share", "capital_per_share")
 DATES = ("record_date", "ex_date", "payment_date", "share_listing_date")
 AMOUNT_PRECISION_TOLERANCE = Decimal("0.000001")
+_EVENT_EVIDENCE_MODE = ContextVar("event_evidence_mode", default=None)
+
+
+def replay_event_evidence(query, matches):
+    """Try the exact previously published encodings for an authenticated query."""
+    for mode in ("proposal_candidates", "first_proposal"):
+        token = _EVENT_EVIDENCE_MODE.set(mode)
+        try:
+            result = query()
+            if matches(result):
+                return result
+        finally:
+            _EVENT_EVIDENCE_MODE.reset(token)
+    return None
+
+
+def _proposal_identity(combined, observations):
+    dates = sorted({day for item in observations
+                    for day in (item.get("proposal_date_candidates")
+                                or [item.get("proposal_date")]) if day})
+    combined["proposal_date"] = dates[0] if len(dates) == 1 else None
+    if len(dates) > 1:
+        combined["proposal_date_candidates"] = dates
 
 
 def aware_time(value: str | datetime) -> datetime:
@@ -254,6 +278,7 @@ def _unique(events):
             output.append(observations[0])
             continue
         combined = dict(observations[-1])
+        _proposal_identity(combined, observations)
         statuses = {item["status"] for item in observations}
         progression = statuses == {"PROPOSED", "IMPLEMENTED"}
         conflicts = [issue for item in observations for issue in item.get("conflicts", [])]
@@ -341,6 +366,7 @@ def merge_events(events: list[dict]) -> list[dict]:
     Same-day differing distributions require investigation rather than automatic
     summation. Undated proposals remain separate because equivalence is unknown.
     """
+    historical = _EVENT_EVIDENCE_MODE.get()
     groups = {}
     for event in events:
         event = normalize_event_tax_facts(event)
@@ -348,7 +374,14 @@ def merge_events(events: list[dict]) -> list[dict]:
         groups.setdefault(key, []).append(event)
     output = []
     for key, observations in groups.items():
+        if historical is None:
+            unique = {digest(event): event for event in observations}
+            observations = [unique[k] for k in sorted(unique)]
         combined = dict(observations[0])
+        # A proposal date can link an entitlement to an earlier case. Never
+        # choose one of two incompatible identities by batch arrival order.
+        if historical != "first_proposal":
+            _proposal_identity(combined, observations)
         conflicts = [issue for event in observations for issue in event.get("conflicts", [])]
         precision_notes = [note for event in observations for note in event.get("precision_notes", [])]
         for field in (*AMOUNTS, *DATES):
@@ -365,12 +398,27 @@ def merge_events(events: list[dict]) -> list[dict]:
             combined[field] = (None if f"CONFLICT_{field.upper()}" in conflicts else
                                next(iter(values)) if values else None)
         statuses = {event["status"] for event in observations}
+        if historical is None:
+            declared = {}
+            for event in observations:
+                if event["status"] == "IMPLEMENTED" and event.get("proposal_date"):
+                    declared.setdefault(event["provider"], set()).add(event["proposal_date"])
+            if any(len(dates) > 1 for dates in declared.values()):
+                conflicts.append("CONFLICT_EVENT_IDENTITY")
         if "CANCELLED" in statuses and "IMPLEMENTED" in statuses:
             conflicts.append("CONFLICT_EVENT_STATUS")
         if "IMPLEMENTED" in statuses:
             combined["status"] = "IMPLEMENTED"
+        elif historical is None:
+            known = statuses - {"UNKNOWN"}
+            if len(known) > 1:
+                conflicts.append("CONFLICT_EVENT_STATUS")
+            combined["status"] = next(iter(known)) if len(known) == 1 else "UNKNOWN"
         if any(event["kind"] == "COMPLEX" for event in observations):
             combined["kind"] = "COMPLEX"
+        elif historical is None:
+            combined["kind"] = ("NO_DISTRIBUTION" if not conflicts and all(
+                event["kind"] == "NO_DISTRIBUTION" for event in observations) else "DISTRIBUTION")
         elif conflicts and combined["kind"] == "NO_DISTRIBUTION":
             combined["kind"] = "DISTRIBUTION"
         combined.update(

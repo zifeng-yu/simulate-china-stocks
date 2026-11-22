@@ -27,7 +27,7 @@
 | `src/china_stock_sim/scheduler/` | 工作区/公共写锁辅助；纯日程规划、耐久journal、共用写锁及显式launchd维护 |
 | `scripts/`、`tests/` | 环境和本机入口、核心行为验证；云端专用测试仅本机，混合测试保留核心覆盖 |
 
-业务调度性能方案保留在唯一附件 `docs/strategy-performance-design.txt`。`scripts/benchmark_strategy_performance.py`、`scripts/benchmark_market_update_performance.py`、`scripts/benchmark_statement_review_performance.py`各自只在新建临时夹具中比较固定输入，禁止对正式根运行业务或调用来源/模型。日期化回执分别保留原SP与本次 `logs/workflow-performance-2026-11-10-*`；对照源码只作临时测试基线，不安装为第二套程序。`market/raw_validation.py`是market层内部有界单次验证支持，不建立业务库或新持久缓存；账单投影仅驻留本轮内存，既有验证证明目录继续沿用。完整文件盘点使用有摘要的压缩JSONL与小型用途/处置清单，避免把全树正文复制到当前入口。
+业务调度性能方案保留在唯一附件 `docs/strategy-performance-design.txt`。`scripts/benchmark_strategy_performance.py`、`scripts/benchmark_market_update_performance.py`、`scripts/benchmark_statement_review_performance.py`各自只在新建临时夹具中比较固定输入，禁止对正式根运行业务或调用来源/模型。日期化回执分别保留原SP与本次 `logs/workflow-performance-2026-11-10-*`；对照源码只作临时测试基线，不安装为第二套程序。`market/raw_validation.py`是market层内部有界单次验证支持，不建立业务库或新持久缓存；空待办结论仅驻留本轮内存。账单比较索引和自动普通权益采集的派生凭证沿用验证目录，边界见工作流第十八节。完整文件盘点使用有摘要的压缩JSONL与小型用途/处置清单，避免把全树正文复制到当前入口。
 
 具体完成范围及[六层依赖图](implementation-status.md#分层依赖关系)见实施状态，唯一现行设计见[架构方案](architecture.txt)。application包含策略/执行子流程及workflow整日编排，不额外增加业务层。
 
@@ -105,7 +105,7 @@ DataRequest新增PendingEventRange历史权益范围，复用同一更新器、�
 | `data/normalized/runtime-evidence/identities/*.json` | 源码/依赖声明清单及脱敏配置公开语义摘要，按调用引用 |
 | `data/backups/runtime/` | 运行JSONL与引用身份/源码的带SHA256清单压缩归档；内容变化可追加新档，原件和旧档保留，不套用账本最近30份轮换 |
 
-两个 SQLite 文件职责不同，均不能因故障而随意删除。市场索引保存行情、证券、日历、权益、覆盖、池版本等事实，不保存账户余额。现行程序新建`user_version=4`、21表；此前1→2及2026-11-01的2→3保留历史验收，当前正式版本和schema4切换结果见唯一状态入口。此结构迁移不是同时维护两套业务版本；读操作不自动迁移，不删库重建。HTML 可以重建，编辑 HTML 不会改变真实账户。
+两个 SQLite 文件职责不同，均不能因故障而随意删除。市场索引保存行情、证券、日历、权益、覆盖、池版本等事实，不保存账户余额。正式市场库schema1并含账单输入变更索引。正式账本为`user_version=4`、21表；此前账本1→2及2026-11-01的2→3保留历史验收，当前正式版本和schema4切换结果见唯一状态入口。此结构迁移不是同时维护两套业务版本；读操作不自动迁移，不删库重建。HTML 可以重建，编辑 HTML 不会改变真实账户。
 
 完整账本逻辑表、DTO及迁移要求统一见账本附件第五、十一、十九节。此前1→2及2→3的生产迁移/恢复事实分别见[10月29日验收](../logs/ledger-build-2026-10-29-production-acceptance.json)和[11月1日SL验收](../logs/ledger-strategy-support-2026-11-01-production-acceptance.json)。现行schema4隔离compact、计划/决策子步骤与正式切换分开留证，当前版本/结果只在唯一入口维护；不得把旧ALREADY_APPLIED或READY回执当作本次已迁移。
 
@@ -151,6 +151,8 @@ DataRequest新增PendingEventRange历史权益范围，复用同一更新器、�
 ## 当前状态与封口证据入口
 
 [实施状态](implementation-status.md)是唯一当前人读汇总，[project-current-state.json](../logs/project-current-state.json)是可更新的机器派生快照。日期化采集、测试、requirements及最终验收记录保持发生时事实，其历史摘要不随现行文档或页面更新。
+
+自动备份的 `data/backups/ledger/daily-workflow-*/capture.json` 绑定独立SQLite、规则配置及捕获修订。仅有捕获的目录须作为未完成业务及证据闭包保护。最近30份完整备份留存以完成的manifest为准。 `data/state/verification/statement-review/` 内是可重建的账单输入比较索引，保留或删除均以完整性判定和既有治理边界为准。业务账单及其原件继续由原位置保存。 `data/state/verification/event-collection/`保存按证券更新的有界权益采集凭证。只有自动普通采集使用，旧凭证或依赖不可验证时由原流程重建。
 
 `data/normalized/project-audit-evidence/<sha>.evidence`保存被封口摘要引用的旧字节；对应审计解析清单记录原路径、摘要和保存位置。它仅用于重验历史收据，不作为程序、配置或另一版方案运行。新日期最终验收保存当时当前内容与摘要快照；不把可变当前路径作为永久固定字节依赖。
 

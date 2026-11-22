@@ -105,8 +105,10 @@ def assert_audit_views(settings, page):
         parsed = AuditView(view.read_text())
         assert json.loads(''.join(parsed.text)) == expected
         links = page.account_links[expected['account_id']]
-        assert '../strategies/' + view.name in links
-        assert '../strategies/' + output.name in links
+        for alias in (view, output):
+            generation = next(href for href in links if href.startswith('../strategies/')
+                              and Path(href).name == alias.name)
+            assert (settings.report.parent / generation).read_bytes() == alias.read_bytes()
 
 
 def test_initial_page_four_persistent_accounts_principal_formula_fallback(project):

@@ -86,7 +86,7 @@ class TradingMixin:
                     'input_cutoff': payload['input_cutoff'],
                     'market_snapshot_ids': payload.get('strategy_market_snapshot_ids', []),
                     'data_evidence': payload.get('strategy_data_evidence', []),
-                })
+                }, registered_strategy=bool(registered_decision))
                 for snap in strategy_evidence['snapshots']:
                     if snap['body']['content']['as_of'] > as_of:
                         raise LedgerError('INVALID_INPUT', '策略快照行情晚于声明的行情截止')

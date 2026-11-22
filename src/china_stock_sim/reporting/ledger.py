@@ -29,6 +29,7 @@ from china_stock_sim.reporting.trading_history import build_trading_history
 from china_stock_sim.reporting.trading_interaction import TRADING_SCRIPT
 from china_stock_sim.reporting.trading_presentation import when
 from china_stock_sim.reporting.trading_ui import render_account
+from china_stock_sim.runtime.recording import stage
 
 _LEDGER_THEME = '''
 *{box-sizing:border-box}:root{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:#17283c;background:#f3f6fa;font-synthesis:none}body{margin:0;font-size:14px;line-height:1.7}main{max-width:1180px;margin:auto;padding:32px 28px 24px}a{color:#214f89;text-underline-offset:3px}a,select,summary{-webkit-tap-highlight-color:transparent}.ledger-header{display:flex;align-items:center;justify-content:space-between;gap:24px;margin-bottom:26px}.brand{font-size:11px;font-weight:750;letter-spacing:2px;color:#5d7491;margin-bottom:9px}h1{font-size:29px;letter-spacing:-.5px;margin:0 0 9px}.subtitle{margin:0;color:#64758b;font-size:13px}.actions{display:flex;align-items:center;gap:12px;flex-shrink:0}.button{text-decoration:none;border:1px solid #dbe3ed;background:white;border-radius:10px;padding:11px 16px;font-size:13px;font-weight:650;white-space:nowrap}.button.primary{background:#214f89;color:white;border-color:#214f89;box-shadow:0 5px 14px #214f8914}.button:hover{filter:brightness(.96)}.account-toolbar{display:flex;align-items:center;justify-content:space-between;gap:20px;background:linear-gradient(120deg,#e7f0fd,#f4f8fe 70%);border:1px solid #d5e3f6;border-radius:16px;padding:20px 24px;margin-bottom:24px}.account-toolbar h2{font-size:20px;color:#1d466f;margin:0 0 5px}.account-toolbar p{margin:0;color:#64758b;font-size:12px}.account-toolbar label{display:flex;align-items:center;gap:12px;color:#526b86;font-size:12px;font-weight:650;white-space:nowrap}select{min-width:150px;max-width:100%;font:inherit;font-size:14px;color:#193d69;background:white;border:1px solid #c5d5e9;border-radius:10px;padding:10px 36px 10px 13px;cursor:pointer}.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:20px 0}.cards>div{border:1px solid #e1e7ef;background:white;border-radius:12px;padding:16px 18px;min-width:0}.cards b{display:block;font-size:23px;line-height:1.5;color:#1d466f;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.cards span{font-size:12px;color:#77869a}.cards>div:nth-last-child(-n+2){background:#edf3fc;border-color:#d6e2f2}section[data-account]>h2{font-size:18px;margin:32px 0 12px;padding-top:8px;color:#213e60}section[data-account]>h3{font-size:14px;color:#526b89;margin:20px 0 10px}section[data-account]>p{color:#64758b;font-size:12px;overflow-wrap:anywhere}.scroll{overflow:auto;background:white;border:1px solid #e1e7ef;border-radius:12px;margin:12px 0 18px;overscroll-behavior-x:contain}table{border-collapse:collapse;width:100%;font-size:12px}td,th{padding:12px 15px;border-bottom:1px solid #edf0f5;text-align:left;white-space:nowrap}th{background:#f7f9fc;color:#60758e;font-size:11px;font-weight:650}tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:#f4f8fe}td{font-variant-numeric:tabular-nums}.notice{background:#fff5df;border:1px solid #f0d79b;color:#876323;border-radius:10px;padding:13px 17px;font-size:12px;line-height:1.8;margin:16px 0}.muted{color:#8592a3;font-size:12px}article{background:white;border:1px solid #e1e7ef;padding:20px 23px;margin:16px 0;border-radius:14px}article h3{font-size:14px;color:#294a70;margin:0 0 10px;overflow-wrap:anywhere}article p{font-size:12px;color:#64758b;overflow-wrap:anywhere}details{margin-top:12px;border:1px solid #e8edf4;border-radius:8px;background:#fafbfd}summary{cursor:pointer;font-size:12px;font-weight:600;padding:10px 13px;color:#526b89}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.8 ui-monospace,monospace;color:#52657c;padding:0 14px 14px;margin:0}svg{max-height:180px;width:100%;background:white;border:1px solid #e1e7ef;border-radius:12px}footer{margin-top:30px;padding-top:19px;border-top:1px solid #dfe6ef;color:#8a96a7;font-size:11px;line-height:1.8}time{font-variant-numeric:tabular-nums}a:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #8ab4ef;outline-offset:3px}[hidden]{display:none!important}@media(max-width:880px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:560px){main{padding:21px 14px}.ledger-header{align-items:flex-start;gap:12px}h1{font-size:24px}.brand{font-size:9px;letter-spacing:1px}.subtitle{font-size:12px}.actions{flex-direction:column;gap:7px}.button{padding:9px 11px;font-size:11px}.account-toolbar{align-items:stretch;flex-direction:column;padding:18px;gap:14px}.account-toolbar label{justify-content:space-between}.account-toolbar select{flex:1;max-width:70%}.cards{gap:9px}.cards>div{padding:13px 14px}.cards b{font-size:20px}.cards span{font-size:11px}section[data-account]>h2{font-size:16px}article{padding:16px}td,th{padding:10px 12px}}
@@ -215,17 +216,31 @@ def write_ledger_report(settings, snapshot, *, ledger=None):
         return {'state': snapshot['state'], 'published': []}
     selection = select_account(snapshot['accounts'], settings.default_account)
     ledger = ledger or LedgerService(settings)
-    reports = [ledger.report_snapshot(a['account_id'], mode='recent', include_trading_history=True) for a in sorted(
-        snapshot['accounts'], key=lambda row: row['account_id'])]
+    reports = stage('report.account_snapshots', lambda: [
+        ledger.report_snapshot(a['account_id'], mode='recent', include_trading_history=True)
+        for a in sorted(snapshot['accounts'], key=lambda row: row['account_id'])])
+    published = [{'account_id': r['account']['account_id'], 'report_revision': r['report_revision'],
+                  'account_revision': r['account_revision']} for r in reports]
+    for item in published:
+        current = ledger.revision_state(item['account_id'])
+        if any(current[k] != item[k] for k in ('report_revision', 'account_revision')):
+            raise RuntimeError('采样期间报表修订已变化')
     sections, options, embedded_reports, history_scripts = [], [], [], []
+    assets, aliases = [], []
     quote_cache = {}
     display_cutoff = max((r['snapshot_at'] for r in reports), default=ledger._now().isoformat())
     for report in reports:
         account = report['account']
         identity = account['account_id']
-        audit = audit_account(settings.root, report, materialize=False)
-        audit_output = settings.root / 'reports/strategies' / (account_filename(identity) + '-audit.json')
-        write_audit_report(settings.root, audit_output, audit)
+        audit = stage('report.audit', lambda: audit_account(settings.root, report, materialize=False),
+                      account_id=identity)
+        file_name = account_filename(identity) + '-audit.json'
+        audit_hash = hashlib.sha256(json.dumps(audit, ensure_ascii=True, allow_nan=False).encode()).hexdigest()
+        audit_output = settings.root / 'reports/strategies' / audit_hash[:24] / file_name
+        stage('report.audit_exports', lambda: write_audit_report(settings.root, audit_output, audit),
+              account_id=identity)
+        assets.extend((audit_output, audit_output.with_suffix('.html')))
+        aliases.extend((path, path.parent.parent / path.name) for path in assets[-2:])
         audit_href = escape(os.path.relpath(audit_output, settings.report.parent), quote=True)
         audit_view_href = escape(os.path.relpath(audit_output.with_suffix('.html'), settings.report.parent), quote=True)
         trading = build_trading_view(report, market=ledger.market,
@@ -258,8 +273,14 @@ def write_ledger_report(settings, snapshot, *, ledger=None):
                 'identity_note': '当时已冻结计划' if has_plan else '当日无已冻结计划'}
             writer.writerow({key: csv_cell(value) for key, value in export_row.items()})
             statements.append({**row, 'strategy_label': strategy_label(historical)})
-        csv_name = f'{account_filename(identity)}-r{report["report_revision"]}.csv'
-        atomic_text(report_path(settings, settings.report.parent / csv_name), '\ufeff' + stream.getvalue())
+        csv_body = '\ufeff' + stream.getvalue()
+        stem = f'{account_filename(identity)}-r{report["report_revision"]}'
+        csv_identity = hashlib.sha256(csv_body.encode()).hexdigest()[:24]
+        csv_name = 'generations/' + csv_identity + '/' + stem + '.csv'
+        csv_path = settings.report.parent / csv_name
+        atomic_text(report_path(settings, csv_path), csv_body)
+        aliases.append((csv_path, settings.report.parent / (stem + '.csv')))
+        assets.extend((csv_path, settings.report.parent / history_csv_name))
         indices = []
         if current:
             for code in settings.raw['reporting']['benchmark_codes']:
@@ -282,6 +303,51 @@ def write_ledger_report(settings, snapshot, *, ledger=None):
     body += '<script type="application/json" id="report-data">' + json.dumps(embedded_reports, ensure_ascii=False).replace('<', '\\u003c') + '</script>'
     body += ''.join(history_scripts)
     body += '<script>' + TRADING_SCRIPT + '</script></main></body></html>'
-    atomic_text(report_path(settings, settings.report), apply_ledger_theme(body))
-    return {'state': 'LEDGER_REPORT', 'published': [{'account_id': r['account']['account_id'],
-        'report_revision': r['report_revision'], 'account_revision': r['account_revision']} for r in reports]}
+    result = {'state': 'LEDGER_REPORT', 'published': published}
+    # The stable HTML is the switch. Its references already exist and will
+    # continue to work for readers who loaded an earlier generation.
+    stage('report.switch', lambda: atomic_text(
+        report_path(settings, settings.report), apply_ledger_theme(body)))
+    for source, alias in aliases:
+        if alias.is_symlink():
+            raise ValueError('报表旧地址不能通过符号链接改名')
+        with source.open(encoding='utf-8', newline='') as stream:
+            atomic_text(report_path(settings, alias), stream.read())
+    manifest = {'published': published,
+                'files': {str(path.relative_to(settings.root)): _publication_hash(path)
+                          for path in (settings.report, *assets, *(alias for _, alias in aliases))}}
+    atomic_text(report_path(settings, settings.report.parent / '.publication.json'),
+                json.dumps(manifest, ensure_ascii=False, sort_keys=True) + '\n')
+    return result
+
+
+def _publication_hash(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def recover_ledger_report(settings, ledger):
+    """Reuse a fully switched generation only while all captured revisions match."""
+    from china_stock_sim.config import local_path
+
+    try:
+        receipt = report_path(settings, settings.report.parent / '.publication.json')
+        if receipt.stat().st_size > 64 * 1024:
+            return None
+        manifest = json.loads(receipt.read_text())
+        published, files = manifest['published'], manifest['files']
+        if (not files or str(settings.report.relative_to(settings.root)) not in files
+                or {p['account_id'] for p in published} !=
+                {row['account_id'] for row in ledger.list_accounts()}):
+            return None
+        for item in published:
+            current = ledger.revision_state(item['account_id'])
+            if any(current[k] != item[k] for k in ('report_revision', 'account_revision')):
+                return None
+        for name, checksum in files.items():
+            path = report_path(settings, local_path(settings.root, name))
+            if _publication_hash(path) != checksum:
+                return None
+        return {'state': 'LEDGER_REPORT', 'published': published}
+    except (OSError, ValueError, TypeError, KeyError):
+        return None

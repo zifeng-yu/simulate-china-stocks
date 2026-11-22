@@ -191,7 +191,9 @@ BaoStock提供日历/证券/行情及权益线索，腾讯提供备用价格与�
 ```
 `workflow-inspect`、`scheduler-status`只读；`workflow-run`即使不带`--download`也可能记账、规划和备份，只是不新增网络采集。自动入口额外带`--scheduled`并遵守enabled和避让。`scheduler-install`/`scheduler-uninstall`显式管理业务任务；`scheduler-render --output deploy/launchd/文件.plist`只写预览，不安装。
 
-默认每轮最多20个交易日、3600秒阶段预算；已有备份的完整校验按预算值最多120秒的协作软片段续办，未完成返回等待，不重复创建备份。单个已开始的有界原件检查及原子步骤按既有边界完成，不强杀。冷却、Retry-After、模型首次硬截止保持；单户失败隔离，报告/备份按修订去重。恢复按真实日历及旧到新待办推进，不提供历史规划入口。迟到现金权益或历史价格更正可触发必要重述，纯引用/编号/覆盖变化不制造新账单；保留原成交和证据。完整顺序见[流程方案](docs/workflow-design.txt)。
+`data-install-statement-review` 是已有市场库的显式维护命令。它安装事务内的账单输入变更索引。常规查询和运行沿用当前已安装能力，在索引缺失或身份无法确认时作保守复核。正式维护前核验恢复点、写锁与部署范围。实施契约见[工作流设计第十七节](docs/workflow-design.txt)。
+
+默认每轮最多20个交易日、3600秒阶段预算；已有备份的完整校验按预算值最多120秒的协作软片段续办，未完成返回等待，不重复创建备份。单个已开始的有界原件检查及原子步骤按既有边界完成，不强杀。冷却、Retry-After、模型首次硬截止保持；单户失败隔离，报告/备份按修订去重。恢复按真实日历及旧到新待办推进，不提供历史规划入口。迟到现金权益或历史价格更正可触发必要重述，纯引用/编号/覆盖变化不制造新账单；保留原成交和证据。完整顺序见[流程方案](docs/workflow-design.txt)。自动普通权益采集仅在精确范围、来源和证据均匹配时复用；同轮空待办只复用完整核验的结果。真实缺口、输入变化和过期凭证按原流程处理。互斥锁忙时保留已有恢复点并等待下轮复查。
 
 ## 独立账本与执行命令
 ```sh
@@ -204,6 +206,8 @@ BaoStock提供日历/证券/行情及权益线索，腾讯提供备用价格与�
 程序新建schema4、同一21表账本，普通查询不迁移、不采集、不调用模型。`ledger-apply`接受完整JSON、操作ID和期望修订，不替策略生成交易。`ledger-migrate`保留源1/2兼容；源3须按隔离compact/受控切换流程处理，不重新初始化政策。
 
 `ledger-backup --label LABEL`的LABEL只允许daily/manual/migration；备份数据库、递归引用及自身非密钥规则配置，不含.env。`ledger-restore --backup-id ID --target-root EMPTY_DIR`只恢复到新的空隔离目录，不用今天配置补缺；市场索引有独立恢复边界。连续不完整备份不能挤掉最后完整备份。完整只读核验与显式持久续办分离；分段证明、严格重绑定及完整性边界见[备份校验方案](docs/backup-verification-design.txt)。
+
+自动业务的每个符合备份条件的账务和报表修订分别取得独立 SQLite 快照。盘前紧张时先保留该点的数据库及非密钥配置，递归证据和完整性校验随后续办。备份完成状态以完整 manifest 和验证结果为准。
 
 税务起点与权益身份通过`ledger-apply --action resolve_tax_holding_rule/resolve_event_identity`明确维护；`configs/tax_holding_rules.toml`默认空规则，缺依据保持UNKNOWN/RULE_PENDING。执行层纯查询为：
 
@@ -226,7 +230,7 @@ BaoStock提供日历/证券/行情及权益线索，腾讯提供备用价格与�
 
 运行明细默认30天、压缩归档180天；日备份保留最近30份完整成功daily，manual/migration单列。未解决异常、在途/身份不明进程、金融证据及封口引用优先保护；没有完整保护清单不删除。stdout软轮换10MiB×5仅在相应任务停机时执行，同盘备份不是异机灾备。记录/归档故障不改变财务结果。详见[运行观测](docs/runtime-observability-design.txt)及[存储治理](docs/storage-runtime-governance-design.txt)。
 
-以下维护先生成并审核计划；占位路径须替换为实际回执，apply/rollback只在明确停写窗口执行：
+以下命令中的全大写文件名和标识均为示例占位。先生成并审核实际计划；apply/rollback 只在明确停写窗口执行。
 ```sh
 # 默认零删除计划；校验某份历史原字节SHA（支持已压缩.evidence）。
 .venv/bin/python scripts/storage_cleanup.py

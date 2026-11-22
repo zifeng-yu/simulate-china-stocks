@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from china_stock_sim.market.calendar import TradingCalendar
 from china_stock_sim.market.contracts import DataRequest, aware_time
+from china_stock_sim.market.event_collection_reuse import EventCollectionReuse
 from china_stock_sim.market.freshness import collection_floor, coverage_freshness_issues
 from china_stock_sim.market.preparation import validate_as_of
 from china_stock_sim.market.providers import BaoStockProvider, ProviderError
@@ -193,7 +194,8 @@ def _put_event_coverage(repository, payload, source_responses, *, assembled_at, 
 
 class MarketUpdater:
     def __init__(self, root: Path, *, providers=None, download=True, refresh=False, repair=False,
-                 max_requests=None, budget_seconds=None, clock=None):
+                 max_requests=None, budget_seconds=None, clock=None, reuse_business_session=False,
+                 historical=False):
         settings = load_market_settings(root)
         self.root, self.config = settings.root, settings.config
         self.repository = MarketRepository(self.root)
@@ -203,6 +205,9 @@ class MarketUpdater:
             self.config["request_timeout_seconds"])
         self.benchmarks = settings.benchmarks
         self.download, self.refresh, self.repair = download, refresh, repair
+        self.reuse_business_session = reuse_business_session
+        self.historical = historical
+        self.event_reuse = None
         if repair and not download:
             raise ValueError("缓存修复需要显式允许下载")
         self.maximum = max_requests if max_requests is not None else self.config["max_requests_per_run"]
@@ -232,9 +237,12 @@ class MarketUpdater:
                            resolved_at=self.clock().isoformat())
                 self.repository.save_state("requests", old_key, old)
 
+    def _request_identity(self, source, query, params):
+        return {"source": source, "adapter": getattr(self.providers.get(source), "adapter_version", "1"),
+                "query": query, "params": params}
+
     def _request(self, source, query, params, consume, *, reuse_today=False, min_fetched_at=None):
-        identity = {"source": source, "adapter": getattr(self.providers.get(source), "adapter_version", "1"),
-                    "query": query, "params": params}
+        identity = self._request_identity(source, query, params)
         key = digest(identity)
         previous = self.repository.request_state(key)
         retry_failures = _retry_failures(previous, self.repository, self.providers.get(source))
@@ -249,11 +257,16 @@ class MarketUpdater:
             try:
                 reference = previous["raw_reference"]
                 cached = self.repository.read_validated_raw(reference)
-                fetched_day = aware_time(cached["fetched_at"]).astimezone(
+                fetched = aware_time(cached["fetched_at"])
+                now = self.clock()
+                same_day = fetched.astimezone(ZoneInfo("Asia/Shanghai")).date() == now.astimezone(
                     ZoneInfo("Asia/Shanghai")).date()
-                if (fetched_day == self.clock().astimezone(ZoneInfo("Asia/Shanghai")).date()
-                        and (min_fetched_at is None or min_fetched_at <= aware_time(
-                            cached["fetched_at"]) <= self.clock())):
+                # Permit a bounded overnight continuation. A new business day,
+                # a newer failed request, or an aged response still needs refresh.
+                same_session = (self.reuse_business_session and min_fetched_at is not None
+                                and now - fetched <= timedelta(hours=8))
+                if ((same_day or same_session)
+                        and (min_fetched_at is None or min_fetched_at <= fetched <= now)):
                     self.seen[key] = consume(cached)
                     self._resolve_blocked_requests(key, identity)
                     return self.seen[key]
@@ -390,6 +403,8 @@ class MarketUpdater:
     def _calendar(self, request):
         start = (date.fromisoformat(request.as_of) - timedelta(days=max(550, request.history_sessions * 2))).isoformat()
         end = (date.fromisoformat(request.as_of) + timedelta(days=40)).isoformat()
+        if self.historical and request.history_sessions == 1 and not request.include_indices:
+            start = end = request.as_of
         existing = self.service.calendar(knowledge_cutoff=self.clock(), start=start, end=end)
         rows = existing.data if existing.ready else []
         coverage = TradingCalendar(rows).between(start, end)
@@ -509,6 +524,28 @@ class MarketUpdater:
                     return records
                 self._request("tencent", "prices", fallback, fallback_consume)
 
+    def _coverage_issues(self, code, start, end, coverage, freshness_floor):
+        stale = coverage_freshness_issues(
+            self.repository, coverage.data["_provenance"]["raw_ref"], freshness_floor,
+            knowledge_cutoff=self.clock())
+        if stale:
+            return [{"code": code, **issue} for issue in stale]
+        # A failed or interrupted refresh can invalidate otherwise eligible cached coverage.
+        coverage_time = aware_time(coverage.data["_provenance"]["fetched_at"])
+        for previous in self.repository.states("requests").values():
+            identity = previous.get("identity", {})
+            params = identity.get("params", {})
+            relevant = params.get("code") == code and (
+                identity.get("query") == "events" or (
+                    identity.get("query") == "dividends"
+                    and int(start[:4]) <= params.get("year", -1) <= int(end[:4])))
+            if (relevant and previous.get("state") in {"FAILED", "RUNNING", "PAUSED"}
+                    and aware_time(previous["started_at"]) >= coverage_time):
+                return [{"kind": "EVENT_REFRESH_INCOMPLETE", "code": code,
+                    "start": start, "end": end, "request": identity,
+                    "next_retry_at": previous.get("next_retry_at")}]
+        return []
+
     def _events(self, code, sessions):
         from china_stock_sim.market.events import (
             normalize_baostock_events,
@@ -520,30 +557,13 @@ class MarketUpdater:
         # not merely as of the end of its historical event range.
         freshness_floor = collection_floor(self.job["as_of"])
         coverage = self.service.event_coverage(code, start, end, knowledge_cutoff=self.clock())
-        if coverage.ready and not self.download and not self.refresh:
-            stale = coverage_freshness_issues(
-                self.repository, coverage.data["_provenance"]["raw_ref"], freshness_floor,
-                knowledge_cutoff=self.clock())
-            if stale:
-                self.job["issues"].extend({"code": code, **issue} for issue in stale)
+        if coverage.ready and not self.refresh and (not self.download or self.historical and not self.repair):
+            issues = self._coverage_issues(code, start, end, coverage, freshness_floor)
+            if not issues:
+                return True
+            if not self.download:
+                self.job["issues"].extend(issues)
                 return False
-            # Cache-only evaluation can reuse validated historical coverage, but
-            # must not hide a later failed/in-progress refresh behind that old proof.
-            coverage_time = aware_time(coverage.data["_provenance"]["fetched_at"])
-            for previous in self.repository.states("requests").values():
-                identity = previous.get("identity", {})
-                params = identity.get("params", {})
-                relevant = params.get("code") == code and (
-                    identity.get("query") == "events" or (
-                        identity.get("query") == "dividends"
-                        and int(start[:4]) <= params.get("year", -1) <= int(end[:4])))
-                if (relevant and previous.get("state") in {"FAILED", "RUNNING", "PAUSED"}
-                        and aware_time(previous["started_at"]) >= coverage_time):
-                    self.job["issues"].append({"kind": "EVENT_REFRESH_INCOMPLETE", "code": code,
-                        "start": start, "end": end, "request": identity,
-                        "next_retry_at": previous.get("next_retry_at")})
-                    return False
-            return True
         all_ok, evidence = True, []
         for year in range(date.fromisoformat(start).year, date.fromisoformat(end).year + 1):
             def consume(response, event_year=year):
@@ -582,12 +602,16 @@ class MarketUpdater:
                                   min_fetched_at=freshness_floor)
         # Complete refers to this stated source/category scope, never all possible corporate events.
         if all_ok and announced is not None:
-            _put_event_coverage(self.repository, {"code": code, "date": end, "purpose": "events",
+            payload = {"code": code, "date": end, "purpose": "events",
                 "start": start, "end": end, "complete": True,
                 "refreshed_as_of": self.job["as_of"],
                 "scope": "published_cash_bonus_capital_distributions",
-                "complex_action_absence_proved": False}, [*evidence, announced],
-                assembled_at=self.clock(), repair=self.repair)
+                "complex_action_absence_proved": False}
+            responses = [*evidence, announced]
+            identity = _put_event_coverage(self.repository, payload, responses,
+                                           assembled_at=self.clock(), repair=self.repair)
+            if self.event_reuse is not None:
+                self.event_reuse.remember_coverage(identity, payload, responses)
             return True
         return False
 
@@ -607,6 +631,10 @@ class MarketUpdater:
               self.service.repository.validation_scope(validation)):
             # Holding the exclusive writer lock proves no earlier market writer
             # is active. Preserve its evidence, but do not leave stale RUNNING flags.
+            reuse_events = (self.reuse_business_session and self.download
+                            and not (self.refresh or self.repair or self.historical))
+            blocked_requests = {}
+            self.event_reuse = None
             for table in ("jobs", "requests"):
                 for identity, old in self.repository.states(table).items():
                     if old.get("state") == "RUNNING" and not (
@@ -614,6 +642,19 @@ class MarketUpdater:
                         old.update(state="PAUSED", pause_reason="INTERRUPTED_PREVIOUS_RUN",
                                    recovered_at=self.clock().isoformat())
                         self.repository.save_state(table, identity, old)
+                    if (reuse_events and table == "requests"
+                            and old.get("state") in {"FAILED", "RUNNING", "PAUSED"}):
+                        previous = old.get("identity")
+                        if not isinstance(previous, dict):
+                            reuse_events = False
+                            continue
+                        scope = {field: previous.get(field) for field in ("source", "query", "params")}
+                        blocked_requests.setdefault(digest(scope), set()).add(identity)
+            if reuse_events:
+                try:
+                    self.event_reuse = EventCollectionReuse(self, blocked_requests)
+                except OSError:
+                    pass
             self._state()
             try:
                 if self.repair:
@@ -632,12 +673,16 @@ class MarketUpdater:
                     else:
                         sessions = window.data
                 self.job["sessions"] = sessions
-                if request.price_codes and sessions:
+                if request.price_codes and sessions and (not self.historical or any(
+                        not self.service.security(code, knowledge_cutoff=self.clock()).ready
+                        for code in request.pending_orders)):
                     self._securities(request.as_of)
                 for code in request.ordered_codes:
                     wants_prices = code in request.price_codes
                     has_prices = wants_prices and bool(sessions)
-                    if has_prices:
+                    if has_prices and (not self.historical or code in request.pending_orders
+                                       or not self.service.prices(code, sessions[0], sessions[-1],
+                                                                  knowledge_cutoff=self.clock()).ready):
                         self._prices(code, sessions)
                     ranges = [item for item in request.pending_event_ranges if item.code == code]
                     event_refresh_complete = True
@@ -653,14 +698,18 @@ class MarketUpdater:
                             code, sessions[0], sessions[-1], knowledge_cutoff=self.clock())
                         security.update(prices=facts.state, issues=list(facts.issues))
                     if request.include_events:
+                        event_ranges = ([[sessions[0], sessions[-1]]] if has_prices else [])
+                        event_ranges.extend([item.start, item.end] for item in ranges)
+                        reuse = self.event_reuse
+                        reused = reuse is not None and reuse.permits(code, event_ranges)
                         if has_prices:
-                            event_refresh_complete = self._events(code, sessions)
+                            event_refresh_complete = reused or self._events(code, sessions)
                             coverage = self.service.event_coverage(
                                 code, sessions[0], sessions[-1], knowledge_cutoff=self.clock())
                             security.update(event_coverage=coverage.state,
                                             event_issues=list(coverage.issues))
                         for item in ranges:
-                            refreshed = self._events(code, [item.start, item.end])
+                            refreshed = reused or self._events(code, [item.start, item.end])
                             coverage = self.service.event_coverage(
                                 code, item.start, item.end, knowledge_cutoff=self.clock())
                             event_refresh_complete = event_refresh_complete and refreshed
@@ -673,6 +722,13 @@ class MarketUpdater:
                         security.update(events=events.state,
                                         event_refresh_complete=event_refresh_complete)
                         security["event_issues"].extend(events.issues)
+                        if (reuse is not None and not reused and event_refresh_complete
+                                and time.monotonic() - self.started < self.budget - 5
+                                and events.state in {"READY", "CONFLICT"}
+                                and security["event_coverage"] in {"READY", "NOT_REQUESTED"}
+                                and all(item["state"] == "READY"
+                                        for item in security["pending_event_ranges"])):
+                            reuse.remember(code, event_ranges)
                         self.job["event_conflicts"].extend(
                             {"code": code, "event_id": issue["event_id"],
                              "details": issue["details"]}
@@ -723,6 +779,9 @@ class MarketUpdater:
                 self.job.update(state="ERROR", error=str(exc))
                 raise
             finally:
+                if self.event_reuse is not None:
+                    self.job["event_collection_reuse_hits"] = self.event_reuse.hits
+                    self.event_reuse = None
                 self._state()
 
 

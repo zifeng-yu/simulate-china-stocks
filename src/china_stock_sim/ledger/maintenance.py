@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import tomllib
 from contextlib import closing
 from decimal import ROUND_HALF_UP, Decimal
@@ -37,7 +38,9 @@ from china_stock_sim.ledger.schema import (
     validate_accounts,
 )
 from china_stock_sim.ledger.store import readonly_connection
+from china_stock_sim.market.contracts import aware_time
 from china_stock_sim.market.storage import write_json
+from china_stock_sim.runtime.recording import stage
 
 BACKUP_CONFIGS = ('default.toml', 'execution_rules.toml', 'tax_holding_rules.toml',
                   'preparation.toml')
@@ -196,22 +199,33 @@ def _copy_evidence(root, destination_root, item, *, link_batch=None, verified_fi
     immutable = (item.get('kind') in {'evidence_object', 'source_object', 'market_snapshot'}
                  or item['path'].startswith('data/plans/'))
     linked = False
-    if immutable:
+    if destination.exists():
+        if file_hash(destination) != item['sha256']:
+            raise ValueError('已复制的备份证据摘要不符')
+        linked = destination.samefile(source)
+    elif immutable:
         try:
             os.link(source, destination)
             linked = True
         except OSError:
             pass
-    if not linked:
-        shutil.copyfile(source, destination)
+    if not linked and not destination.exists():
+        fd, temporary = tempfile.mkstemp(prefix='.evidence-', dir=destination.parent)
+        os.close(fd)
+        try:
+            shutil.copyfile(source, temporary)
+            os.replace(temporary, destination)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
     after = link_identity(source)
     destination_guard = link_identity(destination)
-    unchanged = permitted(before, after, 1) if linked else before == after
+    changed_link = linked and before != after
+    unchanged = permitted(before, after, 1) if changed_link else before == after
     if (not unchanged or (linked and not destination.samefile(source))
             or file_hash(destination) != item['sha256'] or link_identity(source) != after
             or link_identity(destination) != destination_guard):
         raise ValueError('备份期间证据变化')
-    if linked and link_batch is not None:
+    if changed_link and link_batch is not None:
         link_batch.linked(source, before, after, item['sha256'])
     if verified_files is not None:
         verified_files.append({'path': item['path'], 'sha256': item['sha256'],
@@ -388,42 +402,47 @@ class MaintenanceMixin:
         except (ValueError, OSError, sqlite3.Error) as exc:
             return {'state': 'INTEGRITY_ERROR', 'reason': str(exc), 'read_only': True}
 
-    def _backup_locked(self, label, *, legacy=False):
+    def _backup_locked(self, label, *, legacy=False, captured=None):
         if label not in {'daily', 'manual', 'migration'}:
             raise ValueError('备份类型必须是daily/manual/migration')
-        identity = f'{label}-{self._now().strftime("%Y%m%dT%H%M%S")}-{uuid4().hex[:12]}'
+        identity = (captured['backup_id'] if captured else
+                    f'{label}-{self._now().strftime("%Y%m%dT%H%M%S")}-{uuid4().hex[:12]}')
         folder = local_path(self.root, f'data/backups/ledger/{identity}')
-        folder.mkdir(parents=True)
+        folder.mkdir(parents=True, exist_ok=bool(captured))
         destination = folder / 'ledger.sqlite3'
         link_batch = VerifiedLinkBatch(self.root)
         try:
-            with closing(readonly_connection(self.settings.database)) as source:
+            with closing(readonly_connection(destination if captured else self.settings.database)) as source:
                 source.execute('BEGIN')
                 version = check_schema(source, legacy=legacy)
                 validate_accounts(source, self.settings)
-                evidence = self._evidence_inventory(source, legacy=version == 1)
-                configuration = {'files': _config_files(self.root),
+                evidence = stage('backup.evidence_inventory', lambda:
+                                 self._evidence_inventory(source, legacy=version == 1))
+                configuration = {'files': captured['configuration'] if captured else _config_files(self.root),
                                  'source': 'backup_time_non_secret_configuration'}
-                with closing(sqlite3.connect(destination)) as copy:
-                    source.backup(copy)
-                    if copy.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
-                        raise ValueError('备份库完整性检查失败')
+                if not captured:
+                    stage('backup.sqlite_copy', lambda: self._copy_backup_database(source, destination))
                 amounts = dict(source.execute('SELECT account_id,SUM(amount_fen) FROM cash_entries GROUP BY account_id'))
             storage = {'hardlinked_files': 0, 'copied_files': 0,
                        'database': 'SQLITE_BACKUP_INDEPENDENT', 'configuration': 'INDEPENDENT_COPY'}
-            core_files = [_verified_backup_file(folder, 'ledger.sqlite3')]
+            core_files = [_verified_backup_file(folder, 'ledger.sqlite3',
+                           captured['database_sha256'] if captured else None)]
             copied_evidence = []
-            for item in evidence['files']:
-                mode = _copy_evidence(self.root, folder / 'evidence', item,
-                                      link_batch=link_batch, verified_files=copied_evidence)
-                storage['hardlinked_files' if mode == 'HARDLINK' else 'copied_files'] += 1
+            def copy_members():
+                for item in evidence['files']:
+                    mode = _copy_evidence(self.root, folder / 'evidence', item,
+                                          link_batch=link_batch, verified_files=copied_evidence)
+                    storage['hardlinked_files' if mode == 'HARDLINK' else 'copied_files'] += 1
+            stage('backup.evidence_copy', copy_members)
             for item in configuration['files']:
                 copied = folder / 'configuration' / item['path']
-                copied.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(local_path(self.root, item['path']), copied)
+                if not captured:
+                    copied.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(local_path(self.root, item['path']), copied)
                 core_files.append(_verified_backup_file(folder,
                     'configuration/' + item['path'], item['sha256']))
-            manifest = {'backup_id': identity, 'label': label, 'created_at': self._now().isoformat(),
+            manifest = {'backup_id': identity, 'label': label,
+                        'created_at': captured['created_at'] if captured else self._now().isoformat(),
                         'schema_version': version, 'database_sha256': core_files[0]['sha256'],
                         'balances_fen': amounts, 'evidence': evidence, 'configuration': configuration,
                         'storage': storage,
@@ -440,7 +459,8 @@ class MaintenanceMixin:
                                     key=lambda p: (json.loads((p / 'manifest.json').read_text())['created_at'],
                                                    p.stat().st_mtime_ns), reverse=True)
                 for old in candidates[30:]:
-                    link_batch.remove_backup(old, file_hash)
+                    if old != folder:
+                        stage('backup.retention', lambda path=old: link_batch.remove_backup(path, file_hash))
             # One bounded cache pass after all links and retention unlinks. A
             # cache failure cannot invalidate the completed backup operation.
             try:
@@ -451,8 +471,10 @@ class MaintenanceMixin:
                 'file_identity': link_batch.current_guard(
                     owned_regular(folder / 'evidence', item['path']),
                     item['verified_guard'], item['sha256'])['stamp']} for item in copied_evidence]
-            _remember_backup(self.root, folder, manifest,
-                             core_files=core_files, evidence_files=verified_evidence)
+            stage('backup.proof', lambda: _remember_backup(
+                self.root, folder, manifest, core_files=core_files, evidence_files=verified_evidence))
+            if captured and (folder / 'failure.json').is_file():
+                owned_regular(folder, 'failure.json').unlink()
             return {**manifest, 'validation_cache': cache_result,
                     'manifest': str((folder / 'manifest.json').relative_to(self.root))}
         except Exception:
@@ -460,6 +482,94 @@ class MaintenanceMixin:
             write_json(folder / 'failure.json', {'backup_id': identity, 'state': 'FAILED',
                                                 'at': self._now().isoformat()})
             raise
+
+    @staticmethod
+    def _copy_backup_database(source, destination):
+        with closing(sqlite3.connect(destination)) as copy:
+            source.backup(copy)
+            if copy.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                raise ValueError('备份库完整性检查失败')
+
+    def capture_workflow_backup(self, backup_id, versions):
+        """Capture each workflow revision independently before deferring evidence work."""
+        if not re.fullmatch(r'daily-workflow-[0-9a-f]{64}', backup_id):
+            raise ValueError('无效的自动备份标识')
+        folder = owned_regular(self.root, 'data/backups/ledger/' + backup_id)
+        with ledger_lock(self.root):
+            if folder.exists():
+                try:
+                    capture = self._workflow_backup_capture(folder)
+                except (OSError, ValueError, KeyError, TypeError):
+                    return {'state': 'INTEGRITY_ERROR', 'reason': 'CAPTURED_BACKUP_UNAVAILABLE'}
+                if capture['versions'] != versions:
+                    raise ValueError('自动备份修订身份不一致')
+                return {'state': 'READY', 'backup_id': backup_id, 'created_at': capture['created_at']}
+            folder.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='.capture-', dir=folder.parent) as temp:
+                staging = Path(temp).resolve()
+                config = _config_files(self.root)
+                with closing(readonly_connection(self.settings.database)) as db:
+                    db.execute('BEGIN')
+                    check_schema(db)
+                    observed = [[row['account_id'], json.loads(row['data'])['account_revision'],
+                                 json.loads(row['data'])['report_revision']] for row in db.execute(
+                                     'SELECT account_id,data FROM account_state ORDER BY account_id')]
+                    if observed != versions:
+                        return {'state': 'STALE_ACCOUNT', 'reason': 'BACKUP_REVISIONS_CHANGED'}
+                    self._copy_backup_database(db, staging / 'ledger.sqlite3')
+                for item in config:
+                    destination = staging / 'configuration' / item['path']
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(local_path(self.root, item['path']), destination)
+                    _verified_backup_file(staging, 'configuration/' + item['path'], item['sha256'])
+                capture = {'backup_id': backup_id, 'created_at': self._now().isoformat(),
+                           'database_sha256': file_hash(staging / 'ledger.sqlite3'),
+                           'configuration': config, 'versions': versions}
+                write_json(staging / 'capture.json', capture)
+                os.replace(staging, folder)
+            return {'state': 'READY', 'backup_id': backup_id, 'created_at': capture['created_at']}
+
+    def _workflow_backup_capture(self, folder):
+        capture = json.loads(owned_regular(folder, 'capture.json').read_text())
+        if capture['backup_id'] != folder.name or not isinstance(capture['configuration'], list):
+            raise ValueError('自动备份取样身份不一致')
+        aware_time(capture['created_at'])
+        reject_credentials(capture)
+        return capture
+
+    def pending_workflow_backups(self):
+        root = owned_regular(self.root, 'data/backups/ledger')
+        rows = []
+        for folder in root.glob('daily-workflow-*'):
+            if not re.fullmatch(r'daily-workflow-[0-9a-f]{64}', folder.name) or folder.is_symlink():
+                continue
+            path = owned_regular(folder, 'manifest.json')
+            try:
+                if (not (folder / 'failure.json').exists()
+                        and json.loads(path.read_text())['state'] == 'COMPLETE'):
+                    continue
+            except (OSError, KeyError, ValueError, TypeError):
+                pass
+            try:
+                captured = self._workflow_backup_capture(folder)
+                rows.append({'backup_id': folder.name, 'created_at': captured['created_at']})
+            except (OSError, ValueError, KeyError, TypeError):
+                rows.append({'backup_id': folder.name, 'created_at': '',
+                             'reason': 'CAPTURED_BACKUP_UNAVAILABLE'})
+        return sorted(rows, key=lambda row: (row['created_at'], row['backup_id']))
+
+    def finish_workflow_backup(self, backup_id):
+        if not re.fullmatch(r'daily-workflow-[0-9a-f]{64}', backup_id):
+            raise ValueError('无效的自动备份标识')
+        with ledger_lock(self.root), verification_scope(self.root, persist=True):
+            folder = owned_regular(self.root, 'data/backups/ledger/' + backup_id)
+            try:
+                capture = self._workflow_backup_capture(folder)
+                _verified_backup_file(folder, 'ledger.sqlite3', capture['database_sha256'])
+            except (OSError, ValueError, KeyError, TypeError):
+                return {'state': 'INTEGRITY_ERROR', 'backup_id': backup_id,
+                        'reason': 'CAPTURED_BACKUP_UNAVAILABLE'}
+            return self._backup_locked('daily', captured=capture)
 
     def backup(self, *, label='daily'):
         with ledger_lock(self.root), verification_scope(self.root, persist=True):

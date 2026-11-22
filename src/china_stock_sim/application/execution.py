@@ -262,6 +262,10 @@ class ExecutionApplication:
             receipt = self.ledger.apply_execution_results(account_id, {'results': selected},
                 operation_id=operation_id, expected_revision=revision)
             receipts.append(receipt)
+            for failure in receipt.get('results', [receipt]):
+                if failure['state'] == 'BUSY':
+                    return {**failure, 'completion_status': 'PARTIAL', 'account_id': account_id,
+                            'plan_id': plan_id, 'receipts': receipts, 'calculations': calculations}
             if exhausted():
                 return stopped()
             current = self.match(account_id, plan_id, knowledge_cutoff=cutoff)
@@ -285,6 +289,8 @@ class ExecutionApplication:
             result['step_receipt'] = self.ledger.record_step_result(account_id, step,
                 operation_id='execution-step:' + policy_digest(step),
                 expected_revision=current['account_revision'])
+            if result['step_receipt']['state'] == 'BUSY':
+                return {**result, **result['step_receipt'], 'completion_status': 'PARTIAL'}
             if result['step_receipt']['state'] not in {'APPLIED', 'ALREADY_APPLIED'}:
                 result['workflow_warning'] = {'kind': 'STEP_RECORD_FAILED',
                     'retry': '调用相同settle补记步骤；已终态订单不重新撮合',

@@ -8,10 +8,10 @@ from china_stock_sim.config import load_settings
 from china_stock_sim.ledger.account_policies import AccountPoliciesMixin
 from china_stock_sim.ledger.corporate import CorporateActionsMixin
 from china_stock_sim.ledger.evidence import EvidenceMixin
-from china_stock_sim.ledger.kernel import LedgerError, LedgerKernel
+from china_stock_sim.ledger.kernel import LedgerError, LedgerKernel, sqlite_write_error
 from china_stock_sim.ledger.maintenance import MaintenanceMixin
 from china_stock_sim.ledger.queries import QueriesMixin
-from china_stock_sim.ledger.statement_inputs import StatementInputsMixin
+from china_stock_sim.ledger.statement_inputs import StatementInputsMixin, _review_index
 from china_stock_sim.ledger.statements import StatementsMixin
 from china_stock_sim.ledger.strategy_decisions import StrategyDecisionsMixin
 from china_stock_sim.ledger.trading import TradingMixin
@@ -26,6 +26,22 @@ class LedgerService(StatementInputsMixin, StrategyDecisionsMixin, AccountPolicie
             settings = load_settings(settings)
         super().__init__(settings, market=market if market is not None else MarketDataService(settings.root),
                          clock=clock, test_mode=test_mode)
+
+
+    def workflow_due_guard(self, account_id):
+        """Tie the workflow snapshot to the statement index used by the comparison."""
+        index = _review_index(self.root, account_id)
+
+        def stamp():
+            try:
+                info = index.stat()
+                return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+            except FileNotFoundError:
+                return None
+
+        before = stamp()
+        state = super().workflow_due_guard(account_id)
+        return (state, before) if state is not None and stamp() == before else None
 
 
 def _write_result(method):
@@ -49,7 +65,7 @@ def _write_result(method):
         except (ValueError, KeyError, TypeError) as exc:
             return {'state': 'INVALID_INPUT', 'reason': str(exc)}
         except (OSError, sqlite3.Error) as exc:
-            return {'state': 'INTEGRITY_ERROR', 'reason': str(exc)}
+            return sqlite_write_error(exc, 'PRECHECK')
     return checked
 
 

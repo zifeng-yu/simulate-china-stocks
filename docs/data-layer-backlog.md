@@ -76,7 +76,7 @@ D17的UNKNOWN指字段状态，顶层仍使用统一DataResult状态。未知可
 
 快照已直接支持operation/event_ids；显式ID限定单证券，保存content.event_query及完整结果与依赖。额外历史coverage用相同参数和cutoff重新调用公开`event_coverage`校验并比对，不误称`read_snapshot`会核验未包含的观测。事件源ID可能随日期变化，仍由账本case_id/别名/疑似重复待核解决业务身份，数据层不读账户。
 
-D15—D17的要求、代码与测试逐项映射见[数据扩展需求映射](../logs/data-ledger-extension-2026-10-29-requirements.json)。受控故障和真实缓存复核分别留证，原始结果保留在[扩展验收](../logs/data-ledger-extension-2026-10-29-verification.json)；当前程序回归及数据状态以本文件最新结果为准。
+D15—D17的要求、代码与测试逐项映射见[数据扩展需求映射](../logs/data-ledger-extension-2026-10-29-requirements.json)。受控故障和真实缓存复核分别留证，原始结果保留在[扩展验收](../logs/data-ledger-extension-2026-10-29-verification.json)；当前程序回归及实际数据状态见[实施状态](implementation-status.md)。
 
 额外税基字段按当前来源能力明确UNKNOWN，普通现金金额和日期独立检查。已知税基值绑定、跨年暂停恢复、错误/冲突/损坏等行为通过隔离夹具验证，不宣称免费来源已提供这些事实。
 

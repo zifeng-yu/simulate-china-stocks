@@ -93,6 +93,7 @@ def verification_identity():
              'common/fees.py', 'common/sizing.py', 'config.py', 'ledger/statement_inputs.py',
              'market/statement_fingerprint.py', 'market/service.py', 'market/events.py',
              'market/repository.py', 'market/raw_validation.py', 'market/storage.py',
+             'market/statement_changes.py',
              'market/freshness.py', 'market/calendar.py', 'market/quality.py',
              'market/tax_facts.py', 'application/workflow.py', 'ledger/document_objects.py',
              'common/evidence_objects.py', 'ledger/maintenance.py', 'ledger/schema.py',

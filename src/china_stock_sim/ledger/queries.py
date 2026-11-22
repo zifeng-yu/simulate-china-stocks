@@ -201,6 +201,34 @@ class QueriesMixin:
             'report_pending': tx.state['report_revision'] > tx.state.get('last_rendered_revision', 0),
         })
 
+    def workflow_due_guard(self, account_id):
+        """Bind the narrow revision and database identity used by a recovery read."""
+        path = self.settings.database
+
+        def identity(file):
+            info = file.stat()
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        def stamp():
+            try:
+                wal = identity(path.with_name(path.name + '-wal'))
+            except FileNotFoundError:
+                wal = None
+            return identity(path), wal
+
+        before = stamp()
+
+        def read(tx):
+            return (tx.db.execute('PRAGMA schema_version').fetchone()[0],
+                    tx.db.execute('PRAGMA user_version').fetchone()[0],
+                    *(tx.state.get(field) for field in (
+                        'account_revision', 'report_revision', 'last_rendered_revision',
+                        'simulation_start_session', 'settled_through', 'valued_through',
+                        'restate_from', 'restate_through')))
+
+        state = self._read(account_id, read)
+        return (before, state) if stamp() == before else None
+
     def workflow_status(self, account_id, *, through=None):
         """Recovery metadata only. This view never claims a full audit was performed."""
         end = session_date(through) if through is not None else None

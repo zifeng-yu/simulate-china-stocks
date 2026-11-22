@@ -25,16 +25,144 @@ def test_subphase_does_not_confuse_persisted_operation_with_finished_business(ph
     assert stage_outcome(phase, result)['state'] == state
 
 
-def observed_app(settings):
+def observed_app(settings, now=NOW):
     app = object.__new__(WorkflowApplication)
     app.settings, app.run_id = settings, 'observed'
     app.observing = True
+    app.scheduled = False
     app.journal = WorkflowJournal(settings)
-    app.clock = lambda: NOW
+    app.clock = lambda: now
     app.deadline = monotonic() + 60
     app.observation_context = {'business_session': '2026-10-30', 'target_session': '2026-11-02'}
-    app.journal.start(app.run_id, now=NOW)
+    app.journal.start(app.run_id, now=now)
     return app
+
+
+@pytest.mark.parametrize(('at', 'collection_budget'), [('08:45:00', 60), ('08:58:00', 0)])
+def test_scheduled_tick_reserves_cutoff_time_before_starting_cold_report(settings, at, collection_budget):
+    app = observed_app(settings, now='2026-11-02T' + at + '+08:00')
+    app.scheduled = True
+    settings.raw['strategies']['s1']['enabled'] = True
+    app.steps = []
+    schedule = {'state': 'READY', 'completed_session': '2026-10-30',
+                'planning_target': '2026-11-02', 'plan_allowed': True}
+    app._schedule = lambda: schedule
+    app._accounts = lambda: [{'account_id': 'S1'}]
+    calls = []
+    app.ledger = SimpleNamespace(
+        revision_state=lambda _: {'simulation_start_session': '2026-10-30'},
+        get_plan_header=lambda *args, **kwargs: {'plan_id': 'p'} if 'plan' in calls else None,
+        get_account_policy=lambda *args: {'policy': {'strategy_id': 'S1'}, 'definition': {'uses_model': False}})
+    app._remaining = lambda: 60
+    app._collect = lambda *args, **kwargs: calls.append(('collection_budget', app._data_budget()))
+    app._refresh_inputs = lambda *args: {'state': 'ALREADY_APPLIED'}
+    app._due = lambda *args: []
+
+    def plan(account, actual):
+        assert account == 'S1' and actual == schedule
+        calls.append('plan')
+        return {'state': 'FROZEN'}
+
+    app._plan = plan
+    app._report = lambda **kwargs: calls.append('report')
+    app._backup = lambda day: calls.append('backup')
+    assert app._run(False)['state'] == 'COMPLETE'
+    assert calls == [('collection_budget', collection_budget), 'plan', 'report', 'backup']
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_unfrozen_account_keeps_the_next_scheduled_check_available(settings, enabled):
+    app = observed_app(settings, now='2026-11-02T07:45:00+08:00')
+    app.scheduled = True
+    settings.raw['strategies']['s1']['enabled'] = enabled
+    app.steps = []
+    app._remaining = lambda: 3600
+    app._schedule = lambda: {'state': 'READY', 'completed_session': '2026-10-30',
+                             'planning_target': '2026-11-02', 'plan_allowed': True}
+    app._accounts = lambda: [{'account_id': 'S1'}]
+    app.ledger = SimpleNamespace(
+        revision_state=lambda _: {'simulation_start_session': '2026-10-30'},
+        get_plan_header=lambda *a, **kw: None,
+        get_account_policy=lambda *a: {'policy': {'strategy_id': 'S1'}, 'definition': {'uses_model': False}})
+    app._collect = lambda *a, **kw: None
+    app._refresh_inputs = lambda *a: {'state': 'ALREADY_APPLIED'}
+    app._due = lambda *a: []
+    app._plan = lambda *a: {'state': 'WAITING_DATA' if enabled else 'SKIPPED'}
+    reports = []
+    app._report = lambda **kw: reports.append(kw)
+
+    def backup(day):
+        assert app.defer_backup is enabled
+
+    app._backup = backup
+    assert app._run(False)['state'] == ('PARTIAL' if enabled else 'COMPLETE')
+    assert bool(reports) is not enabled
+    assert any(step.get('reason') == 'PLANNING_WINDOW_RESERVED' for step in app.steps) is enabled
+
+
+@pytest.mark.parametrize('blocked', ['entitlements_before', 'execution', 'entitlements_after', 'close'])
+def test_settlement_busy_waits_without_running_any_later_financial_stage(settings, blocked):
+    app = observed_app(settings)
+    busy = {'state': 'BUSY', 'reason': 'LEDGER_DATABASE_BUSY', 'transaction_phase': 'COMMIT'}
+    calls = []
+
+    def step(name, ok, waiting):
+        calls.append(name)
+        return waiting if name == blocked else ok
+
+    app.days = SimpleNamespace(
+        before_execution=lambda *a: step('entitlements_before', {}, {'actions': [{'result': busy}]}),
+        after_execution=lambda *a, **kw: step('entitlements_after', {}, {'tax': busy}),
+        close=lambda *a: step('close', {}, {'receipt': busy}))
+    app.ledger = SimpleNamespace(
+        get_plan_header=lambda *a, **kw: {'plan_id': 'frozen'},
+        workflow_status=lambda *a, **kw: {'orders': []})
+    app.execution = SimpleNamespace(settle=lambda *a, **kw: step(
+        'execution', {'state': 'APPLIED'}, {**busy, 'completion_status': 'PARTIAL'}))
+    result = app._settle_day('S1', '2026-10-30')
+    assert result.items() >= busy.items()
+    assert calls[-1] == blocked
+    last_phase = phases(app)[-1]
+    assert last_phase['phase'] == blocked and last_phase['state'] == 'WAITING'
+    assert last_phase['result'].items() >= busy.items()
+
+
+def test_historical_collection_restarts_at_earlier_already_saved_marker(settings):
+    app = observed_app(settings)
+    app.steps = []
+    settings.raw['market']['enabled'] = True
+    settings.raw['execution']['enabled'] = True
+    early, late, end = '2026-10-27', '2026-10-28', '2026-10-30'
+    remaining = [late]
+    settled = []
+    refreshed = []
+    app._schedule = lambda: {'state': 'READY', 'completed_session': end, 'planning_target': None}
+    app._accounts = lambda: [{'account_id': 'S1'}]
+    app.ledger = SimpleNamespace(revision_state=lambda _: {'simulation_start_session': early})
+    app._due = lambda *a: list(remaining)
+    app._collect = lambda *a, **kw: None
+
+    def refresh(*args):
+        refreshed.append(args)
+        if len(refreshed) == 1 or not remaining:
+            return {'state': 'ALREADY_APPLIED'}
+        if not settled:
+            remaining[:] = [early, late]
+        return {'state': 'ALREADY_APPLIED', 'restate_from': remaining[0]}
+
+    def settle(account, day):
+        assert day == remaining.pop(0)
+        settled.append(day)
+        return {'state': 'COMPLETE'}
+
+    app._refresh_inputs = refresh
+    app._settle_day = settle
+    app._failure_fingerprint = lambda *a: None
+    app._report = lambda **kw: None
+    app._backup = lambda day: None
+    app._plan = lambda *a: {'state': 'SKIPPED'}
+    assert app._run(False)['state'] == 'COMPLETE'
+    assert settled == [early, late]
 
 
 def phases(app):

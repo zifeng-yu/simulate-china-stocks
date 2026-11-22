@@ -7,7 +7,7 @@
 
 现行上传按docs/publishing-schedule-design.txt的PS01—PS12使用上海09:00/21:00及最近已到时点去重；三项任务名称、15分钟补检与分工保持。日期化安装/测试记录只证明当时事实，当前启用和维护状态统一见docs/implementation-status.md。
 当前进度、真实数据截止、用途就绪与最新回归只在docs/implementation-status.md维护；机器读取logs/project-current-state.json。本文保留本层契约及明确日期的验收事实，日期日志不随当前状态刷新。
-2026-11-03存储与运行治理：docs/storage-runtime-governance-design.txt是SG01—SG18及长期计划读取补充的唯一专项附件。schema4、紧凑证据/索引、按需读取、验证复用、受控迁移清理和运行留存已经实现并分别开展隔离验收；本轮全量、生产切换、清理与恢复运行须按实际收据核验，不能把程序完成写成已上线。当前进度和正式状态只在唯一状态入口维护。
+2026-11-03存储与运行治理：docs/storage-runtime-governance-design.txt是SG01—SG18及长期计划读取补充的唯一专项附件。schema4、紧凑证据/索引、按需读取、验证复用、受控迁移清理和运行留存已经实现并分别开展隔离验收；正式库使用账本schema4。迁移、清理和恢复运行分别保留日期化证据。自动普通权益采集和同轮空待办复用由docs/workflow-design.txt第十八节定义。当前运行只在唯一状态入口维护。
 运行观测RO01—RO12及受控留存见docs/runtime-observability-design.txt；历史测试和在途采样仅证明发生时范围，实际运行状态见两个当前入口。
 本机日终运行 · 独立账户（默认三种策略） · 先有账本和看板
 设计日期：2026-10-28；运行首页契约补充：2026-11-02（IMPLEMENTED_AND_AUTOMATED_ACCEPTED）；既有验收见当前入口；时区：Asia/Shanghai（北京时间）

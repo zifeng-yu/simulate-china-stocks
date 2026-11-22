@@ -512,6 +512,21 @@ class MarketDataService:
 
         return fingerprint(self.repository, method, kwargs)
 
+    def statement_input_dependencies(self, method, kwargs):
+        from china_stock_sim.market.statement_fingerprint import fingerprint
+
+        return fingerprint(self.repository, method, kwargs, include_files=True)
+
+    def statement_dependencies_unchanged(self, files):
+        from china_stock_sim.market.statement_fingerprint import files_unchanged
+
+        return files_unchanged(self.repository, files)
+
+    def statement_changes(self, checkpoint, *, knowledge_cutoff):
+        from china_stock_sim.market.statement_changes import changes
+
+        return changes(self.repository, checkpoint, knowledge_cutoff)
+
     def revisions(self, kind, code, start=None, end=None):
         facts = self._facts(kind, code=normalize_code(code), start=start, end=end, latest=False)
         if not facts.ready:

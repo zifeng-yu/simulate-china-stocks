@@ -15,7 +15,7 @@ from china_stock_sim.ledger.queries import (
     latest_statements,
     pending_cases,
 )
-from china_stock_sim.ledger.statement_inputs import _projection
+from china_stock_sim.ledger.statement_inputs import _projection, proposal_comparison_scope
 from china_stock_sim.market.calendar import TradingCalendar
 from china_stock_sim.market.contracts import aware_time, session_date
 
@@ -49,7 +49,7 @@ def _financial_value(value, field=None):
     return value
 
 
-def _statement_semantics(statement):
+def _statement_semantics(statement, proposal_scope=None):
     """Full daily economics plus consumed input meaning; audit timing stays historical."""
     ignored = {'id', 'statement_revision', 'account_revision', 'report_status',
         'knowledge_cutoff', 'snapshot_ids', 'data_evidence', 'processed_at',
@@ -61,7 +61,7 @@ def _statement_semantics(statement):
     for item in statement.get('data_evidence', ()):
         queries.append({'method': item['method'], 'kwargs': {
             key: child for key, child in item['kwargs'].items() if key != 'knowledge_cutoff'},
-            'result': _projection(item['method'], item['result'], statement['session'])})
+            'result': _projection(item['method'], item['result'], statement['session'], proposal_scope)})
     value['input_semantics'] = sorted(queries, key=canonical)
     return canonical(_financial_value(value))
 
@@ -397,7 +397,9 @@ class StatementsMixin:
             # Read only this day's actual stored row, not the invalidation overlay
             # used by consumer views. Compare before any snapshot/CAS is created.
             original = tx.get('daily_nav', current['id']) if current else None
-            if original is not None and _statement_semantics(original) == _statement_semantics(statement):
+            scope = proposal_comparison_scope(tx) if original is not None else None
+            if (original is not None
+                    and _statement_semantics(original, scope) == _statement_semantics(statement, scope)):
                 progressed = self._advance_statement_progress(tx, day, original, cutoff)
                 if not progressed:
                     return {'state': 'ALREADY_APPLIED', 'statement': original,

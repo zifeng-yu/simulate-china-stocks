@@ -112,8 +112,12 @@ def test_large_frozen_input_keeps_homepage_small_and_full_audit_exports_intact(
     assert [reporting.homepage_execution(row) for row in exported['fills']] == embedded['fills'] == embedded['audit']['fills']
     view = AuditView(output.with_suffix('.html').read_text())
     assert json.loads(''.join(view.text)) == exported
-    assert '../strategies/LLM-audit.json' in page.account_links['LLM']
-    assert '../strategies/LLM-audit.html' in page.account_links['LLM']
+    generation = next(href for href in page.account_links['LLM']
+                      if href.startswith('../strategies/') and href.endswith('/LLM-audit.json'))
+    assert (book.settings.report.parent / generation).read_bytes() == output.read_bytes()
+    generation_view = generation.removesuffix('.json') + '.html'
+    assert generation_view in page.account_links['LLM']
+    assert (book.settings.report.parent / generation_view).read_bytes() == output.with_suffix('.html').read_bytes()
     assert all(audit == original for audit, original in captured)
     assert all(report == original for report, original in captured_reports)
     assert book.settings.database.read_bytes() == before_database

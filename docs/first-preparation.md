@@ -297,7 +297,7 @@ SC01—SC04于2026-11-01完成实现、生产重建及独立验收；具体当�
 | 旧工程逻辑 | 本仓库落点 | 采用方式 |
 |---|---|---|
 | `src/ashare/data.py` 的 `_worker_unlocked` | `market/providers/baostock.py` | 子进程硬超时、固定结果标记；移除旧入口与审批依赖 |
-| `scripts/probe_worker.py` 的 `bsframe` | `market/providers/worker.py` | 保留分页前后错误检查，改为白名单查询 |
+| 早期独立探针原型的 `bsframe` | `market/providers/worker.py` | 保留分页前后错误检查，改为白名单查询 |
 | `src/ashare/bao_inputs.py` | `market/quality.py` | 明确停牌规则与严格数值校验 |
 | `src/ashare/rolling_fetch.py` | `market/preparation.py`、`storage.py` | 请求身份、日期集合及恢复思想 |
 | `src/ashare/universe.py` | `market/universe.py` | 完整窗口、确定性排序；采用当前 121/20/100 参数 |

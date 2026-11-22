@@ -5,7 +5,7 @@ from html import escape
 
 STATE_LABELS = {
     'SCHEDULED': '待定时运行', 'PENDING': '等待前序步骤', 'WAITING': '等待处理',
-    'WAITING_DATA': '等待数据', 'COOLDOWN': '等待重试', 'RUNNING': '运行中',
+    'WAITING_DATA': '等待数据', 'COOLDOWN': '等待重试', 'BUSY': '账本繁忙，等待续办', 'RUNNING': '运行中',
     'COMPLETE': '运行完成', 'COMPLETED': '运行完成', 'READY': '已就绪',
     'FROZEN': '计划已冻结', 'FAILED': '运行失败', 'PARTIAL': '部分完成',
     'INTERRUPTED': '运行中断', 'DISABLED': '未启用', 'NOT_REQUIRED': '本日无需执行',
@@ -40,7 +40,7 @@ def _tone(state):
         return 'active'
     if state in {'FAILED', 'INTERRUPTED', 'MISSED', 'MISSED_CUTOFF'}:
         return 'error'
-    if state in {'WAITING', 'WAITING_DATA', 'COOLDOWN', 'PARTIAL', 'MAINTENANCE'}:
+    if state in {'WAITING', 'WAITING_DATA', 'COOLDOWN', 'BUSY', 'PARTIAL', 'MAINTENANCE'}:
         return 'warning'
     return 'neutral'
 
@@ -176,6 +176,16 @@ def render_home(status, *, scope='local', cloud_publication=None):
         pub_rows += f'<div><dt>下一次计划同步</dt><dd>{_date(publication.get("next_due_at"))}</dd></div>'
     if publication.get('last_error'):
         publish_detail += ' 最近一次同步未成功，保留上一份完整页面，等待重试。'
+    delivered = publication.get('trading_revisions') or {}
+    if scope == 'local' and isinstance(delivered, dict):
+        behind = []
+        for account in status.get('accounts', []):
+            identity, local = account.get('account_id'), account.get('last_rendered_revision')
+            remote = delivered.get(identity)
+            if type(local) is int and type(remote) is int and local > remote:
+                behind.append(f'{identity}（本机 {local}，云端 {remote}）')
+        if behind:
+            pub_rows += '<div><dt>待同步的交易页修订</dt><dd>' + _text('、'.join(behind)) + '</dd></div>'
     freshness = {
         'scope': scope, 'sampled_at': source_time,
         'stale_after_seconds': (status.get('freshness') or {}).get('local_stale_after_seconds', 1800),

@@ -160,7 +160,25 @@ def test_scope_unions_current_historical_pending_and_future_policy_window(world)
     assert len(request.pending_event_ranges) == 1 and request.pending_event_ranges[0].start == old['start']
     assert request.ordered_codes[0] in request.holdings and set(request.ordered_codes) == set(CODES)
     assert scope['target_session'] == NEXT and ('B', NEXT) in accounts.policy_reads
+    assert ('A', DAY) in accounts.policy_reads
     assert accounts.inputs == before
+
+
+def test_historical_ready_scope_does_not_fetch_when_resumed_after_midnight(world):
+    adapter, _, accounts, clock, calls, _ = world
+    assert adapter.collect(DAY, candidates=CODES[:1], include_indices=False,
+                           download=True)['state'] == 'COMPLETE'
+    accounts.inputs['A'] = {'holdings': [CODES[0]], 'pending_orders': [],
+        'pending_actions': [], 'pending_event_ranges': [], 'unknown_ranges': []}
+    accounts.windows[('A', DAY)] = 200
+    clock.now = datetime.fromisoformat('2026-11-01T00:30:00+08:00')
+    before = list(calls)
+    result = adapter.collect(DAY, ['A'], download=True, historical=True, automatic=True)
+    assert result['state'] == 'COMPLETE'
+    assert result['request']['history_sessions'] == 1
+    assert not result['request']['include_indices'] and not result['request']['candidates']
+    assert result['requests_this_run'] == 0 and calls == before
+    assert not accounts.policy_reads
 
 
 def test_missing_pool_does_not_drop_held_or_pending_scope(world):

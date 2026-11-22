@@ -66,7 +66,7 @@ def _sources(repository, references):
     return result
 
 
-def fingerprint(repository, method, kwargs):
+def fingerprint(repository, method, kwargs, *, include_files=False):
     """Bind only this query's visible facts, relevant calendar and source files.
 
     New observations outside the code/date scope and request/job writes do not
@@ -129,6 +129,19 @@ def fingerprint(repository, method, kwargs):
                 'query': {k: v for k, v in kwargs.items() if k != 'knowledge_cutoff'},
                 'future_price': future, 'facts': sorted(facts, key=lambda row: row['id']), 'files': files}
         return {'state': 'READY', 'fingerprint': digest(body),
-                'observation_count': len(rows), 'source_count': len(files), 'read_only': True}
+                'observation_count': len(rows), 'source_count': len(files), 'read_only': True,
+                **({'files': files} if include_files else {})}
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
         return {'state': 'CORRUPT', 'reason': 'STATEMENT_DEPENDENCY_UNAVAILABLE', 'read_only': True}
+
+
+def files_unchanged(repository, files):
+    """Compare only previously checked files within the same market root."""
+    try:
+        for reference, expected in files.items():
+            path = local_path(repository.root, reference)
+            if not path.is_relative_to(repository.objects) or _file_stamp(path) != expected:
+                return False
+    except (OSError, ValueError, TypeError):
+        return False
+    return True

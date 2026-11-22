@@ -147,4 +147,4 @@ def execute(args, root):
         result['account_selection'] = selection
     return result, 0 if 'output_error' not in result and result.get('state') not in {
         'INVALID_INPUT', 'INTEGRITY_ERROR', 'CONFLICT', 'STALE_ACCOUNT', 'ERROR',
-        'WAITING_DATA', 'PARTIAL', 'AUDIT_PARTIAL', 'RESTORED_AUDIT_PARTIAL', 'NOT_DUE', 'NOT_FOUND'} else 2
+        'WAITING_DATA', 'BUSY', 'PARTIAL', 'AUDIT_PARTIAL', 'RESTORED_AUDIT_PARTIAL', 'NOT_DUE', 'NOT_FOUND'} else 2

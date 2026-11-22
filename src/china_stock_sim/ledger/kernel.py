@@ -6,16 +6,42 @@ import json
 import re
 import sqlite3
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, fields, is_dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from china_stock_sim.config import local_path
 from china_stock_sim.ledger.schema import TABLES, check_schema, validate_accounts
 from china_stock_sim.ledger.store import readonly_connection
 from china_stock_sim.market.contracts import aware_time, session_date
+
+_WRITE_DEADLINE = ContextVar('ledger_write_deadline', default=None)
+
+
+@contextmanager
+def ledger_write_budget(deadline):
+    token = _WRITE_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _WRITE_DEADLINE.reset(token)
+
+
+def _busy_milliseconds():
+    deadline = _WRITE_DEADLINE.get()
+    return 0 if deadline is None else max(0, min(2000, int((deadline - monotonic()) * 1000)))
+
+
+def sqlite_write_error(exc, phase):
+    code = getattr(exc, 'sqlite_errorcode', None)
+    if isinstance(exc, sqlite3.OperationalError) and type(code) is int:
+        if code & 255 == sqlite3.SQLITE_BUSY or code == getattr(sqlite3, 'SQLITE_LOCKED_SHAREDCACHE', -1):
+            return {'state': 'BUSY', 'reason': 'LEDGER_DATABASE_BUSY', 'transaction_phase': phase}
+    return {'state': 'INTEGRITY_ERROR', 'reason': str(exc)}
 
 
 class LedgerError(ValueError):
@@ -338,6 +364,7 @@ class LedgerKernel:
 
     def _mutate(self, account_id, operation_id, payload, expected_revision, effective_date,
                 callback, financial=True, report=True):
+        phase = 'BEGIN'
         try:
             reject_credentials({'operation_id': operation_id, 'payload': payload})
             identifier(operation_id, '操作ID')
@@ -350,10 +377,12 @@ class LedgerKernel:
             payload_hash = digest({'input': business, 'effective_date': effective_date})
             if not self.settings.database.is_file():
                 raise LedgerError('INTEGRITY_ERROR', '账本尚未初始化')
-            with ledger_lock(self.root), closing(sqlite3.connect(self.settings.database, timeout=0)) as db:
+            with ledger_lock(self.root), closing(sqlite3.connect(
+                    self.settings.database, timeout=_busy_milliseconds() / 1000)) as db:
                 db.row_factory = sqlite3.Row
                 db.execute('PRAGMA foreign_keys=ON')
                 db.execute('BEGIN IMMEDIATE')
+                phase = 'WRITE'
                 try:
                     check_schema(db, full=False)
                     validate_accounts(db, self.settings)
@@ -409,6 +438,8 @@ class LedgerKernel:
                     db.execute('INSERT INTO operations VALUES (?,?,?,?,?)',
                                (account_id, operation_id, payload_hash,
                                 canonical(result, max_bytes=16 * 1024 * 1024), tx.now))
+                    phase = 'COMMIT'
+                    db.execute(f'PRAGMA busy_timeout={_busy_milliseconds()}')
                     db.commit()
                     return result
                 except Exception as exc:
@@ -421,7 +452,7 @@ class LedgerKernel:
         except (ValueError, TypeError, KeyError) as exc:
             return {'state': 'INVALID_INPUT', 'reason': str(exc)}
         except (OSError, sqlite3.Error) as exc:
-            return {'state': 'INTEGRITY_ERROR', 'reason': str(exc)}
+            return sqlite_write_error(exc, phase)
 
     def initialize(self):
         from china_stock_sim.ledger.store import initialize

@@ -8,6 +8,9 @@
 
 | 日期/事项 | 决策与边界 | 证据 |
 |---|---|---|
+| 2026-11-22 运行复核与全目录整理 | 核对四项本机任务、真实运行身份和云端当前包。按全文件盘点移出可重建缓存、空测试输出及冗余预览，保留有引用的金融、恢复和验收证据。 | [整理与运行回执](../logs/project-review-2026-11-22.json) |
+| 2026-11-22 晚间两项复用 | 普通权益采集按精确覆盖及证据复用，同轮复用已完整核验的空待办。同输入对照通过，完成正式旧冻结和恢复点冷核后切换。 | [实施与切换回执](../logs/workflow-evening-reuse-2026-11-22-implementation.json) |
+| 2026-11-20 夜间调度故障 | 权益合并保留晨间补丁，旧账按变更位置复查，保留原冻结与各修订恢复点。报告、备份和云端回执独立续办；恢复原任务并核验首轮。 | [唯一方案](workflow-design.txt)、[十项实施核验](../logs/workflow-recovery-2026-11-20-implementation-verification.json)、[切换与首轮](../logs/workflow-recovery-2026-11-20-deployment.json) |
 | 2026-11-19 市场读取与结算资源 | 三项联合优化已部署。原备份续办至 READY，日间业务轮 COMPLETE，生产日终峰值待观测。 | [实施方案](strategy-performance-design.txt)、[部署回执](../logs/workflow-settlement-2026-11-19-deployment.json) |
 | 2026-11-13 BP备份证明与完整核验维护 | 备份专属分段证明及受控重绑定，完整核验协作预算/持久续办、流式闭包和派生清理；保持金融结果、恢复证据及保留点。3796唯一项回归、正式READY/0.518秒热读、原任务重装与新进程避让验证完成；首次冷核/新备份仍有成本，2GB/20GB目标未获认证。 | [唯一方案](backup-verification-design.txt)、[最终验收](../logs/backup-performance-2026-11-13-final-acceptance.json) |
 | 2026-11-11 CI运行镜像固定 | `ubuntu-latest`切换Ubuntu 26.04后无法安装锁定的Python 3.12.10；固定Ubuntu 24.04，Python/依赖锁/安全扫描/全量测试保持。生产运行不变，最终CI结论按实际提交回执记录。 | [公开Git审查与CI回执](../logs/git-push-2026-11-11-receipt.json) |

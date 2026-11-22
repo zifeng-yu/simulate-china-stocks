@@ -14,6 +14,7 @@ from china_stock_sim.market.service import MarketDataService
 from china_stock_sim.market.settings import data_doctor
 
 COMMANDS = {"prepare-data", "data-status", "data-doctor", "data-sync", "data-query",
+            "data-install-statement-review",
             "data-calendar", "data-freeze", "data-snapshot", "data-revisions",
             "data-rebuild-events"}
 
@@ -28,6 +29,7 @@ def register_commands(commands):
     prepare.add_argument("--budget-seconds", type=int)
     commands.add_parser("data-doctor", help="离线检查数据环境，不检查账户或模型")
     commands.add_parser("data-status", help="只读查看数据任务与准备状态")
+    commands.add_parser("data-install-statement-review", help="显式安装账单输入变更索引，不采集")
     sync = commands.add_parser("data-sync", help="显式采集与增量补缺；默认只评估不联网")
     sync.add_argument("--as-of", required=True)
     sync.add_argument("--codes", default="")
@@ -114,6 +116,11 @@ def execute(args, root: Path) -> tuple[dict, int]:
     if args.command == "data-status":
         return {"preparation": data_status(root), "jobs": MarketRepository(root).states("jobs"),
                 "status_scope": "saved_progress_not_readiness"}, 0
+    if args.command == "data-install-statement-review":
+        from china_stock_sim.market.statement_changes import install
+
+        result = install(service.repository)
+        return result, 0 if result['state'] in {'APPLIED', 'ALREADY_APPLIED'} else 2
     if args.command == "prepare-data":
         result = prepare_pool(root, args.as_of, download=args.download, repair=args.repair,
                               force=args.force, max_requests=args.max_requests,

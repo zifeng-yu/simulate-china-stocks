@@ -90,7 +90,10 @@ class LedgerWorkflow:
                     continue
                 _, payload = self._evidence(code, day, 'eligibility', sorted(set(eligible)))
                 payload['event_ids'] = sorted(set(eligible))
-                results.append(self.write('register_entitlements', account, payload))
+                receipt = self.write('register_entitlements', account, payload)
+                results.append(receipt)
+                if receipt['state'] == 'BUSY':
+                    return results
             except Exception as exc:
                 results.append({**safe_error(exc), 'code': code, 'step': 'eligibility'})
         return results
@@ -118,6 +121,8 @@ class LedgerWorkflow:
                     result = self.write(method, account, payload)
                     results.append({'case_id': case['case_id'], 'operation': operation,
                                     'result': result})
+                    if result['state'] == 'BUSY':
+                        return results
                 except Exception as exc:
                     results.append({**safe_error(exc), 'case_id': case['case_id'],
                                     'operation': operation})
@@ -126,16 +131,21 @@ class LedgerWorkflow:
     def before_execution(self, account, day):
         """Never register today's holdings until all original orders are resolved."""
         day = session_date(day)
-        return {'registrations': self._register(account, day, include_today=False),
-                'actions': self._actions(account, day,
-                    ('cash_accrual', 'share_accrual', 'share_delivery'))}
+        registrations = self._register(account, day, include_today=False)
+        actions = ([] if registrations and registrations[-1]['state'] == 'BUSY' else
+                   self._actions(account, day, ('cash_accrual', 'share_accrual', 'share_delivery')))
+        return {'registrations': registrations, 'actions': actions}
 
     def after_execution(self, account, day, *, orders_complete=True):
         day = session_date(day)
-        results = {'registrations': (self._register(account, day, include_today=True)
-                                    if orders_complete else []),
-                   'actions': self._actions(account, day,
-                       ('cash_accrual', 'share_accrual', 'cash_payment', 'share_delivery'))}
+        registrations = self._register(account, day, include_today=True) if orders_complete else []
+        results = {'registrations': registrations, 'actions': []}
+        if registrations and registrations[-1]['state'] == 'BUSY':
+            return results
+        actions = self._actions(account, day, ('cash_accrual', 'share_accrual', 'cash_payment', 'share_delivery'))
+        results['actions'] = actions
+        if actions and (actions[-1].get('result') or actions[-1])['state'] == 'BUSY':
+            return results
         if not orders_complete:
             results['registration_wait'] = 'TARGET_SESSION_ORDERS_UNRESOLVED'
         taxes = self.ledger.tax_items(account)

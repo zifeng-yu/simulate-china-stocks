@@ -122,11 +122,11 @@ class WorkflowData:
         return result
 
     def build_request(self, day, accounts, *, target_session=None, candidates=None,
-                      history_window=None, include_indices=True):
+                      history_window=None, include_indices=True, historical=False):
         """Union business requirements without crossing into ledger storage internals."""
         day = validate_as_of(session_date(day), self._now()).isoformat()
         target = session_date(target_session) if target_session else None
-        if target is None:
+        if target is None and not historical:
             following = self.market.calendar_operation('next_session', day,
                                                        knowledge_cutoff=self._now().isoformat())
             target = following.data if following.ready else None
@@ -142,13 +142,13 @@ class WorkflowData:
             raise ValueError('账户清单须为非空账户ID')
         holdings, orders, actions, ranges, unknown, details = set(), set(), set(), [], [], []
         account_errors = []
-        history = max(121, history_window or 121)
+        history = 1 if historical else max(121, history_window or 121)
         for account in identities:
             try:
                 needed = self.ledger.required_market_inputs(account, day)
-                historical = self.ledger.positions(account, day)
+                historical_positions = self.ledger.positions(account, day)
                 local = DataRequest(day, holdings=tuple(needed['holdings']) + tuple(
-                    row['code'] for row in historical if row['total_shares'] > 0),
+                    row['code'] for row in historical_positions if row['total_shares'] > 0),
                     pending_orders=tuple(needed['pending_orders']),
                     pending_actions=tuple(needed['pending_actions']),
                     pending_event_ranges=tuple(PendingEventRange(**row)
@@ -162,7 +162,7 @@ class WorkflowData:
             actions.update(local.pending_actions)
             ranges.extend(local.pending_event_ranges)
             unknown.extend({'account_id': account, **row} for row in needed['unknown_ranges'])
-            for policy_day in dict.fromkeys((day, target or day)):
+            for policy_day in (() if historical else dict.fromkeys((day, target or day))):
                 try:
                     policy = self.ledger.get_account_policy(account, policy_day)['policy']
                     size = policy['parameters'].get('lookback_sessions', 21)
@@ -173,17 +173,19 @@ class WorkflowData:
                     account_errors.append({'kind': 'ACCOUNT_POLICY_WINDOW_UNAVAILABLE',
                         'account_id': account, 'target_session': policy_day, 'reason': str(exc)})
             details.append({'account_id': account, 'required_market_inputs': needed,
-                            'historical_holdings': [p['code'] for p in historical]})
+                            'historical_holdings': [p['code'] for p in historical_positions]})
         pool = None
-        if candidates is None:
+        if historical:
+            candidates = ()
+        elif candidates is None:
             pool = self.market.pool(day, knowledge_cutoff=self._now().isoformat())
             candidates = tuple(row['code'] for row in pool.data['selected']) if pool.ready else ()
         request = DataRequest(day, candidates=tuple(candidates), holdings=tuple(sorted(holdings)),
             pending_orders=tuple(sorted(orders)), pending_actions=tuple(sorted(actions)),
             pending_event_ranges=tuple(ranges), history_sessions=history,
-            include_events=True, include_indices=include_indices)
+            include_events=True, include_indices=include_indices and not historical)
         reasons = [*account_errors, *[{'kind': 'UNKNOWN_EVENT_RANGE', **item} for item in unknown]]
-        if identities and target is None:
+        if identities and target is None and not historical:
             reasons.append({'kind': 'NEXT_POLICY_SESSION_UNKNOWN'})
         if pool is not None and not pool.ready:
             reasons.append({'kind': 'POOL_UNAVAILABLE', 'state': pool.state,
@@ -239,16 +241,22 @@ class WorkflowData:
 
     def collect(self, day, accounts=(), *, download=False, target_session=None,
                 candidates=None, history_window=None, include_indices=True,
-                max_requests=None, budget_seconds=None):
+                max_requests=None, budget_seconds=None, historical=False, automatic=False):
         """Explicit data operation. Cache-only mode still persists a collection job."""
         maximum, budget = self._limits(max_requests, budget_seconds)
         if budget < 5:
             return _receipt('BUDGET_PAUSED', reasons=[{'kind': 'COLLECTION_BUDGET_EXHAUSTED'}])
         scope = self.build_request(day, accounts, target_session=target_session,
-            candidates=candidates, history_window=history_window, include_indices=include_indices)
+            candidates=candidates, history_window=history_window, include_indices=include_indices,
+            historical=historical)
         request = scope.pop('request')
+        if historical and not request.ordered_codes and not scope['reasons']:
+            return _receipt('COMPLETE', completion=True, changed=False, requests=0,
+                            request=asdict(request), **{k: v for k, v in scope.items() if k != 'reasons'})
         collection = self.market.update(request, download=download, refresh=False, repair=False,
-            max_requests=maximum, budget_seconds=budget, clock=self.clock)
+            max_requests=maximum, budget_seconds=budget, clock=self.clock,
+            **({'reuse_business_session': True} if automatic else {}),
+            **({'historical': True} if historical else {}))
         complete = collection.get('state') == 'COMPLETE' and not scope['reasons']
         state = 'COMPLETE' if complete else ('PARTIAL' if collection.get('state') == 'COMPLETE'
                                            else collection.get('state', 'WAITING_DATA'))

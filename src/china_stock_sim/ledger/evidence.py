@@ -80,7 +80,7 @@ def fee_breakdown(price, quantity, side, policy, session):
 
 
 class EvidenceMixin:
-    def _verify_evidence(self, payload, required=False):
+    def _verify_evidence(self, payload, required=False, *, registered_strategy=False):
         ids = payload.get('market_snapshot_ids', payload.get('snapshot_ids', []))
         queries = payload.get('data_evidence', [])
         if isinstance(ids, str) or not isinstance(ids, (list, tuple)):
@@ -113,6 +113,17 @@ class EvidenceMixin:
                         cutoff and aware_time(known) != aware_time(cutoff)):
                     raise LedgerError('INVALID_INPUT', '公开查询须保存一致的知识截止')
                 actual = getattr(self.market, method)(**kwargs).as_dict()
+                if (registered_strategy and method in {'events', 'event_settlement', 'signal_prices', 'readiness'}
+                        and actual['state'] != 'CORRUPT'
+                        and canonical(actual) != canonical(evidence['result'])):
+                    from china_stock_sim.market.events import replay_event_evidence
+
+                    replayed = replay_event_evidence(
+                        lambda: getattr(self.market, method)(**kwargs).as_dict(),
+                        lambda result: result['state'] != 'CORRUPT'
+                        and canonical(result) == canonical(evidence['result']))
+                    if replayed is not None:
+                        actual = replayed
                 if canonical(actual) != canonical(evidence['result']):
                     raise LedgerError('INTEGRITY_ERROR', '公开查询证据与原结果不一致')
                 if actual['state'] == 'CORRUPT':

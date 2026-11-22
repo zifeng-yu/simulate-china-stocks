@@ -371,6 +371,18 @@ def test_merge_conflicting_amounts_does_not_silently_choose_a_usable_value():
     assert event_readiness(merged, FETCHED)["state"] == "WAITING_DATA"
 
 
+def test_proposal_identity_disagreement_is_order_independent_and_retained():
+    first = event(dividPlanAnnounceDate="2026-04-15")
+    second = normalize_eastmoney_events([em(PLAN_NOTICE_DATE="2026-05-15")],
+                                        "SH600000", FETCHED)[0]
+    for observations in ([first, second], [second, first]):
+        merged = merge_events(observations)[0]
+        for result in (merged, merge_events([merged, first])[0]):
+            assert result["proposal_date"] is None
+            assert result["proposal_date_candidates"] == ["2026-04-15", "2026-05-15"]
+            assert result["ex_date"] == first["ex_date"]
+
+
 @pytest.mark.parametrize("coarse, precise, per_ten", [
     ("0.159915", "0.1599147", "1.599147"),
     ("0.139081", "0.1390814", "1.390814"),

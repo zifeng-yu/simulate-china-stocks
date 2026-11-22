@@ -11,6 +11,8 @@ def stage_outcome(phase, result):
     if phase == 'close':
         statement = result.get('statement') or {}
         receipt = result.get('receipt') or {}
+        if receipt.get('state') == 'BUSY':
+            return receipt
         if receipt.get('state') in {'FAILED', 'ERROR', 'INTEGRITY_ERROR', 'INVALID_INPUT'}:
             return {'state': 'FAILED', 'reason': 'CLOSE_RECEIPT_FAILED'}
         return {'state': 'COMPLETE' if statement.get('accounting_status') == 'COMPLETE'
@@ -21,14 +23,19 @@ def stage_outcome(phase, result):
         receipts = [*result.get('registrations', []), *result.get('actions', [])]
         if result.get('tax'):
             receipts.append(result['tax'])
-        states = [(row.get('result') or row).get('state') for row in receipts]
+        receipts = [row.get('result') or row for row in receipts]
+        states = [row.get('state') for row in receipts]
+        for row in receipts:
+            if row.get('state') == 'BUSY':
+                return row
         if any(state in {'FAILED', 'ERROR', 'INTEGRITY_ERROR', 'INVALID_INPUT'} for state in states):
             return {'state': 'FAILED', 'reason': 'ENTITLEMENT_RECEIPT_FAILED'}
         if result.get('registration_wait') or any(state not in {
                 'APPLIED', 'ALREADY_APPLIED', 'NOT_APPLICABLE', 'COMPLETE', 'SKIPPED'} for state in states):
             return {'state': 'WAITING_DATA', 'reason': 'ENTITLEMENTS_PENDING'}
         return {'state': 'COMPLETE'} if states else {'state': 'SKIPPED', 'reason': 'NO_WORK_REQUIRED'}
-    if phase == 'execution' and result.get('completion_status') in {'PARTIAL', 'WAITING', 'ERROR'}:
+    if (phase == 'execution' and result.get('state') != 'BUSY'
+            and result.get('completion_status') in {'PARTIAL', 'WAITING', 'ERROR'}):
         return {'state': 'FAILED' if result['completion_status'] == 'ERROR' else 'WAITING_DATA',
                 'reason': 'EXECUTION_PENDING'}
     return result

@@ -11,7 +11,7 @@ macOS launchd：三个独立任务的现行部署契约
 1. A股模拟-业务调度：workflow-run --download --scheduled；RunAtLoad、每小时00/15/30/45分及18:10日历触发，负责数据、权益、撮合、日结、策略、报告与备份。
 2. A股模拟-首页刷新：dashboard-refresh --scheduled；RunAtLoad及每小时00/15/30/45分的StartCalendarInterval，只读业务状态、原子更新本机首页并执行有界运行日志维护，不等待整轮业务结束。
 3. A股模拟-云端上传：dashboard-sync --scheduled；RunAtLoad及每小时00/15/30/45分的StartCalendarInterval补检，仅上传静态展示包，不调用业务workflow。应用仍按上海09:00/21:00及最近已到时点去重，整点已覆盖两个上传时刻，不额外注册重叠日历条目。
-三项命令、Label和日志独立，共用本项目Python解释器；未配置KeepAlive，按次执行后退出，注册三项不等于常驻三个Python进程。受控启动器通过exec转入本项目.venv/bin/python -m china_stock_sim --root ABS，保留PID、信号和退出码，不新增一套业务实现。
+三项命令、Label和日志独立，共用本项目Python解释器；未配置KeepAlive，按次执行后退出。核对已运行的程序版本时，将最近自然执行的START身份清单与当前源码、启动器及脱敏配置比较，并核对END和退出码。受控启动器通过exec转入本项目.venv/bin/python -m china_stock_sim --root ABS，保留PID、信号和退出码，不新增一套业务实现。
 
 二、公开维护入口
 在项目根目录使用本项目.venv：
