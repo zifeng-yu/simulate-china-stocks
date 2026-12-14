@@ -447,7 +447,7 @@ def verify_archive(root, path):
         match = re.fullmatch(re.escape(BASE) + r'/(\d{4}-\d{2}-\d{2})/([0-9a-f]{64})\.tar\.gz', relative)
         if match is None:
             raise RuntimeEvidenceError('UNSAFE_ARCHIVE_PATH')
-        metadata = _read_archive(root, relative)
+        metadata, log_members = _read_archive(root, relative, include_logs=True)
         if metadata['date'] != match[1] or metadata['fingerprint'] != match[2]:
             raise RuntimeEvidenceError('ARCHIVE_INTEGRITY_ERROR')
         _, manifest_name = _paths(match[1], match[2])
@@ -455,7 +455,20 @@ def verify_archive(root, path):
         if saved != _receipt(root, relative, metadata):
             raise RuntimeEvidenceError('ARCHIVE_INTEGRITY_ERROR')
         result = _result(metadata, relative, manifest_name, changed=False)
-        result.update(state='READY' if metadata['state'] == 'COMPLETE' else 'PARTIAL', read_only=True)
+        from .history import MAX_FILE_BYTES as history_limit
+        from .history import _read
+        defects = []
+        for member, raw in log_members.items():
+            parsed, _, issues = _read(root, member, history_limit, lambda pid: {}, archived=raw)
+            findings = list(issues if not parsed else parsed[0]["issues"])
+            if parsed and parsed[0]["evidence_state"] == "INCOMPLETE":
+                findings.append("EVENT_FIELDS_OR_RECORDS_MISSING")
+            if findings:
+                defects.append({"invocation_id": Path(member).stem, "issues": findings})
+        ready = metadata["state"] == "COMPLETE" and not defects
+        result.update(state="READY" if ready else "PARTIAL", read_only=True, byte_integrity="VERIFIED",
+                      semantic_state="ISSUES" if defects else "CHECKED", semantic_issues=defects[:50],
+                      semantic_issue_count=len(defects))
         return result
     except (OSError, ValueError, TypeError, tarfile.TarError, EOFError, zlib.error):
         return {'state': 'INTEGRITY_ERROR', 'reason': 'ARCHIVE_VERIFICATION_FAILED', 'read_only': True}

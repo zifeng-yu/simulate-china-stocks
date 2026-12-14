@@ -97,8 +97,9 @@ def fingerprint(repository, method, kwargs, *, include_files=False):
                                 args.append(value)
                     # Windowing occurs in SQL, before Python decodes payloads.
                     sql = ('SELECT * FROM (SELECT *, row_number() OVER '
-                           '(PARTITION BY record_key ORDER BY available_at DESC,rowid DESC) AS rank '
-                           'FROM observations WHERE ' + ' AND '.join(clauses) + ') WHERE rank=1 LIMIT 50001')
+                           '(PARTITION BY +record_key ORDER BY available_at DESC,rowid DESC) AS rank '
+                           'FROM observations WHERE ' + ' AND '.join(clauses)
+                           + ') WHERE rank=1 LIMIT 50001')
                     selected = connection.execute(sql, args).fetchall()
                     if len(selected) > 50000:
                         return {'state': 'UNAVAILABLE', 'reason': 'DEPENDENCY_SCOPE_TOO_LARGE'}

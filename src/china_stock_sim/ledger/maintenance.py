@@ -11,19 +11,25 @@ import tomllib
 from contextlib import closing
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
+from time import monotonic
+from time import time as wall_time
 from uuid import uuid4
 
 from china_stock_sim.common import evidence_objects
 from china_stock_sim.config import local_path
 from china_stock_sim.ledger.backup_links import VerifiedLinkBatch, owned_regular, permitted
 from china_stock_sim.ledger.backup_links import identity as link_identity
+from china_stock_sim.ledger.backup_verification import Paused as BackupCreationPaused
 from china_stock_sim.ledger.decision_evidence import (
+    cached_validation,
     rebind_verified_dependencies,
     remember_validation,
+    scope_link_chains,
     verification_scope,
 )
 from china_stock_sim.ledger.document_objects import document_layout, file_identity
 from china_stock_sim.ledger.kernel import (
+    EvidenceChanged,
     LedgerError,
     digest,
     ledger_lock,
@@ -98,9 +104,9 @@ def backup_member_layout(evidence_root, item, *, verify=True):
         if current.is_symlink():
             raise ValueError('备份成员路径不可含符号链接')
     before = file_identity(path)
-    physical = file_hash(path)
+    physical = _verified_backup_file(evidence_root, relative)['sha256']
     if file_identity(path) != before:
-        raise ValueError('备份成员核验期间变化')
+        raise EvidenceChanged(relative)
     result = {'path': relative, 'physical_sha256': physical, 'file_identity': before,
               'legacy_compressed': False, 'object_ref': None, 'storage_dependencies': []}
     if physical == expected:
@@ -120,9 +126,9 @@ def backup_member_layout(evidence_root, item, *, verify=True):
         evidence_objects.verify(evidence_root, wrapper['object_ref'])
     for dependency in layout['storage_dependencies']:
         if file_identity(local_path(evidence_root, dependency['path'])) != dependency['file_identity']:
-            raise ValueError('备份压缩对象核验期间变化')
+            raise EvidenceChanged(dependency['path'])
     if file_identity(path) != before:
-        raise ValueError('备份成员核验期间变化')
+        raise EvidenceChanged(relative)
     return {**result, 'legacy_compressed': True, 'object_ref': wrapper['object_ref'],
             'storage_dependencies': layout['storage_dependencies']}
 
@@ -168,8 +174,11 @@ def _references(value, paths, snapshots, observations, documents, objects=None, 
                 snapshots.update(x for x in item if isinstance(x, str))
             elif key in {'market_snapshot_id', 'snapshot_id'} and isinstance(item, str):
                 snapshots.add(item)
+            pdf = key == 'pdf' and evidence_objects.is_reference(item) and (
+                item['_evidence_ref']['encoding'] == 'bytes+zlib'
+                and item['_evidence_ref']['bytes'] <= 6 * 1024 * 1024)
             _references(item, paths, snapshots, observations, documents, objects,
-                        opaque=key in {'original_record_ref', 'account_view_evidence'})
+                        opaque=pdf or key in {'original_record_ref', 'account_view_evidence'})
     elif isinstance(value, (list, tuple)):
         for item in value:
             _references(item, paths, snapshots, observations, documents, objects, opaque=opaque)
@@ -188,8 +197,16 @@ def _copy_evidence(root, destination_root, item, *, link_batch=None, verified_fi
     """Only immutable evidence can share an inode; database/configuration never use this path."""
     source = owned_regular(root, item['path'])
     before = link_identity(source)
-    if file_hash(source) != item['sha256'] or link_identity(source) != before:
-        raise ValueError('备份证据摘要不符')
+    # Small files cost less to read than to open another proof. Share the
+    # physical SHA of large originals; every destination still has its own check.
+    shared_key = digest([item['path'], item['sha256']]) if before['stamp'][2] >= 1024 * 1024 else None
+    reused = shared_key and cached_validation(root, 'archive_source_bytes', shared_key)
+    if not reused:
+        source_checksum = file_hash(source)
+        if link_identity(source) != before:
+            raise EvidenceChanged(item['path'])
+        if source_checksum != item['sha256']:
+            raise ValueError('备份证据摘要不符')
     # Check the archive root's ancestors before resolving a member within it.
     # Resolving the archive root first would hide an internal symlink replacement.
     archive_relative = str(Path(destination_root).relative_to(Path(root).resolve()))
@@ -200,7 +217,11 @@ def _copy_evidence(root, destination_root, item, *, link_batch=None, verified_fi
                  or item['path'].startswith('data/plans/'))
     linked = False
     if destination.exists():
-        if file_hash(destination) != item['sha256']:
+        original = link_identity(destination)
+        copy_checksum = file_hash(destination)
+        if link_identity(owned_regular(destination_root, item['path'])) != original:
+            raise EvidenceChanged(item['path'])
+        if copy_checksum != item['sha256']:
             raise ValueError('已复制的备份证据摘要不符')
         linked = destination.samefile(source)
     elif immutable:
@@ -221,10 +242,19 @@ def _copy_evidence(root, destination_root, item, *, link_batch=None, verified_fi
     destination_guard = link_identity(destination)
     changed_link = linked and before != after
     unchanged = permitted(before, after, 1) if changed_link else before == after
-    if (not unchanged or (linked and not destination.samefile(source))
-            or file_hash(destination) != item['sha256'] or link_identity(source) != after
-            or link_identity(destination) != destination_guard):
+    if before['mode'] != after['mode'] or (linked and not destination.samefile(source)):
         raise ValueError('备份期间证据变化')
+    if not unchanged:
+        raise EvidenceChanged(item['path'])
+    copy_checksum = file_hash(owned_regular(destination_root, item['path']))
+    if (link_identity(owned_regular(root, item['path'])) != after
+            or link_identity(owned_regular(destination_root, item['path'])) != destination_guard):
+        raise EvidenceChanged(item['path'])
+    if copy_checksum != item['sha256']:
+        raise ValueError('备份期间证据变化，摘要不符')
+    if shared_key and (not reused or changed_link):
+        remember_validation(root, 'archive_source_bytes', shared_key, [{
+            'path': item['path'], 'sha256': item['sha256'], 'file_identity': after['stamp']}])
     if changed_link and link_batch is not None:
         link_batch.linked(source, before, after, item['sha256'])
     if verified_files is not None:
@@ -233,7 +263,7 @@ def _copy_evidence(root, destination_root, item, *, link_batch=None, verified_fi
     return 'HARDLINK' if linked else 'COPY'
 
 
-def _backup_result(root, folder, manifest):
+def _backup_result(root, folder, manifest, manifest_sha256):
     evidence = manifest['evidence']
     incomplete = manifest['state'] != 'COMPLETE' or evidence['state'] != 'COMPLETE' or bool(evidence['issues'])
     return {'backup_id': manifest['backup_id'], 'read_only': True,
@@ -241,19 +271,26 @@ def _backup_result(root, folder, manifest):
             'evidence_file_count': len(evidence['files']),
             'market_archive_required': bool(evidence['market_snapshots']),
             'manifest': str((folder / 'manifest.json').relative_to(root)),
-            'manifest_sha256': file_hash(folder / 'manifest.json')}
+            'manifest_sha256': manifest_sha256}
 
 
 def _verified_backup_file(folder, relative, expected=None):
     path = owned_regular(folder, relative)
     before = file_identity(path)
-    checksum = file_hash(path)
-    if (expected is not None and checksum != expected) or file_identity(path) != before:
-        raise ValueError('备份文件摘要或核验期间身份变化')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        opened = os.fstat(stream.fileno())
+        if [opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns] != before:
+            raise EvidenceChanged(relative)
+        checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
+    if file_identity(owned_regular(folder, relative)) != before:
+        raise EvidenceChanged(relative)
+    if expected is not None and checksum != expected:
+        raise ValueError('备份文件摘要不符')
     return {'path': relative, 'sha256': checksum, 'file_identity': before}
 
 
-def _remember_backup(root, folder, manifest, *, core_files, evidence_files, remember=True):
+def _remember_backup(root, folder, manifest, *, core_files, evidence_files, remember=True, rules=None):
     # Never bless the file's current stamp just because its bytes were verified
     # earlier. Every guard here must come from that actual read/hash operation.
     dependencies = [{**item, 'path': str((folder / item['path']).relative_to(root)),
@@ -262,9 +299,16 @@ def _remember_backup(root, folder, manifest, *, core_files, evidence_files, reme
                       'kind': 'backup_archive_file'} for item in evidence_files]
     for item in dependencies:
         if file_identity(owned_regular(root, item['path'])) != item['file_identity']:
-            raise ValueError('备份文件在核验后发生变化')
+            try:
+                _verified_backup_file(root, item['path'], item['sha256'])
+            except ValueError as exc:
+                if isinstance(exc, EvidenceChanged):
+                    raise
+                raise ValueError('备份文件在核验后摘要不符') from exc
+            raise EvidenceChanged(item['path'])
     if remember:
-        remember_validation(root, BACKUP_VALIDATION_KIND, digest(manifest), dependencies)
+        remember_validation(root, BACKUP_VALIDATION_KIND, digest(manifest), dependencies,
+                            **({'details': {'sealed_rules': rules}} if rules is not None else {}))
 
 
 class MaintenanceMixin:
@@ -317,14 +361,23 @@ class MaintenanceMixin:
             return {'state': 'APPLIED', 'schema_version': SCHEMA_VERSION,
                     'backup_id': backup['backup_id'], 'accounts_preserved': True}
 
-    def _evidence_inventory(self, db, *, legacy=False):
-        files, market, issues = [], [], _strategy_integrity(self.root, db)
+    def _evidence_inventory(self, db, *, legacy=False, progress=None):
+        from china_stock_sim.ledger.backup_verification import ledger_closure, strategy_integrity
+
+        # Share the same inode index across semantic checks and export batches.
+        link_transitions = scope_link_chains(self.root)
+        files, market = [], []
+        issues = (strategy_integrity(self.root, db, unit=progress.unit) if progress
+                  else _strategy_integrity(self.root, db))
         snapshots, observations = set(), set()
         try:
-            closure = _ledger_closure(self.root, db)
+            closure = (ledger_closure(self.root, db, progress=progress) if progress
+                       else _ledger_closure(self.root, db))
             files.extend(closure['files'])
             snapshots.update(closure['snapshots'])
             observations.update(closure['observations'])
+        except (EvidenceChanged, BlockingIOError, InterruptedError, TimeoutError):
+            raise
         except (ValueError, OSError) as exc:
             issues.append({'kind': 'MISSING_EVIDENCE_FILE',
                            'path': getattr(exc, 'details', {}).get('path'), 'reason': str(exc)})
@@ -336,15 +389,20 @@ class MaintenanceMixin:
                         _references(json.loads(row['data']), set(), snapshots, observations, {}, {})
                     except (ValueError, TypeError):
                         pass
-        snapshot_batches = [sorted(snapshots)[i:i + 1000] for i in range(0, len(snapshots), 1000)]
-        observation_batches = [sorted(observations)[i:i + 100000] for i in range(0, len(observations), 100000)]
+        snapshots, observations = sorted(snapshots), sorted(observations)
+        snapshot_chunk, obs_chunk = (1, 256) if progress else (1000, 100000)
+        snapshot_batches = [snapshots[i:i+snapshot_chunk] for i in range(0, len(snapshots), snapshot_chunk)]
+        observation_batches = [observations[i:i+obs_chunk] for i in range(0, len(observations), obs_chunk)]
         for index in range(max(len(snapshot_batches), len(observation_batches))):
             batch = snapshot_batches[index] if index < len(snapshot_batches) else []
             observed = observation_batches[index] if index < len(observation_batches) else []
             try:
                 if self.market is None or not callable(getattr(self.market, 'evidence_manifest', None)):
                     raise ValueError('未提供公开数据证据导出接口')
-                exported = self.market.evidence_manifest(batch, observation_ids=observed)
+                def export():
+                    return self.market.evidence_manifest(batch, observation_ids=observed,
+                                                         verified_transitions=link_transitions)
+                exported = progress.unit('export:' + digest([batch, observed]), export) if progress else export()
                 if exported.get('state') != 'READY':
                     raise ValueError('市场证据清单未就绪')
                 files.extend(exported['files'])
@@ -352,6 +410,8 @@ class MaintenanceMixin:
                                'observation_ids': exported['observation_ids'],
                                'index_required': exported['index_required'],
                                'verified': True, 'verification': 'public_evidence_manifest'})
+            except (EvidenceChanged, BlockingIOError, InterruptedError, TimeoutError):
+                raise
             except (ValueError, OSError, sqlite3.Error, KeyError) as exc:
                 market.append({'snapshot_ids': batch, 'observation_ids': observed, 'verified': False})
                 issues.append({'kind': 'MARKET_EVIDENCE_UNAVAILABLE',
@@ -402,7 +462,7 @@ class MaintenanceMixin:
         except (ValueError, OSError, sqlite3.Error) as exc:
             return {'state': 'INTEGRITY_ERROR', 'reason': str(exc), 'read_only': True}
 
-    def _backup_locked(self, label, *, legacy=False, captured=None):
+    def _backup_locked(self, label, *, legacy=False, captured=None, progress=None):
         if label not in {'daily', 'manual', 'migration'}:
             raise ValueError('备份类型必须是daily/manual/migration')
         identity = (captured['backup_id'] if captured else
@@ -410,14 +470,22 @@ class MaintenanceMixin:
         folder = local_path(self.root, f'data/backups/ledger/{identity}')
         folder.mkdir(parents=True, exist_ok=bool(captured))
         destination = folder / 'ledger.sqlite3'
+        from china_stock_sim.ledger.backup_checkpoint_links import PendingCheckpointLinks
+        peers = PendingCheckpointLinks(self.root, identity)
         link_batch = VerifiedLinkBatch(self.root)
+        manifest_path = owned_regular(folder, 'manifest.json')
+        prior_manifest = manifest_path.exists()
+        published_manifest = False
+        rotating = False
         try:
+            if captured and progress:
+                progress.bind_capture_rows(destination)
             with closing(readonly_connection(destination if captured else self.settings.database)) as source:
                 source.execute('BEGIN')
                 version = check_schema(source, legacy=legacy)
                 validate_accounts(source, self.settings)
                 evidence = stage('backup.evidence_inventory', lambda:
-                                 self._evidence_inventory(source, legacy=version == 1))
+                                 self._evidence_inventory(source, legacy=version == 1, **({"progress": progress} if progress else {})))
                 configuration = {'files': captured['configuration'] if captured else _config_files(self.root),
                                  'source': 'backup_time_non_secret_configuration'}
                 if not captured:
@@ -430,8 +498,31 @@ class MaintenanceMixin:
             copied_evidence = []
             def copy_members():
                 for item in evidence['files']:
-                    mode = _copy_evidence(self.root, folder / 'evidence', item,
-                                          link_batch=link_batch, verified_files=copied_evidence)
+                    relative = item['path']
+                    def copy_member():
+                        checked = []
+                        mode = _copy_evidence(self.root, folder / 'evidence', item,
+                                              link_batch=link_batch, verified_files=checked)
+                        guard = checked[0]['verified_guard']
+                        return {'mode': mode, 'path': relative, 'sha256': item['sha256'],
+                                'file_identity': guard['stamp']}
+                    result = (progress.unit('copy:' + digest([relative, item['sha256']]), copy_member)
+                              if progress else copy_member())
+                    mode = result['mode']
+                    guard = link_identity(owned_regular(folder / 'evidence', relative))
+                    if guard['stamp'] != result['file_identity']:
+                        raise EvidenceChanged(relative)
+                    if progress:
+                        progress.guard(folder / 'evidence', result)
+                        # The verified hard link itself legitimately changes ctime of the live source.
+                        if mode == 'HARDLINK' and relative in progress.data['guards']:
+                            progress.data['guards'][relative] = guard['stamp']
+                            closure = progress.data['closure'] or {}
+                            source_info = closure.get('files', {}).get(relative)
+                            if source_info and source_info['sha256'] == item['sha256']:
+                                source_info['file_identity'] = guard['stamp']
+                    copied_evidence.append({'path': relative, 'sha256': item['sha256'],
+                                            'verified_guard': guard})
                     storage['hardlinked_files' if mode == 'HARDLINK' else 'copied_files'] += 1
             stage('backup.evidence_copy', copy_members)
             for item in configuration['files']:
@@ -447,7 +538,11 @@ class MaintenanceMixin:
                         'balances_fen': amounts, 'evidence': evidence, 'configuration': configuration,
                         'storage': storage,
                         'state': 'COMPLETE' if not evidence['issues'] else 'PARTIAL'}
-            write_json(folder / 'manifest.json', manifest)
+            if progress:
+                progress.before('final')
+                progress._check_guards()
+            write_json(manifest_path, manifest)
+            published_manifest = True
             expected_manifest = hashlib.sha256((json.dumps(manifest, ensure_ascii=False,
                 indent=2, allow_nan=False) + '\n').encode()).hexdigest()
             core_files.append(_verified_backup_file(folder, 'manifest.json', expected_manifest))
@@ -458,13 +553,19 @@ class MaintenanceMixin:
                                      and json.loads((p / 'manifest.json').read_text()).get('state') == 'COMPLETE'),
                                     key=lambda p: (json.loads((p / 'manifest.json').read_text())['created_at'],
                                                    p.stat().st_mtime_ns), reverse=True)
-                for old in candidates[30:]:
+                expired = candidates[30:]
+                rotating = bool(expired)
+                watched = peers.retention_anchors(copied_evidence) if rotating else None
+                for old in expired:
                     if old != folder:
-                        stage('backup.retention', lambda path=old: link_batch.remove_backup(path, file_hash))
+                        stage('backup.retention', lambda path=old: link_batch.remove_backup(path, file_hash, watched=watched))
             # One bounded cache pass after all links and retention unlinks. A
             # cache failure cannot invalidate the completed backup operation.
             try:
-                cache_result = rebind_verified_dependencies(self.root, link_batch.transitions())
+                from china_stock_sim.ledger import backup_link_journal
+                backup_link_journal.append(self.root, link_batch)
+                cache_result = rebind_verified_dependencies(self.root, link_batch.transitions(),
+                    journal=backup_link_journal.load(self.root))
             except Exception:
                 cache_result = {'state': 'CACHE_UNAVAILABLE'}
             verified_evidence = [{'path': item['path'], 'sha256': item['sha256'],
@@ -477,11 +578,41 @@ class MaintenanceMixin:
                 owned_regular(folder, 'failure.json').unlink()
             return {**manifest, 'validation_cache': cache_result,
                     'manifest': str((folder / 'manifest.json').relative_to(self.root))}
+        except BackupCreationPaused:
+            # Resuming a completed copy unit skips _copy_evidence. Preserve this
+            # slice's verified links now, while holding the writer lock. Only
+            # the sealing pass rebinds receipts against current source guards.
+            if link_batch.records:
+                try:
+                    from china_stock_sim.ledger import backup_link_journal
+                    backup_link_journal.append(self.root, link_batch)
+                except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                    pass  # A missing hop forces ordinary cold verification.
+            raise
+        except (EvidenceChanged, BlockingIOError, InterruptedError, TimeoutError):
+            if captured and published_manifest and not prior_manifest:
+                # Only this call's uncommitted seal is withdrawn under the writer lock.
+                # Capture, verified members and all earlier recovery points survive.
+                owned_regular(folder, 'manifest.json').unlink(missing_ok=True)
+            if not captured:
+                write_json(folder / 'failure.json', {'backup_id': identity, 'state': 'FAILED',
+                                                      'at': self._now().isoformat()})
+            raise
         except Exception:
             # Keep previous successful backups untouched; this incomplete attempt is diagnostic only.
             write_json(folder / 'failure.json', {'backup_id': identity, 'state': 'FAILED',
                                                 'at': self._now().isoformat()})
             raise
+
+        finally:
+            # A short slice can create links without reaching manifest publication.
+            # A cache handoff never changes the writer's financial/archive outcome.
+            try:
+                peers.publish(link_batch)
+                if rotating and not manifest_path.exists():
+                    peers.update_writer(progress, link_batch)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, RecursionError):
+                pass
 
     @staticmethod
     def _copy_backup_database(source, destination):
@@ -540,36 +671,127 @@ class MaintenanceMixin:
     def pending_workflow_backups(self):
         root = owned_regular(self.root, 'data/backups/ledger')
         rows = []
+        previous = getattr(self, '_completed_workflow_manifests', {})
+        current = {}
         for folder in root.glob('daily-workflow-*'):
             if not re.fullmatch(r'daily-workflow-[0-9a-f]{64}', folder.name) or folder.is_symlink():
                 continue
             path = owned_regular(folder, 'manifest.json')
+            failed = folder / 'failure.json'
             try:
-                if (not (folder / 'failure.json').exists()
-                        and json.loads(path.read_text())['state'] == 'COMPLETE'):
-                    continue
+                if not failed.exists():
+                    identity = file_identity(path)
+                    complete = previous.get(folder.name) == identity
+                    if not complete:
+                        complete = json.loads(path.read_text())['state'] == 'COMPLETE'
+                    if complete and file_identity(path) == identity and not failed.exists():
+                        if len(current) < 256:
+                            current[folder.name] = identity
+                        continue
             except (OSError, KeyError, ValueError, TypeError):
                 pass
             try:
                 captured = self._workflow_backup_capture(folder)
-                rows.append({'backup_id': folder.name, 'created_at': captured['created_at']})
+                rows.append({'backup_id': folder.name, 'created_at': captured['created_at'],
+                             **({'previous_failure': True} if (folder / 'failure.json').exists() else {})})
             except (OSError, ValueError, KeyError, TypeError):
                 rows.append({'backup_id': folder.name, 'created_at': '',
                              'reason': 'CAPTURED_BACKUP_UNAVAILABLE'})
+        # This projection is used only to enumerate pending captures. Sealing,
+        # verification and restore still validate the actual archive evidence.
+        self._completed_workflow_manifests = current
         return sorted(rows, key=lambda row: (row['created_at'], row['backup_id']))
 
-    def finish_workflow_backup(self, backup_id):
+    def check_workflow_capture(self, backup_id, versions, *, allow_sealed=False):
         if not re.fullmatch(r'daily-workflow-[0-9a-f]{64}', backup_id):
             raise ValueError('无效的自动备份标识')
+        folder = owned_regular(self.root, 'data/backups/ledger/' + backup_id)
+        captured = self._workflow_backup_capture(folder)
+        if captured['versions'] != versions or (folder/'failure.json').exists():
+            return False
+        manifest = owned_regular(folder, 'manifest.json')
+        if manifest.exists():
+            if not allow_sealed:
+                return False
+            sealed = json.loads(manifest.read_bytes())
+            if (sealed.get('state') != 'COMPLETE' or sealed.get('backup_id') != backup_id
+                    or sealed.get('database_sha256') != captured['database_sha256']
+                    or sealed.get('configuration', {}).get('files') != captured['configuration']):
+                return False
+        _verified_backup_file(folder, 'ledger.sqlite3', captured['database_sha256'])
+        for row in captured['configuration']:
+            _verified_backup_file(folder, 'configuration/' + row['path'], row['sha256'])
+        with closing(readonly_connection(folder/'ledger.sqlite3')) as db:
+            check_schema(db)
+            validate_accounts(db, self.settings)
+            observed = []
+            for row in db.execute('SELECT account_id,data FROM account_state ORDER BY account_id'):
+                state = json.loads(row['data'])
+                observed.append([row['account_id'], state['account_revision'], state['report_revision']])
+            return observed == versions
+
+    def finish_workflow_backup(self, backup_id, *, deadline=None):
+        from china_stock_sim.ledger.backup_verification import (
+            InvalidProgress,
+            Progress,
+            ProgressUnavailable,
+            _retire_invalid_cursor,
+        )
+
+        if not re.fullmatch(r'daily-workflow-[0-9a-f]{64}', backup_id):
+            raise ValueError('无效的自动备份标识')
+        started, wall_started = monotonic(), wall_time()
         with ledger_lock(self.root), verification_scope(self.root, persist=True):
             folder = owned_regular(self.root, 'data/backups/ledger/' + backup_id)
             try:
                 capture = self._workflow_backup_capture(folder)
-                _verified_backup_file(folder, 'ledger.sqlite3', capture['database_sha256'])
+                relative = str((folder / 'ledger.sqlite3').relative_to(self.root))
+                key = digest([relative, capture['database_sha256']])
+                if not cached_validation(self.root, 'archive_captured_database', key):
+                    info = _verified_backup_file(folder, 'ledger.sqlite3', capture['database_sha256'])
+                    remember_validation(self.root, 'archive_captured_database', key, [{**info, 'path': relative}])
+            except (EvidenceChanged, BlockingIOError, InterruptedError, TimeoutError):
+                return {'state': 'WAITING', 'backup_id': backup_id, 'reason': 'BACKUP_CAPTURE_RECHECK'}
             except (OSError, ValueError, KeyError, TypeError):
                 return {'state': 'INTEGRITY_ERROR', 'backup_id': backup_id,
                         'reason': 'CAPTURED_BACKUP_UNAVAILABLE'}
-            return self._backup_locked('daily', captured=capture)
+            if deadline is None:
+                return self._backup_locked('daily', captured=capture)
+            from china_stock_sim.ledger.archive_rules import creation_rules
+            name = 'create-' + backup_id
+            if monotonic() >= deadline:
+                return {'state': 'WAITING', 'backup_id': backup_id, 'reason': 'BACKUP_CAPTURED_PENDING'}
+            progress = None
+            try:
+                progress = Progress(self.root, name, deadline, {'capture': digest(capture),
+                                    'rules': creation_rules(), 'archive': backup_id}, started, wall_started)
+                try:
+                    result = self._backup_locked('daily', captured=capture, progress=progress)
+                except BackupCreationPaused:
+                    progress.save()
+                    return {'state': 'WAITING', 'backup_id': backup_id, 'reason': 'BACKUP_ARCHIVE_IN_PROGRESS',
+                            'verification_phase': progress.phase, 'verification_progress': progress.summary()}
+                if result.get('state') == 'COMPLETE':
+                    result = {**result, 'verification_phase': 'complete',
+                              'verification_progress': progress.summary()}
+                progress.clear()
+                return result
+            except EvidenceChanged as exc:
+                if progress is not None:
+                    try:
+                        return {**progress.wait_for_stable_evidence(exc), 'backup_id': backup_id}
+                    except (EvidenceChanged, ProgressUnavailable, OSError):
+                        pass
+                return {'state': 'WAITING', 'backup_id': backup_id, 'reason': 'BACKUP_EVIDENCE_CHANGED',
+                        'verification_progress': exc.details}
+            except (BlockingIOError, InterruptedError, TimeoutError):
+                return {'state': 'WAITING', 'backup_id': backup_id, 'reason': 'BACKUP_IO_PENDING'}
+            except InvalidProgress as exc:
+                if progress is None:
+                    _retire_invalid_cursor(self.root, name, exc)
+                else:
+                    progress.clear()
+                return {'state': 'WAITING', 'backup_id': backup_id, 'reason': 'BACKUP_CREATION_RECHECK'}
 
     def backup(self, *, label='daily'):
         with ledger_lock(self.root), verification_scope(self.root, persist=True):
@@ -598,8 +820,14 @@ class MaintenanceMixin:
         verification = self.verify_backup(backup_id)
         if verification['state'] not in {'READY', 'PARTIAL'}:
             raise ValueError('备份摘要、配置或引用完整性核验失败')
-        manifest = json.loads((folder / 'manifest.json').read_text())
-        source = folder / 'ledger.sqlite3'
+        from china_stock_sim.common.validator_sources import require_current
+        from china_stock_sim.ledger.backup_verification import _archive_flags, _archive_header
+
+        folder, manifest, header = _archive_header(self, backup_id)
+        if verification['manifest_sha256'] != header['sha256']:
+            raise EvidenceChanged('manifest.json')
+        source = owned_regular(folder, 'ledger.sqlite3')
+        database_guard = file_identity(source)
         if manifest['backup_id'] != backup_id or file_hash(source) != manifest['database_sha256']:
             raise ValueError('备份摘要不符')
         target = Path(target_root).resolve()
@@ -636,13 +864,24 @@ class MaintenanceMixin:
             raise ValueError('备份账本路径必须保存于data/state下')
         # Verify every copied evidence byte before creating the recovery tree.
         layouts, _ = _backup_evidence_layouts(folder / 'evidence', manifest['evidence']['files'])
-        with closing(readonly_connection(source)) as db:
-            if _strategy_integrity(folder / 'evidence', db):
-                raise ValueError('备份政策或决策索引与原件不一致')
+        # A PARTIAL creation proof can include recorded index failures. Only
+        # READY certifies strategy indexes for this exact authenticated manifest.
+        if verification['state'] == 'PARTIAL':
+            with closing(readonly_connection(source)) as db:
+                if _strategy_integrity(folder / 'evidence', db):
+                    raise ValueError('备份政策或决策索引与原件不一致')
+        # Each restored member is also checked against its original SHA.
+        # Keep the source database and sidecars bound across SQLite's copy.
+        _archive_flags(folder)
+        if database_guard != file_identity(source):
+            raise EvidenceChanged('ledger.sqlite3')
         target.mkdir(parents=True, exist_ok=True)
         database.parent.mkdir(parents=True)
         with closing(readonly_connection(source)) as db, closing(sqlite3.connect(database)) as dest:
             db.backup(dest)
+        _archive_flags(folder)
+        if database_guard != file_identity(source):
+            raise EvidenceChanged('ledger.sqlite3')
         with closing(readonly_connection(database)) as verified:
             check_schema(verified, legacy=True)
             validate_accounts(verified, self.settings)
@@ -667,6 +906,11 @@ class MaintenanceMixin:
             shutil.copyfile(folder / 'configuration' / item['path'], dest)
             if file_hash(dest) != item['sha256']:
                 raise ValueError('恢复后的配置摘要不符')
+        _archive_flags(folder)
+        if (file_identity(source) != database_guard or
+                file_identity(owned_regular(folder, 'manifest.json')) != header['file_identity']):
+            raise EvidenceChanged('restore source')
+        require_current()
         missing_market = bool(manifest['evidence']['market_snapshots'])
         receipt = {'state': 'RESTORED_AUDIT_PARTIAL' if missing_market or manifest['evidence']['issues'] else 'RESTORED',
                    'backup_id': backup_id, 'restored_at': self._now().isoformat(),

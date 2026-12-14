@@ -112,24 +112,26 @@ def test_renderer_escapes_all_contexts_and_has_portable_responsive_navigation(co
     assert '.account-row>div{min-width:0}' in html and 'strong{font-size:12px;overflow-wrap:anywhere}' in html
     cloud = render_home(value, scope='cloud', cloud_publication={
         'next_due_at': '2026-11-03T09:00:00+08:00'})
-    assert 'href="trading.html"' in cloud and '云端每日 09:00、21:00 同步' in cloud
+    assert 'href="trading.html"' in cloud and '云端每 30 分钟同步' in cloud
     assert 'sessionStorage' in cloud and 'fresh.scope===\'cloud\'' in cloud
     with pytest.raises(ValueError):
         render_home({**value, 'nodes': [{}] * 31})
 
 
-def test_homepage_publication_text_has_both_times_and_latest_only_recovery(configured):
+def test_homepage_publication_text_has_half_hour_cadence_and_latest_only_recovery(configured):
     value = project_status(configured)
     value['publication'] = {'enabled': True, 'configured': True,
-                            'next_due_at': '2026-11-02T21:00:00+08:00'}
+                            'next_due_at': '2026-11-02T09:30:00+08:00'}
     local = render_home(value)
     cloud = render_home(value, scope='cloud', cloud_publication=value['publication'])
-    assert '每日 09:00、21:00 自动推送' in local
-    assert '每日 09:00、21:00 由本机上传' in cloud
+    assert '本机每 2 分钟采样' in local
+    assert '每 30 分钟自动推送' in local
+    assert '每 30 分钟由本机上传' in cloud
     for page in (local, cloud):
+        assert '业务每 15 分钟检查' in page and '下次业务检查' in page
         assert '只补最新已到时点一次' in page
-        assert '2026-11-02T21:00:00+08:00' in page
-        assert '今日计划截止' in page and '<div class="metric-value">09:00</div>' in page
+        assert '2026-11-02T09:30:00+08:00' in page
+        assert '截止' in page and 'T09:00:00+08:00' in page
         assert '补传当天一次' not in page
 
 
@@ -141,7 +143,7 @@ def test_monitor_launch_agent_is_independent_and_runtime_is_whitelisted(launch_s
     assert preview['label'] != launchd.job_label(settings)
     assert 'StartInterval' not in preview['plist'] and preview['plist']['RunAtLoad']
     assert preview['plist']['StartCalendarInterval'] == [
-        {'Minute': 0}, {'Minute': 15}, {'Minute': 30}, {'Minute': 45}]
+        {'Minute': minute} for minute in range(0, 60, 2)]
     assert preview['plist']['ProgramArguments'][-2:] == ['dashboard-refresh', '--scheduled']
     runner = LaunchRunner()
     installed = dashboard_launchd.install(settings, **options(settings, runner))
@@ -161,7 +163,7 @@ def test_calendar_and_long_stage_start_are_visible_and_cloud_elapsed_is_snapshot
     assert '对应计划日 N：2026-11-02' in html
     assert '当前阶段开始' in html and '当前阶段已持续' in html
     assert 'data-elapsed-from="2026-11-02T09:45:00+08:00"' in html
-    assert '采样时运行' in html and "measureTime=fresh.scope==='cloud'?Date.parse(fresh.sampled_at):now" in html
+    assert '采样时运行' in html and "measureTime=Date.parse(fresh.sampled_at)" in html
 
 
 def test_real_process_identity_and_exit():

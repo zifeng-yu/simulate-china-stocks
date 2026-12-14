@@ -57,6 +57,17 @@ def test_date_selector_defaults_to_latest_plan_without_hiding_earlier_fills():
     assert '905.00' in html and '实际成交' in html and 'BUY' not in Text(html).value
 
 
+def test_first_observation_uses_its_own_session_and_frozen_orders_may_be_unavailable():
+    account = {'target_session': '2026-11-23', 'simulation_start_session': '2026-11-24'}
+    html = trade_days(account, {}, {})
+    assert '<option value="2026-11-24" selected>' in html
+    assert '该日为账户首个观察交易日' in html
+    assert '2026-11-23' not in html
+    for status, expected in [('FROZEN', '订单明细待核'), ('EMPTY', '本日无买卖订单')]:
+        audit = {'plans': [{'target_session': '2026-11-24', 'status': status}]}
+        assert expected in planning_notice(account, audit, '2026-11-24', [])
+
+
 def test_reference_quote_never_substitutes_target_day_missing_price():
     rows = quote_rows([{'code': 'SH600000', 'market_as_of': '2026-11-03',
                        'target_session': '2026-11-04',
@@ -151,3 +162,13 @@ def test_holdings_summary_pairs_original_buy_dates_prices_and_marks_non_buy_lots
     assert '暂无可核对' not in summary
     empty = holdings_section({'holdings': [{'code': 'SH600000'}]}).split('</table>', 1)[0]
     assert '<td>待核</td><td>待核</td>' in empty
+
+
+def test_empty_plan_freeze_time_and_sell_only_pnl_column():
+    rows = [{'effective_date': '2026-11-02', 'side': side, 'realized_pnl_fen': 0}
+            for side in ('BUY', 'SELL')]
+    html = trade_days({}, {'plans': [{'target_session': '2026-11-03', 'status': 'EMPTY',
+        'plan': {'frozen_at': '2026-11-02T12:19:01Z'}}]}, {'executions': rows})
+    assert '计划冻结时间（北京时间）：2026-11-02 20:19:01' in html
+    assert '<td>—</td></tr>' in html.split('<td>买入</td>')[1].split('</tbody>')[0].split('<td>卖出</td>')[0]
+    assert '<td>0.00</td></tr>' in html.split('<td>卖出</td>')[1].split('</tbody>')[0]

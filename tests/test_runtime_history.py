@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from file_snapshots import file_bytes
 
 from china_stock_sim.runtime import history
 
@@ -38,10 +39,6 @@ def write_record(root, *, number=1, task='workflow', date='2026-11-02', closed=T
     return path
 
 
-def snapshot(root):
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
-
-
 def test_empty_history_does_not_create_any_directories(tmp_path):
     result = history.query_history(tmp_path)
     assert result['state'] == 'READY' and result['records'] == []
@@ -53,14 +50,14 @@ def test_filter_by_stage_identity_even_when_outside_returned_tail(history_root):
                'result': {'decision_id': 'decision:one'}}]
     fields += [{'kind': 'data_request', 'request_id': str(i)} for i in range(55)]
     path = write_record(history_root, extra=fields)
-    before = snapshot(history_root)
+    before = file_bytes(history_root)
     result = history.query_history(history_root, date='2026-11-02', task='workflow',
         invocation_id=path.stem, run_id='run:one', account_id='a:含冒号', decision_id='decision:one')
     assert result['state'] == 'READY' and len(result['records']) == 1
     row = result['records'][0]
     assert row['state'] == 'FINISHED' and row['events_truncated']
     assert len(row['events']) == 50
-    assert snapshot(history_root) == before
+    assert file_bytes(history_root) == before
     assert not history.query_history(history_root, account_id='different')['records']
 
 
@@ -71,7 +68,7 @@ def test_filtered_healthy_task_keeps_unmatched_old_gaps_in_scanned_counts(histor
     rows = [json.loads(line) for line in upload.read_text().splitlines()]
     rows[-1]['dropped_events'] = 1
     upload.write_text(''.join(json.dumps(row) + '\n' for row in rows))
-    before = snapshot(history_root)
+    before = file_bytes(history_root)
     result = history.query_history(history_root, task='homepage')
     assert result['state'] == 'READY' and len(result['records']) == 1
     assert result['coverage']['counts_scope'] == 'MATCHING_RECORDS'
@@ -84,20 +81,20 @@ def test_filtered_healthy_task_keeps_unmatched_old_gaps_in_scanned_counts(histor
     assert unfiltered['state'] == 'PARTIAL'
     assert unfiltered['coverage']['counts']['omitted_fields'] == 1
     assert unfiltered['coverage']['partial_reasons'] == ['MATCHING_RECORD_QUALITY']
-    assert snapshot(history_root) == before
+    assert file_bytes(history_root) == before
 
 
 def test_single_invocation_excludes_other_history_without_hiding_its_inventory(history_root):
     healthy = write_record(history_root, task='homepage')
     other = write_record(history_root, number=2, task='upload')
     other.write_bytes(other.read_bytes() + b'broken tail')
-    before = snapshot(history_root)
+    before = file_bytes(history_root)
     result = history.query_history(history_root, invocation_id=healthy.stem)
     assert result['state'] == 'READY' and len(result['records']) == 1
     assert result['coverage']['scanned_files'] == 1
     assert result['coverage']['inventory']['files_seen'] == 2
     assert result['coverage']['scanned_counts']['corrupt'] == 0
-    assert snapshot(history_root) == before
+    assert file_bytes(history_root) == before
 
 
 def test_scanned_corrupt_nonmatching_task_is_still_partial_with_explicit_reason(history_root):
@@ -129,12 +126,12 @@ def test_unclosed_record_uses_pid_birth_without_rewriting(history_root, monkeypa
 def test_corrupt_or_truncated_tail_is_preserved_and_not_reported_success(history_root, tail):
     path = write_record(history_root)
     path.write_bytes(path.read_bytes() + tail)
-    before = snapshot(history_root)
+    before = file_bytes(history_root)
     result = history.query_history(history_root)
     assert result['state'] == 'PARTIAL' and result['records'][0]['state'] == 'CORRUPT'
     assert result['coverage']['counts']['corrupt'] == 1
     assert 'PRIVATE_SECRET' not in json.dumps(result)
-    assert snapshot(history_root) == before
+    assert file_bytes(history_root) == before
 
 
 def test_untrusted_event_fields_are_not_echoed_and_missing_identity_is_visible(history_root):
@@ -180,11 +177,11 @@ def test_symlink_runtime_root_is_rejected_without_reading_target(history_root, t
     {'run_id': 'x\nsecret'}, {'account_id': 'https://private'}, {'decision_id': 'bad secret'},
     {'limit': 0}, {'limit': 101}, {'limit': True}])
 def test_invalid_filters_fail_safely_and_without_writes(history_root, kwargs):
-    before = snapshot(history_root)
+    before = file_bytes(history_root)
     with pytest.raises(ValueError, match='RUNTIME_INVALID_') as error:
         history.query_history(history_root, **kwargs)
     assert 'PRIVATE_SECRET' not in str(error.value)
-    assert snapshot(history_root) == before
+    assert file_bytes(history_root) == before
 
 
 def test_file_and_result_budgets_are_explicit(history_root, monkeypatch):
@@ -266,3 +263,15 @@ def test_process_probe_budget_is_finite_and_visible_as_unknown(history_root, mon
     assert len(calls) == 2
     assert result['coverage']['counts']['interrupted'] == 2
     assert result['coverage']['counts']['unknown'] == 2
+
+
+def test_paginate_one_invocation_without_losing_early_stage_or_account(history_root):
+    events = [{"kind": "workflow.step", "target_session": "2026-11-03",
+               "backup_id": "backup-17"} for i in range(73)]
+    path = write_record(history_root, extra=events)
+    first = history.query_history(history_root, invocation_id=path.stem, event_after=0,
+                                  target_session="2026-11-03", backup_id="backup-17")["records"][0]
+    second = history.query_history(history_root, invocation_id=path.stem,
+                                   event_after=first["next_event_after"])["records"][0]
+    assert [e["sequence"] for e in first["events"] + second["events"]] == list(range(2, 75))
+    assert second["next_event_after"] is None

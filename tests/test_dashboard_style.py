@@ -106,11 +106,11 @@ def test_cloud_themed_page_has_one_home_navigation_and_readable_exact_times(worl
     assert html.index('class="cloud-publication"') < html.index('class="account-toolbar"')
     assert '<style id="cloud-publication-theme">' in html
     for exact, short in ((SAMPLE, '11-02 08:59'), (NOW.isoformat(), '11-02 09:00'),
-                         ('2026-11-02T21:00:00+08:00', '11-02 21:00')):
+                         ('2026-11-02T09:30:00+08:00', '11-02 09:30')):
         assert f'<time datetime="{exact}" title="{exact}">{short}</time>' in html
-    assert '每日 09:00、21:00 · 北京时间 · 完整审计请在本机查看' in html
+    assert '每 30 分钟 · 北京时间 · 完整审计请在本机查看' in html
     assert 'PRIVATE_CALC' not in html and 'PRIVATE_INPUT' not in html
-    assert 'data-next-due="2026-11-02T21:00:00+08:00"' in html
+    assert 'data-next-due="2026-11-02T09:30:00+08:00"' in html
     assert '等待本机更新' in html and '同步期限未知' in html
     embedded = json.loads(re.search(r'id="report-data"[^>]*>(.*?)</script>', html, re.S).group(1))
     assert embedded == [{key: value for key, value in facts[0].items() if key != 'audit'}]

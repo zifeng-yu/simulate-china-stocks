@@ -77,16 +77,20 @@ def _object(db, table, account, identity):
     return {**data, 'id': identity, 'account_id': account}
 
 
-def _plan(db, root, account, strategy, day, target, now):
+def _plan(db, root, account, strategy, day, target, now, facts):
+    # Plans and daily_nav use partial session indexes declared with WHERE 1.
     rows = _select(db, 'plans', account, ('plan_id',),
-                   where="AND json_extract(data,'$.target_session')=?", parameters=(target,), limit=1)
+                   where="AND 1 AND json_extract(data,'$.target_session')=?", parameters=(target,), limit=1)
+    terminal = db.execute("""SELECT 1 FROM job_runs WHERE account_id=? AND json_extract(data,'$.kind')='NO_PLAN'
+        AND json_extract(data,'$.target_session')=? AND json_extract(data,'$.status')='MISSED_CUTOFF' LIMIT 1""",
+        (account, target)).fetchone()
+    if terminal is not None:
+        raise Integrity('FROZEN_AND_MISSED_CONFLICT' if rows else 'MISSED_CUTOFF')
     if not rows:
         return None
     plan = _object(db, 'plans', account, rows[0]['id'])
     if plan.get('storage_format') != FORMAT:
         raise Unavailable('LEGACY_PLAN_REQUIRES_BUSINESS_CHECK')
-    if not verified_header_cached(root, plan):
-        raise Unavailable('PLAN_PROOF_UNAVAILABLE')
     if (plan.get('account_id') != account or plan.get('strategy_id') != strategy
             or plan.get('target_session') != target or plan.get('market_as_of') != day
             or plan.get('provenance_mode') != 'STRATEGY'
@@ -96,6 +100,37 @@ def _plan(db, root, account, strategy, day, target, now):
     deadline = datetime.fromisoformat(target + 'T09:00:00+08:00')
     if not datetime.fromisoformat(day + 'T18:10:00+08:00') <= cutoff <= frozen <= now or frozen >= deadline:
         raise Integrity('PLAN_TIME_INVALID')
+    from china_stock_sim.ledger.freeze_witness import require_receipt
+    from china_stock_sim.ledger.kernel import LedgerError
+    try:
+        binding = require_receipt(db, account, plan['plan_id'], plan.get('header_hash'),
+                                  plan.get('freeze_operation_id'), plan.get('freeze_protocol'))
+    except LedgerError as exc:
+        if exc.state == 'WAITING_FREEZE_CONFIRMATION':
+            raise Unavailable(exc.state) from None
+        raise Integrity('PLAN_IDENTITY_MISMATCH') from None
+    if binding and (_time(binding['observed_at']) > now or binding['target_session'] != target):
+        raise Integrity('PLAN_TIME_INVALID')
+    facts['booked_plan'] = {'status': plan['status'], 'frozen_at': plan['frozen_at'], 'plan_id': plan['plan_id']}
+    if not verified_header_cached(root, plan):
+        from china_stock_sim.ledger.decision_evidence import (
+            _receipt,
+            _receipt_path,
+            _validation_key,
+        )
+        from china_stock_sim.ledger.plan_storage import _header_identity
+        identity = _validation_key(root, 'frozen_plan_header', _header_identity(plan))
+        try:
+            path = _receipt_path(root, identity)
+            if not path.is_file():
+                facts['proof_status'] = 'PROOF_MISSING'
+            elif _receipt(root, identity):
+                facts['proof_status'] = 'PROOF_DEPENDENCY_CHANGED'
+            else:
+                facts['proof_status'] = 'PROOF_UNCONFIRMED'
+        except (OSError, ValueError):
+            facts['proof_status'] = 'PROOF_READ_FAILED'
+        raise Unavailable('PLAN_PROOF_UNAVAILABLE')
     reference = plan['decision_ref']
     decision = _object(db, 'strategy_decisions', account, reference['decision_id'])
     if not cached_validation(root, 'strategy_decision', digest(decision)):
@@ -112,6 +147,13 @@ def _plan(db, root, account, strategy, day, target, now):
         raise Integrity('POLICY_MISSING')
     selected = max(policies, key=lambda p: (p['effective_session'] or '', p['policy_revision']))
     policy = _object(db, 'account_policies', account, selected['id'])
+    if decision.get('retry_authorization_document'):
+        from china_stock_sim.ledger.model_retry import resolve_target_policy
+        grant = _object(db, 'job_runs', account, 'llm-retry:'+target)
+        future = _object(db, 'account_policies', account, grant['future_policy_id'])
+        if grant['authorization_document'] != decision['retry_authorization_document']:
+            raise Integrity('MODEL_RETRY_AUTHORIZATION_MISMATCH')
+        policy = resolve_target_policy(root, grant, policy, future, materialize=False)
     contract = policy['policy']
     expected_id = 'policy:' + digest({'account_id': account, 'revision': policy['policy_revision']})
     if (policy['policy_id'] != expected_id or policy['id'] != expected_id
@@ -240,7 +282,7 @@ def _pending(db, account, day, target):
     return reasons
 
 
-def read_facts(settings, day, target, now):
+def read_facts(settings, day, target, now, *, extra_account=None):
     """No writes, lock creation, schema repair, full originals or history scans."""
     _day(day)
     _day(target)
@@ -256,44 +298,74 @@ def read_facts(settings, day, target, now):
         db.execute('BEGIN')
         if db.execute('PRAGMA user_version').fetchone()[0] != 4:
             raise Unavailable('LEDGER_SCHEMA_UNSUPPORTED')
-        for spec in settings.accounts:
-            facts = {'account_id': spec.id, 'strategy_id': spec.strategy, 'reasons': [], 'state': 'READY'}
+        identities = [(spec.id, spec.strategy) for spec in settings.accounts]
+        if extra_account is not None:
+            identities.append((extra_account, 'S4'))
+        for identity, strategy in identities:
+            facts = {'account_id': identity, 'strategy_id': strategy, 'reasons': [], 'state': 'READY'}
             try:
-                account = db.execute('SELECT strategy_id FROM accounts WHERE account_id=?', (spec.id,)).fetchone()
+                account = db.execute('SELECT strategy_id FROM accounts WHERE account_id=?', (identity,)).fetchone()
                 if account is None:
                     raise Integrity('ACCOUNT_MISSING')
-                if account[0] != spec.strategy:
+                if account[0] != strategy:
                     raise Integrity('ACCOUNT_STRATEGY_MISMATCH')
                 sql = ','.join(f"json_extract(data,'$.{field}') AS {field}" for field in STATE_FIELDS)
-                row = db.execute(f'SELECT {sql} FROM account_state WHERE account_id=?', (spec.id,)).fetchone()
+                row = db.execute(f"SELECT {sql}, json_type(data,'$.pending_freeze') AS pending FROM account_state WHERE account_id=?", (identity,)).fetchone()
                 if row is None:
                     raise Integrity('ACCOUNT_STATE_MISSING')
                 state = dict(row)
+                if state.pop('pending') is not None:
+                    raise Unavailable('WAITING_FREEZE_CONFIRMATION')
                 facts.update(state)
                 for name in ('account_revision', 'report_revision', 'last_rendered_revision'):
                     _int(state[name])
-                if not state['simulation_start_session'] or _day(state['simulation_start_session']) > day:
+                start = state['simulation_start_session']
+                if start:
+                    _day(start)
+                first_target = identity == extra_account and start == target
+                facts['first_target'] = first_target
+                if not first_target and (not start or start > day):
                     facts['reasons'].append('ACCOUNT_NOT_ACTIVE_FOR_DAY')
                 if state['restate_from'] and _day(state['restate_from']) < target:
                     facts['reasons'].append('RESTATEMENT_PENDING')
-                if any(not state[key] or _day(state[key]) < day for key in ('settled_through', 'valued_through')):
+                if not first_target and any(not state[key] or _day(state[key]) < day
+                                            for key in ('settled_through', 'valued_through')):
                     facts['reasons'].append('CONTINUOUS_WATERMARK_PENDING')
                 fields = ('session', 'statement_revision', 'accounting_status', 'valuation_status', 'processed_at')
                 select = ','.join(f"json_extract(data,'$.{field}') AS {field}" for field in fields)
                 nav = db.execute(f'SELECT {select} FROM daily_nav WHERE account_id=? '
-                    "AND json_extract(data,'$.session')=? ORDER BY "
-                    "json_extract(data,'$.statement_revision') DESC LIMIT 1", (spec.id, day)).fetchone()
+                    "AND 1 AND json_extract(data,'$.session')=? ORDER BY "
+                    "json_extract(data,'$.statement_revision') DESC LIMIT 1", (identity, day)).fetchone()
                 facts['statement'] = dict(nav) if nav else None
-                if not nav or nav['accounting_status'] != 'COMPLETE' or nav['valuation_status'] != 'FINAL':
+                if not nav:
+                    if not first_target:
+                        facts['reasons'].append('FINAL_STATEMENT_PENDING')
+                elif nav['accounting_status'] != 'COMPLETE' or nav['valuation_status'] != 'FINAL':
                     facts['reasons'].append('FINAL_STATEMENT_PENDING')
                 elif _time(nav['processed_at']) > now:
                     raise Integrity('FUTURE_STATEMENT')
-                facts['reasons'].extend(_pending(db, spec.id, day, target))
-                facts['plan'] = _plan(db, settings.root, spec.id, spec.strategy, day, target, now)
+                facts['reasons'].extend(_pending(db, identity, day, target))
+                facts['plan'] = _plan(db, settings.root, identity, strategy, day, target, now, facts)
                 if facts['plan'] is None:
                     facts['reasons'].append('NEXT_PLAN_PENDING')
+                    if strategy == 'LLM-Daily':
+                        from china_stock_sim.ledger.model_planning_view import (
+                            checked_model_planning,
+                        )
+
+                        model = checked_model_planning(settings.root, db, identity, target, now)
+                        if model:
+                            facts['model_planning'] = model
+                            if model['state'] == 'MODEL_FAILED':
+                                facts['reasons'].insert(0, 'MODEL_PLANNING_FAILED')
+                                facts['state'] = 'BLOCKED'
+                            elif model['state'] == 'MODEL_EVIDENCE_UNKNOWN':
+                                facts['reasons'].insert(0, 'MODEL_EVIDENCE_UNKNOWN')
+                                facts['state'] = 'UNKNOWN'
+                            elif model['state'] == 'RETRY_AUTHORIZED':
+                                facts['reasons'].insert(0, 'MODEL_RETRY_AUTHORIZED')
             except Unavailable as exc:
-                facts.update(state='UNKNOWN', reasons=[str(exc)])
+                facts.update(state='UNKNOWN', reasons=[*facts['reasons'], str(exc)])
             except (Integrity, KeyError, TypeError, ValueError) as exc:
                 facts.update(state='BLOCKED', reasons=[str(exc) if isinstance(exc, Integrity) else 'INVALID_LEDGER_FACTS'])
             result['accounts'].append(facts)

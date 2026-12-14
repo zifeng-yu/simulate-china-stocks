@@ -10,12 +10,23 @@ from china_stock_sim.application.strategy import StrategyApplication
 from china_stock_sim.common.wire import reject_credentials, to_wire
 from china_stock_sim.config import load_settings, local_path
 
-COMMANDS = {'strategy-inspect', 'strategy-evaluate', 'strategy-plan',
-            'strategy-publish', 'strategy-recover', 'strategy-audit'}
+_LEGACY_COMMANDS = {'strategy-inspect', 'strategy-evaluate', 'strategy-plan',
+                    'strategy-publish', 'strategy-recover', 'strategy-audit'}
+COMMANDS = _LEGACY_COMMANDS | {'strategy-four-preview', 'strategy-four-evaluate', 'strategy-four-publish'}
 
 
 def register_commands(commands):
-    for name in sorted(COMMANDS):
+    preview = commands.add_parser('strategy-four-preview', help='只读组装策略四输入和交易提案预览')
+    preview.add_argument('--account', required=True)
+    preview.add_argument('--target-session', required=True)
+    preview.add_argument('--known-at')
+    preview.add_argument('--include-input', action='store_true')
+    replay = commands.add_parser('strategy-four-evaluate', help='核摘要并离线回放策略四固定输入')
+    replay.add_argument('--input', required=True, help='项目内含 input_bundle 和 input_hash 的预览JSON')
+    publish = commands.add_parser('strategy-four-publish', help='登记并冻结一个策略四目标日模拟计划')
+    publish.add_argument('--account', required=True)
+    publish.add_argument('--target-session', required=True)
+    for name in sorted(_LEGACY_COMMANDS):
         parser = commands.add_parser(name, help={
             'strategy-inspect': '只读检查目标日输入、政策与已有决策',
             'strategy-evaluate': '离线计算固定输入或解析已存模型响应；不请求模型',
@@ -80,6 +91,29 @@ def _csv(result):
 
 
 def execute(args, root):
+    if args.command == 'strategy-four-evaluate':
+        from china_stock_sim.application.strategy_four import evaluate
+
+        saved = json.loads(_read(root, args.input))
+        if not isinstance(saved, dict) or not {'input_bundle', 'input_hash'} <= saved.keys():
+            raise ValueError('策略四回放JSON须含input_bundle和input_hash')
+        result = evaluate(saved['input_bundle'], saved['input_hash'])
+        reject_credentials(result)
+        return result, 0 if result['state'] == 'PREVIEW_READY' else 2
+    if args.command == 'strategy-four-preview':
+        from china_stock_sim.application.strategy_four import StrategyFourApplication
+
+        result = StrategyFourApplication(load_settings(root)).preview(
+            args.account, args.target_session, knowledge_cutoff=args.known_at,
+            include_input=args.include_input)
+        reject_credentials(result)
+        return result, 0 if result['state'] in {'PREVIEW_READY', 'FROZEN'} else 2
+    if args.command == 'strategy-four-publish':
+        from china_stock_sim.application.strategy_four import StrategyFourApplication
+
+        result = StrategyFourApplication(load_settings(root)).publish(args.account, args.target_session)
+        reject_credentials(result)
+        return result, 0 if result['state'] == 'FROZEN' else 2
     settings = load_settings(root)
     output = _output_path(settings.root, args.output) if args.output else None
     if output and output.suffix != '.' + args.format:

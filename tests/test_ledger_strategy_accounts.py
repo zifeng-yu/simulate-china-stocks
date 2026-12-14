@@ -3,7 +3,7 @@
 from datetime import datetime
 
 import pytest
-from test_interface_accounts import contents
+from file_snapshots import file_bytes
 from test_ledger_trading import DAY, book, call, plan_payload, revision
 
 from china_stock_sim.common.strategy_definitions import get_definition, normalize_parameters
@@ -45,7 +45,7 @@ def test_builtin_definitions_normalize_full_inherited_parameters(settings):
     ('S1', {'buy_limit_offset': '0.11'}), ('S1', {'rebalance': 'weekly'}),
     ('S1-LT', {'enter_rank': 21, 'retain_rank': 20}),
     ('S1-LT', {'trim_target': '0.2', 'trim_trigger': '0.12'}),
-    ('LLM-Daily', {'allow_tools': True}), ('LLM-Daily', {'max_attempts_per_target_session': 3}),
+    ('LLM-Daily', {'allow_tools': True}), ('LLM-Daily', {'max_attempts_per_target_session': 11}),
     ('LLM-Daily', {'max_target_weight': '0.9', 'max_total_target_weight': '0.8'}),
 ])
 def test_invalid_account_parameters_never_create_partial_account(book, strategy, parameters):
@@ -154,10 +154,10 @@ def test_account_profile_display_name_changes_only_when_policy_becomes_effective
 
 @pytest.mark.parametrize('target', ['2026-10-29', '2026-10-31', '2040-01-01'])
 def test_policy_unknown_non_session_or_expired_target_does_not_write(book, target):
-    before = contents(book.root)
+    before = file_bytes(book.root)
     result = policy_change(book, target)
     assert result['state'] in {'INVALID_INPUT', 'NOT_DUE', 'WAITING_DATA'}
-    assert contents(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 def test_policy_nine_oclock_equal_boundary_is_closed(book):

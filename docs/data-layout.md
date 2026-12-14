@@ -1,14 +1,10 @@
 # 程序、配置与数据目录
 
+`configs/runtime-evidence-scope.local.toml` 只存本机已核实的隔离演练来源 SHA 与其内部归档路径；不提交 Git。真实归档、金融原件和日期化验收的保留规则见[存储治理](storage-runtime-governance-design.txt)。
+
 本机菜单栏就绪指示器的现行契约见[ER01—ER12](evening-readiness-design.txt)。显示程序仅消费既有账本、日历及验证证明，不新增市场数据或金融表。`deploy/macos/`保留唯一原生源码和当前应用；`data/state/shutdown-indicator/instance.lock`用于显示实例互斥；`data/state/writer-owner.json`由原业务外层写锁持有者临时发布，供只读观察核对锁归属，释放时清除，不是金融数据；`logs/shutdown-indicator/latest.json`仅保存最新诊断，变化日志`events.jsonl`及单个轮换`events.previous.jsonl`按大小上限保留。它们不是金融事实或第二套运行版本，不上传云端；业务审计仍使用原有持久记录。
 
-
-现行上传按docs/publishing-schedule-design.txt的PS01—PS12使用上海09:00/21:00及最近已到时点去重；三任务分工和15分钟补检保持。2026-11-02的PS测试/安装/RunAtLoad证据保留在原日期日志，当前启用与维护状态见唯一状态入口。
-当前进度、真实数据截止、用途就绪与最新回归只在[实施状态](implementation-status.md)维护；机器读取[当前项目状态](../logs/project-current-state.json)。本文保留本层契约及明确日期的验收事实，日期日志不随当前状态刷新。
-
-本仓库将可复现核心程序、通用配置及核心安全模板放进Git；独立云端发布程序、其全部配置/模板、专用部署与测试、真实凭据和运行数据仅保留本机。公开克隆不依赖发布层即可使用核心功能；本机完整环境仍保留原三个任务。唯一现行根目录为当前项目目录（`/path/to/simulate-china-stocks`仅为示例），所有相对路径以此为根；迁移机器后使用目标目录作为 `--root`。不自动查找父目录旧项目的环境、数据或账本。
-
-最新策略/可新增账户方案见[strategy-design.txt](strategy-design.txt)。SD01/SM01/SX01/SI01既有验收有效；SL01—SL04开户/政策/决策/模型绑定在2026-11-01完成schema2→3及恢复验收；现行程序存储契约已推进schema4，真实切换状态见唯一入口。SL迁移时市场库不变；其后日常增量/月末准备正常追加市场事实，命令1/2及采集节奏不变；三策略独立规划/发布/恢复已实现，整体调度与流程已实现，WF01—WF32全部验收通过；本轮验收进度见唯一入口。
+[架构](architecture.txt)给出各层边界，[实施状态](implementation-status.md)记录实际运行和未决事项。所有相对路径均以当前仓库为根，迁移后通过 `--root` 指定唯一工作目录。公开与本机材料的划分见下文 Git 边界。
 
 ## 程序分层
 
@@ -17,7 +13,7 @@
 | `src/china_stock_sim/common/` | 不依赖业务存储的费用与规则纯计算；各业务层共用，不另立业务层 |
 | `src/china_stock_sim/runtime/` | RO01—RO12运行记录、资源/身份、只读查询与运行归档；共享支撑，不依赖策略/账本或新建业务层；实际实现与验收见当前入口 |
 | `src/china_stock_sim/market/` | 可独立运行的数据服务、来源适配、保存、查询与质量检查 |
-| `src/china_stock_sim/strategies/` | S1/S1-LT纯特征/排名/数量与LLM固定输入/严格解析/硬截止；独立策略CLI |
+| `src/china_stock_sim/strategies/` | S1、S1-LT 与 S4 的规则计算，LLM 固定输入、解析和硬截止，独立策略 CLI |
 | `src/china_stock_sim/models/` | 模型接口、配置与服务适配；`audit.py`提供统一脱敏和configuration/request/result公开审计快照，不决定交易、不改账本 |
 | `src/china_stock_sim/execution/` | 纯验证器、撮合器、公开事实组装及只读执行命令，已验收 |
 | `src/china_stock_sim/application/` | 策略准备/规划/发布/恢复，执行读取/封存/结算与规则维护阻断；workflow、workflow_data、workflow_ledger组织整日顺序与恢复 |
@@ -27,13 +23,11 @@
 | `src/china_stock_sim/scheduler/` | 工作区/公共写锁辅助；纯日程规划、耐久journal、共用写锁及显式launchd维护 |
 | `scripts/`、`tests/` | 环境和本机入口、核心行为验证；云端专用测试仅本机，混合测试保留核心覆盖 |
 
-业务调度性能方案保留在唯一附件 `docs/strategy-performance-design.txt`。`scripts/benchmark_strategy_performance.py`、`scripts/benchmark_market_update_performance.py`、`scripts/benchmark_statement_review_performance.py`各自只在新建临时夹具中比较固定输入，禁止对正式根运行业务或调用来源/模型。日期化回执分别保留原SP与本次 `logs/workflow-performance-2026-11-10-*`；对照源码只作临时测试基线，不安装为第二套程序。`market/raw_validation.py`是market层内部有界单次验证支持，不建立业务库或新持久缓存；空待办结论仅驻留本轮内存。账单比较索引和自动普通权益采集的派生凭证沿用验证目录，边界见工作流第十八节。完整文件盘点使用有摘要的压缩JSONL与小型用途/处置清单，避免把全树正文复制到当前入口。
+业务调度性能方案保留在唯一附件 `docs/strategy-performance-design.txt`。`scripts/benchmark_strategy_performance.py`、`scripts/benchmark_market_update_performance.py`、`scripts/benchmark_statement_review_performance.py`各自只在新建临时夹具中比较固定输入，禁止对正式根运行业务或调用来源/模型。日期化回执分别保留原SP与本次 `logs/workflow-performance-2026-11-10-*`；对照源码只作临时测试基线，不安装为第二套程序。`market/raw_validation.py`是market层内部有界单次验证支持，不建立业务库或新持久缓存；晚间空待办凭证绑定账本修订、来源、日期与校验器，证据失效即走正式检查。账单比较索引和自动普通权益采集的派生凭证沿用验证目录，边界见工作流第十八节。完整文件盘点使用有摘要的压缩JSONL与小型用途/处置清单，避免把全树正文复制到当前入口。
 
 具体完成范围及[六层依赖图](implementation-status.md#分层依赖关系)见实施状态，唯一现行设计见[架构方案](architecture.txt)。application包含策略/执行子流程及workflow整日编排，不额外增加业务层。
 
-账户管理的当前边界：配置只为空库提供初始种子；config/schema/CLI和看板已解除固定三账户/本金限制，并从持久登记查询。ledger/store.initialize对已有库只核验，不根据种子新增、删除或改本金。list_accounts/get_account_profile已提供；运行中原子开户/base政策接口已通过SL01验收，不能仅在TOML加一行冒充开户。真实库仍为原三账户；当前观察起点、政策和计划状态见唯一当前入口。
-
-[账本附件](ledger-design.txt)是总架构的功能、接口、表结构与验收细化，不是第二个架构版本。数据D01—D20均已实现并验收，包含D08公开证据归档及账本/执行消费者所需接口。账本不解析数据私有缓存、不直接采集，来源未知仍通过契约表达。
+账户管理的当前边界：配置只为空库提供初始种子；config/schema/CLI和看板已解除固定三账户/本金限制，并从持久登记查询。ledger/store.initialize对已有库只核验，不根据种子新增、删除或改本金。list_accounts/get_account_profile已提供；运行中原子开户/base政策接口已通过SL01验收，不能仅在TOML加一行冒充开户。原三户与策略四共用持久账本，各户观察起点、政策及计划见唯一当前入口。
 
 数据层已独立：`python -m china_stock_sim.market` 是独立入口，`MarketDataService` 是其他层读取数据的公共接口，`DataRequest` 是调用方传入取数范围的契约。数据层不反向导入策略、模型、账本或报告实现，也不直接读取账户决定取数范围。
 
@@ -84,6 +78,7 @@ DataRequest新增PendingEventRange历史权益范围，复用同一更新器、�
 |---|---|
 | `data/state/market.sqlite3` | 独立数据索引：`observations`、`requests`、`jobs`，保存来源事实、请求和任务状态 |
 | `data/raw/market/<摘要>.json` | 按内容保存的来源原件及合成事实；合成覆盖与池记录列出原件依赖 |
+| `data/state/disclosures/` | 策略四公告采集的目标日额度、预热按实际运行日的独立额度、来源冷却、共享分页续采与独立锁。目录与抽取记录在市场库，目录原件在市场原始层，PDF 原字节按内容地址存储于 `data/normalized/evidence-objects/` |
 | `data/normalized/snapshots/<快照ID>.json` | 不可变的用途结果、知识时点和事实 ID，读取时再次验证 |
 | `data/raw/quarantine/` | 显式修复隔离的损坏内容与原因 |
 | `data/raw/baostock/` | 首次/月末准备缓存，保留来源、参数、时间和摘要 |
@@ -96,6 +91,8 @@ DataRequest新增PendingEventRange历史权益范围，复用同一更新器、�
 | `data/plans/` | 账本冻结计划、脱敏模型响应及策略相关不可变原件；SX01的core固定为`data/plans/strategy/<content_hash>.json`，其输入/模型子文档按引用递归校验归档；策略过程和最终core均保留不可变引用 |
 | `data/backups/` | 账本SQLite一致备份、账本/计划/市场引用证据清单及校验摘要；账本日备份滚动保留最近30份完整成功记录，不完整备份不能淘汰最后完整备份；恢复只写新的隔离目录。独立运行归档见下方runtime子目录 |
 | `data/acceptance/` | 真实来源小样本验收原件与结果，不是交易或账户记录 |
+| `data/state/workflow-report-sources/<backup_id>/` | 恢复点的报告采样元数据与只读行情索引。绑定已捕获账本和配置，用于独立重建该修订报告；交付原件封存后释放临时索引。捕获身份与正式报告导出共同受保护。 |
+| `reports/workflow-deliveries/daily-workflow-*/` | 各修订独立的 inputs.json、capture.json、导出和 delivery.json，用于中断后续交报告及核对归档，与备份捕获共同保护 |
 | `reports/forward_current/` | 基于现有账务生成的初始页或业务页和逐日账单CSV；未开始观察时展示初始账户；当前生产页按实际账户、冻结计划及账务记录展示 |
 | `reports/preparation/` | 最近首次/月末准备状态生成页面，与账本页分开 |
 | `reports/data-sync/` | 最新增量采集核验静态页，区分采集完整性、字段完整性和用途就绪 |
@@ -154,25 +151,23 @@ DataRequest新增PendingEventRange历史权益范围，复用同一更新器、�
 
 自动备份的 `data/backups/ledger/daily-workflow-*/capture.json` 绑定独立SQLite、规则配置及捕获修订。仅有捕获的目录须作为未完成业务及证据闭包保护。最近30份完整备份留存以完成的manifest为准。 `data/state/verification/statement-review/` 内是可重建的账单输入比较索引，保留或删除均以完整性判定和既有治理边界为准。业务账单及其原件继续由原位置保存。 `data/state/verification/event-collection/`保存按证券更新的有界权益采集凭证。只有自动普通采集使用，旧凭证或依赖不可验证时由原流程重建。
 
-`data/normalized/project-audit-evidence/<sha>.evidence`保存被封口摘要引用的旧字节；对应审计解析清单记录原路径、摘要和保存位置。它仅用于重验历史收据，不作为程序、配置或另一版方案运行。新日期最终验收保存当时当前内容与摘要快照；不把可变当前路径作为永久固定字节依赖。
-
 ## 策略与账户结构（SL历史建设及现行schema4契约）
 
 中立`common/strategy_definitions.py`负责显式注册定义、参数schema及明确源码文件的SHA摘要，不导入算法或执行计算；`strategies/base.py`保存PlanningContext/StrategyDecision，`features/rules/sizing.py`实现规则规划，`llm/llm_prompt/llm_call.py`实现模型输入/解析/硬截止，`strategies/cli.py`提供命令。`application/strategy_inputs.py`组装公开事实，`application/strategy.py`负责准备/规划/发布/恢复；实际写账仍只经账本接口。这属于现有策略与流程层，不新增业务层或服务。
 
 2026-11-01的SL建设在`ledger.sqlite3`增加`account_policies`、`strategy_decisions`两表，当时生产schema2→3先备份再显式完成；现行schema4保留这两张权威表；该次迁移保留原19表逻辑摘要，仅新增3条base政策、0条决策；不能将迁移时计数当作后续运行状态。不可变参数、输入包及decision_core沿用`data/plans/`，Proposal/验证/封存原件按decision_id单向关联，避免摘要循环；运行JSONL沿用`logs/`，可读审计JSON/CSV放`reports/strategies/`。不建立第二个市场库或账户库，不复制历史行情。
 
-所有新增账户经公开开户接口注册和唯一注资；配置仅提供种子默认值，页面/CLI查询注册表。看板显示账户实际本金、策略种类/算法修订/参数修订及模型名，历史行绑定当时记录，不被最新配置重标。现读端按持久登记动态查询，真实库仍为原三个账户，SD01已完成，SM01已实现并验收；SX01已实现并验收；SL01—SL04历史映射见[原设计矩阵](../logs/strategy-design-2026-10-30-requirements.json)；本轮ST/AC实现与SA验收见[当前状态](implementation-status.md)，不刷新旧日期矩阵。
+所有新增账户经公开开户接口注册和唯一注资；配置仅提供种子默认值，页面/CLI查询注册表。看板显示账户实际本金、策略种类/算法修订/参数修订及模型名，历史行绑定当时记录，不被最新配置重标。所有账户按持久登记动态查询，包括单独启用的S4。SL01—SL04历史映射见[原设计矩阵](../logs/strategy-design-2026-10-30-requirements.json)；本轮ST/AC实现与SA验收见[当前状态](implementation-status.md)，不刷新旧日期矩阵。
 
-SD01数据支持已完成：公开MarketDataReader.signal_prices及现有服务一致，15项新增消费者测试、当时全项目1278项及Ruff通过。详见[SD01验收](../logs/data-sd01-2026-10-30-verification.json)。命令1/2及历史缓存不变。SM01已实现并验收，其既有证据见[SM01验收](../logs/model-sm01-2026-10-30-verification.json)；SX01已实现并验收，当前入口见[SX01验收](../logs/execution-sx01-2026-10-30-verification.json)；SL01—SL04已实现并验收，三策略与完整账户业务已接通独立应用；整日编排已实现，WF验收已通过。
+数据的 `signal_prices` 及窗口要求查阅[数据层消费者契约](data-layer-backlog.md)。
 
 冻结计划保留provenance_mode、decision_ref和独立strategy_market_snapshot_ids/strategy_data_evidence；执行资格仍由data_evidence保存。MANUAL/STRATEGY表示输入来源，不是新旧程序。SX01继续核验政策快照、原件及提案内部一致性；SL02本次另提供权威政策/唯一决策索引及PROPOSED封存互锁，SL04负责源结构迁移和备份自身配置恢复。SL-C01—SL-C20及生产迁移/隔离恢复均已通过，证据见[本次验收](../logs/ledger-strategy-support-2026-11-01-verification.json)。
 
 SI01报告新增：每账户公开审计JSON写reports/strategies/，页面CSV按同一账户快照生成；非默认账户文件名采用账户ID的SHA256安全名，避免路径与大小写碰撞。默认三账户文件名保持可读。SI01本身不增加数据库或表；本次SL02的权威政策和未封存决策通过独立公开API/CLI查询，不能把原冻结计划页面当全部新索引展示。
 
-SI01契约与浏览器验收边界见[界面方案](interface-design.txt)及[日期索引](architecture-change-log.md)；SL政策/决策API与CLI的独立验收不扩大原浏览器通过范围。
+分户报告派生文件位于 `data/state/report-checkpoints/`。每户以账户 ID 的 SHA-256 命名，保留一份小回执（上限 256 KiB）和一份展示正文（上限 16 MiB），原子替换同一槽位。回执索引已验证的计划、决策证明和现有公开审计 JSON/HTML。只有当前清单和文件匹配时 `release.json` 才可用于恢复。引用的冻结原件、共享核验凭证、旧代次 CSV/审计和公开链接沿既有保护规则留存。该目录可在显式报告生成时重建，不进入账本或云端发布包。
 
-signal_prices.issues的对象格式、观测ID保留及不重建/重下载边界，统一见[数据层消费者契约](data-layer-backlog.md)。
+SI01契约与浏览器验收边界见[界面方案](interface-design.txt)及[日期索引](architecture-change-log.md)；SL政策/决策API与CLI的独立验收不扩大原浏览器通过范围。
 
 ## 整日流程持久状态
 
@@ -182,17 +177,11 @@ signal_prices.issues的对象格式、观测ID保留及不重建/重下载边界
 
 运行首页与发布独立分层：`scheduler/status.py`只读账本`ledger/monitoring.py`有界字段、日历、journal和进程身份；`reporting/run_home.py`纯渲染，`scheduler/dashboard.py`用独立锁发布。`reports/index.html`是唯一首页提交点，内嵌完整同代状态；`reports/dashboard-snapshots/<publication_id>.json`先写不可变采样。无本机跨文件状态轮询；这些运行采样不代表另一版程序。配置`configs/dashboard.toml`，锁`data/state/dashboard-refresh.lock`，日志`logs/dashboard-refresh.*.log`。
 
-本机`src/china_stock_sim/publishing/`为唯一独立发布层，实现两页包、配置、传输、回执和上传调度；整个模块及附属配置、部署、专用测试不随Git分发。核心仅通过可选接口读取上传状态、注册命令，缺该层不妨碍核心运行；公开克隆不带云端能力。`data/state/publishing/state.json`按目标保存最后成功时点last_success_slot、真实成功时间及冷却；独立publishing.lock不锁业务。只读兼容旧schema1：日期型scheduled_for/last_success_date映射该日09:00，原件不改；新成功写last_success_slot，last_success_date仍为实际published_at的上海自然日。未完成最近时点时next_due_at为该已到时点，成功后指向下一个时点。兼容历史示例：当时11月2日14:32成功仅满足该日09槽，只读下一期限转为当日21:00，不因此重新上传或提前记21成功；这不是当前发布状态。新清单scheduled_for保存最近已到09/21规范时点并绑定published_at，纯导出可为null；旧日期清单保留原字节、只读解析为原09槽，不能拿旧09包恢复成21成功。`reports/cloud-preview/current`为显式导出，远端current为完整校验后的静态发布；只含两页和必要展示数据，完整审计、日志、源码、备份和密钥仍留本机。通用契约见[publishing-schedule-design.txt](publishing-schedule-design.txt)，具体运维说明`deploy/web/README.txt`只留本机，不随Git分发。
+首次金融交付计时按目标、四户修订、全部应封恢复点的实物摘要、最终独验以及真实原生与进程回执关联。`reports/dashboard-snapshots/clock-publications/<generation>.json` 仅保存已验的报告清单引用。需比对的历史展示原件按 SHA 使用现有项目审计证据与压缩存储，展示层通过发布白名单提供所需内容。正常查询只读。金融内容发生变化或缺证时使用能独立查证的终点。
+
+`data/state/publishing/state.json` 按目标保存最近成功槽位、发布时间和冷却，`sync.lock` 仅供发布使用。日期型旧清单按原 09:00 槽只读解析，历史双时点清单保留原身份。[发布方案](publishing-schedule-design.txt)定义当前半小时槽位、失败补传与显式重发。显式导出通过 `reports/cloud-preview/current` 指向完整静态包。
 
 `application/workflow.py`统一编排，`workflow_data.py`与`workflow_ledger.py`分别只消费数据/账本公开接口；`scheduler/planning.py`纯规划、`state.py`管理`data/state/workflow/journal.json`、`workspace.py`共用写锁、`launchd.py`提供显式部署维护。journal保存审计尝试和当前任务/冷却，不是第三个财务库；业务提交、连续水位及必要workflow_status/revision_state仍由账本判定，完整report_snapshot仅显式使用。市场和账本原锁/事务保持，报告与日常备份成功按修订去重。详见[workflow设计](workflow-design.txt)。
-
-## 2026-11-02运行记录验收与原件边界
-
-[真实采样](../logs/runtime-observability-2026-11-02-runtime-live-sample.json)核验5条JSONL和4份身份清单的完整源码对象闭包；采样时三任务安装、启用、加载及配置匹配，首页/上传有END且退出0，workflow仍在途。运行中的日志可继续追加；回执SHA绑定保留的采样字节，不把可变路径当永久不变原件。可空字段null正常保留为未知/不适用；早先workflow/上传误计omitted的原日志不回写，后续首页/上传0 omitted与旧历史PARTIAL分开。上传事件保存target_id/release_id等安全引用，身份中的公开max_output_tokens只接受严格数值，不将凭据样式值写入。
-
-[首档](../logs/runtime-observability-2026-11-02-first-archive.json)1条日志/143文件COMPLETE、[verify READY](../logs/runtime-observability-2026-11-02-first-archive-verify.json)；[后档](../logs/runtime-observability-2026-11-02-live-archive.json)5条日志/156文件含1个在途前缀，[归档校验](../logs/runtime-observability-2026-11-02-live-archive-verify.json)同为PARTIAL，属于明确采样边界且无摘要损坏。首页自动归档分支实测SKIPPED/NO_PREVIOUS_RUNTIME_LOGS，不能冒充已经自动生成历史归档；上述真实包由显式runtime-archive创建。CLI对PARTIAL/BUSY/WAITING_MANUAL保留状态并退出2；追加日志后可另存新内容指纹包，原包和源文件不删。
-
-[保护审计](../logs/runtime-observability-2026-11-02-protection.json)确认金融6表摘要和7项计数、240份原件、7份TOML、3份旧closeout保持；已有数据无需重新下载。[验证汇总](../logs/runtime-observability-2026-11-02-validation.json)记录2452项全量和最后355项相关测试、2490项去重并集，最终235项源码、测试、配置与入口清单与最后专项绑定，不能当作最后字节全量重测。
 
 ## schema4、共享对象与受控维护
 
@@ -200,22 +189,25 @@ signal_prices.issues的对象格式、观测ID保留及不重建/重下载边界
 
 `plans`是`frozen-plan-header-v1`小索引，`strategy_decisions.proposal`是既有core提案引用；原完整查询显式resolve。`original_record_ref`保存旧行原始字节，`account_view_evidence`保存有界执行见证；日结`record_reference.snapshot`绑定当时可变订单快照。备份闭包归档两类opaque原件而不展开，所有权威业务文档根及其他普通CAS仍递归核验。新库/显式子迁移创建日期/状态查询索引，读查询不建索引。
 
-`data/state/verification/`仅为按内容、核验程序和依赖文件身份绑定的可重建证明，缺失重新核验，不能成为金融事实。完整备份根为`<proof-key>.json`，固定分段位于`backup-segments/<proof-key>/<index>.json`，小根绑定全部段摘要与成员集合；续办资料位于`backup-progress/<root与backup_id派生key>.json`，使用专属非阻塞`backup-progress.lock`；仅显式维护接口原子替换，每件≤32MiB，READY且持久证明成功后回收。合法PARTIAL或已完整核验但证明发布失败可保留完成进度。根/段回收每次≤64候选/8MiB，进度回收每次≤32候选/64MiB，只删严格核验归属的可重建残留，存在的有效归档进度及未知资料保留；不写封口备份目录。普通只读核验不创建这些资料，旧/坏/不完整资料只能使优化失效；现行契约见[备份校验方案](backup-verification-design.txt)。`data/state/workflow/journal.json`为storage_version2小索引，完整run/task由内容地址对象引用；read_current不展开全历史。具体文件布局由公开journal管理，不从私有对象文件猜当前业务状态。
+`data/state/verification/`仅为按内容、核验程序和依赖文件身份绑定的可重建证明，缺失重新核验，不能成为金融事实。通用校验凭证按验证器、内容和依赖身份区分。历史凭证需核对键名、正文摘要和引用，排除现行、特殊格式和未知条目。退役进度分页只经 `backup_progress_segments.cleanup_retired` 回收，保留退役标记，跳过在写或仍有进度根的目录。
+
+完整备份根为`<proof-key>.json`，固定分段位于`backup-segments/<proof-key>/<index>.json`，按清单摘要定位最近成功根的派生提示位于 `backup-lookup/<manifest-digest>.key`，内容为 64 位十六进制凭证键。每份清单只占一个小文件，丢失时查旧根或重核。小根绑定全部段摘要与成员集合；续办资料位于`backup-progress/<root与backup_id派生key>.json`，使用专属非阻塞`backup-progress.lock`；仅显式维护接口原子替换，每件≤32MiB，READY且持久证明成功后回收。合法PARTIAL或已完整核验但证明发布失败可保留完成进度。根/段回收每次≤64候选/8MiB，进度回收每次≤32候选/64MiB，只删严格核验归属的可重建残留，存在的有效归档进度及未知资料保留；不写封口备份目录。普通只读核验不创建这些资料，旧/坏/不完整资料只能使优化失效；现行契约见[备份校验方案](backup-verification-design.txt)。`link-journal/journal.jsonl`是创建writer在账本写锁内追加的已验证链接迁移日志（JSONL、单件≤32MiB、超限保留最新一半），仅供rebind/导出复用做身份承接，消费端逐跳复核sha/mode/身份并锚定活来源；缺失、损坏或并发变化只回退冷核验，不进入备份、manifest或恢复点，可整目录删除重建。`data/state/workflow/journal.json`为storage_version2小索引，完整run/task由内容地址对象引用；read_current不展开全历史。具体文件布局由公开journal管理，不从私有对象文件猜当前业务状态。
 
 `data/backups/ledger/`仍保留最近30份COMPLETE日恢复点及单列manual/migration；每份manifest包含自身配置、DB、全部实际依赖。不可变CAS/原件核验后可hardlink共享，DB/配置不硬链，恢复独立复制。`data/backups/runtime/`保存运行归档；`configs/runtime_retention.toml`默认30天原始明细/180天压缩归档、10MiB×5软轮换，保护引用优先。
 
 `data/normalized/project-audit-evidence/<SHA>.evidence`可保留raw或原子换为审计wrapper；历史日期收据不改写。用`common.audit_archive.iter_evidence/read_evidence/verify_evidence`按旧SHA还原/验证，不直接对wrapper内容求hash冒称旧证据不符。该目录是历史审计解析材料，绝不作为并行运行版本。
 
-`storage_cleanup.py`默认只给计划；`storage_promote.py`prepare绑定隔离迁移/计划子迁移收据，apply/rollback须审阅plan及维护窗口声明。只有清单明确且引用/身份复核通过才清理或切换。操作入口见README；实际切换、释放量和恢复运行以本轮收据为准。市场库、命令1/2、09/21上传与金融规则不因本次维护改变，不需要重新下载已有数据。
+`storage_cleanup.py`默认只给计划；`storage_promote.py`prepare绑定隔离迁移/计划子迁移收据，apply/rollback须审阅plan及维护窗口声明。只有清单明确且引用/身份复核通过才清理或切换。操作入口见README；实际切换、释放量和恢复运行以本轮收据为准。市场库、命令1/2、半小时上传与金融规则不因本次维护改变，不需要重新下载已有数据。
 
 ## 权益覆盖证明复用（CR04）
 
 仅同 record_key 最新完整观测、payload、refreshed_as_of、provider/adapter 与依赖原件列表精确一致，且原件完整性及当前新鲜度有效时，复用原覆盖证明与可用时间。新的真实来源即使数值相同仍保存新证据；不倒填时间、不回退旧等值版本、不删除历史。普通损坏拒绝复用；显式 repair 且两源本轮新成功、完整性/新鲜度通过，可追加新证明，旧坏证明不覆写。账本按经济语义决定有无必要新账单，来源 fingerprint 身份核验不放宽。详见现行存储运行方案CR04；18:10新鲜度守卫与命令1/2不变。
 
-
 <a id="DO01-DO10"></a>
 
 ## 目录整理与唯一现行内容（DO01—DO10，2026-11-05）
+
+DO01 至 DO03 中的外层目录授权仅适用于当次整理。后续默认范围为本仓库。
 
 - DO01 本轮明确授权范围是 `<WORKSPACE_ROOT>` 全目录。主项目仍为其唯一运行根 `simulate-china-stocks`；先盘点外层材料与主项目的用途、依赖、引用、打开句柄、符号链接和环境入口，再审阅删除清单。不执行外层退役程序，不导入旧账户、回测和采集缓存。
 - DO02 外层只有确实补足现行项目缺项的内容才整合到对应层，并更新入口、调用或测试证明用途。已由主项目承接或与现行规则冲突的原型材料不机械搬入；本轮材料审查未发现独有现行缺项，故无需制造迁入副本。

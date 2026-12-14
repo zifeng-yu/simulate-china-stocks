@@ -1,5 +1,5 @@
 schema_version = 1
 enabled = true
-refresh_minutes = 15
+refresh_minutes = 2
 browser_refresh_seconds = 60
 stale_after_seconds = 1800

@@ -13,6 +13,7 @@ from datetime import date, datetime
 from typing import Any
 
 from china_stock_sim.market.tax_facts import tax_field_capabilities
+from china_stock_sim.runtime.net_time import transport_capture
 
 RESULT_PREFIX = "RESULT="
 HISTORY_FIELDS = "date,code,open,high,low,close,preclose,volume,amount,adjustflag,tradestatus,isST"
@@ -29,8 +30,11 @@ _PARAMS = {
 class ProviderError(RuntimeError):
     """A failed request; the caller decides whether and when to retry."""
 
-    def __init__(self, message: str, *, retryable: bool = False, category: str | None = None):
+    def __init__(self, message: str, *, retryable: bool = False, category: str | None = None,
+                 transport_phase=None, transport_reason=None):
         super().__init__(message)
+        self.transport_phase = transport_phase
+        self.transport_reason = transport_reason
         self.retryable = retryable
         self.category = category or ("NETWORK" if retryable else "CONFIGURATION")
 
@@ -126,18 +130,21 @@ class BaoStockProvider:
     def fetch(self, query: str, params: dict) -> dict:
         normalized = validate_request(query, params)
         try:
-            completed = subprocess.run(
-                [sys.executable, "-m", "china_stock_sim.market.providers.worker"],
-                input=json.dumps({"query": query, "params": normalized}, ensure_ascii=False),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=self.timeout,
-                check=False,
-            )
+            with transport_capture('market') as trace:
+                completed = trace.run(
+                    subprocess.run,
+                    [sys.executable, "-m", "china_stock_sim.market.providers.worker"],
+                    input=json.dumps({"query": query, "params": normalized}, ensure_ascii=False),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=self.timeout,
+                    check=False,
+                )
         except subprocess.TimeoutExpired as exc:
             raise ProviderError(
-                f"BaoStock 请求超过 {self.timeout:g} 秒，子进程已终止", retryable=True
+                f"BaoStock 请求超过 {self.timeout:g} 秒，子进程已终止", retryable=True, category="LOCAL_TIMEOUT",
+                transport_phase=trace.last_phase or "WORKER", transport_reason="WORKER_TIMEOUT",
             ) from exc
         except OSError as exc:
             raise ProviderError("无法启动数据子进程，请检查 Python 环境") from exc

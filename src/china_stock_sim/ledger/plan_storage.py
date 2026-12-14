@@ -6,11 +6,13 @@ import sqlite3
 from pathlib import Path
 
 from china_stock_sim.common.evidence_objects import put_blob
+from china_stock_sim.ledger.backup_links import owned_regular
 from china_stock_sim.ledger.decision_evidence import (
     cached_validation,
     read_business_document,
     remember_validation,
 )
+from china_stock_sim.ledger.document_objects import file_identity
 from china_stock_sim.ledger.kernel import LedgerError, canonical, digest, ledger_lock
 
 FORMAT = 'frozen-plan-header-v1'
@@ -18,7 +20,8 @@ FIELDS = ('plan_id', 'account_id', 'strategy_id', 'strategy_version', 'target_se
           'market_as_of', 'input_cutoff', 'generated_at', 'frozen_at', 'status', 'no_order_reason',
           'plan_hash', 'document', 'order_ids', 'orders', 'fee_policy_hash', 'rule_policy_hash',
           'ruleset_hash', 'account_revision_at_freeze', 'account_revision', 'account_snapshot_hash',
-          'buy_budget_fen', 'provenance_mode', 'decision_ref', 'task_id', 'parent_task_id')
+          'buy_budget_fen', 'provenance_mode', 'decision_ref', 'task_id', 'parent_task_id',
+          'freeze_protocol', 'freeze_operation_id')
 _PRODUCTION = Path(__file__).resolve().parents[3]
 
 
@@ -54,7 +57,14 @@ def resolve_plan(root, row):
         return row
     if row.get('storage_format') != FORMAT:
         raise LedgerError('INTEGRITY_ERROR', '冻结计划索引存储格式不支持')
-    body, verified = read_business_document(root, row['document'])
+    # Bind the receipt to the stamp for this particular read. A process-wide
+    # last-seen stamp from another consumer cannot stand in for it.
+    try:
+        before = file_identity(owned_regular(root, row['document']['path']))
+        body, verified = read_business_document(root, row['document'])
+    except FileNotFoundError as exc:
+        raise LedgerError('INTEGRITY_ERROR', '冻结计划原件或其依赖缺失') from exc
+    verified = {**verified, 'file_identity': before}
     result = {**body, 'document': row['document']}
     expected = plan_header(result)
     if any(row.get(key) != value for key, value in expected.items()) or any(

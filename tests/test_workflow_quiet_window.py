@@ -4,6 +4,7 @@ import json
 from datetime import datetime
 
 import pytest
+from file_snapshots import file_bytes
 
 from china_stock_sim.application.workflow import WorkflowApplication
 from china_stock_sim.cli import main
@@ -32,7 +33,7 @@ def test_shanghai_half_open_window(instant, quiet):
 
 
 def test_quiet_trigger_never_reads_business_or_acquires_lock(settings, monkeypatch):
-    settings.raw['schedule']['enabled'] = True
+    settings.raw['schedule'].update(WINDOW, enabled=True)
     now = [datetime.fromisoformat('2026-11-03T17:00:00+08:00')]
     app = WorkflowApplication(settings, clock=lambda: now[0], test_mode=True)
     def forbidden(*args, **kwargs):
@@ -41,19 +42,17 @@ def test_quiet_trigger_never_reads_business_or_acquires_lock(settings, monkeypat
     monkeypatch.setattr(app, '_accounts', forbidden)
     monkeypatch.setattr(app, '_schedule', forbidden)
     monkeypatch.setattr(app, '_run', forbidden)
-    before = {str(p.relative_to(settings.root)): p.read_bytes()
-              for p in settings.root.rglob('*') if p.is_file()}
+    before = file_bytes(settings.root)
     for at in ('17:00:00', '18:10:00', '18:59:59'):
         now[0] = datetime.fromisoformat('2026-11-03T' + at + '+08:00')
         assert app.run(download=True, scheduled=True) == {
             'state': 'SKIPPED', 'reason': 'SCHEDULE_QUIET_WINDOW',
             'next_retry_at': '2026-11-03T19:00:00+08:00', 'changed': False}
-    assert {str(p.relative_to(settings.root)): p.read_bytes()
-            for p in settings.root.rglob('*') if p.is_file()} == before
+    assert file_bytes(settings.root) == before
 
 
 def test_skipped_cli_has_zero_exit_and_records_reason_only(settings, monkeypatch, capsys):
-    settings.raw['schedule']['enabled'] = True
+    settings.raw['schedule'].update(WINDOW, enabled=True)
     app = WorkflowApplication(settings,
         clock=lambda: datetime.fromisoformat('2026-11-03T18:10:00+08:00'), test_mode=True)
     monkeypatch.setattr('china_stock_sim.application.workflow_cli.WorkflowApplication', lambda _: app)
@@ -70,7 +69,9 @@ def test_skipped_cli_has_zero_exit_and_records_reason_only(settings, monkeypatch
     assert end['result']['next_retry_at'] == '2026-11-03T19:00:00+08:00'
 
 
-@pytest.mark.parametrize('at,scheduled', [('19:00:00', True), ('19:10:00', True),
+@pytest.mark.parametrize('at,scheduled', [('17:00:00', True), ('18:09:59', True),
+                                        ('18:10:00', True), ('18:59:59', True),
+                                        ('19:00:00', True), ('19:10:00', True),
                                         ('18:10:00', False)])
 def test_resume_and_explicit_maintenance_preserve_business_day(settings, monkeypatch, at, scheduled):
     settings.raw['schedule']['enabled'] = settings.raw['market']['enabled'] = True
@@ -81,8 +82,12 @@ def test_resume_and_explicit_maintenance_preserve_business_day(settings, monkeyp
     def run(download):
         calls.append(download)
         plan = plan_schedule(now, calendar)
-        assert plan['completed_session'] == '2026-11-03'
-        assert plan['planning_target'] == '2026-11-04' and plan['plan_allowed']
+        if at < '18:10:00':
+            assert (plan['completed_session'], plan['planning_target']) == ('2026-11-02', '2026-11-03')
+            assert not plan['plan_allowed']
+        else:
+            assert plan['completed_session'] == '2026-11-03'
+            assert plan['planning_target'] == '2026-11-04' and plan['plan_allowed']
         return {'state': 'COMPLETE'}
     monkeypatch.setattr(app, '_run', run)
     assert app.run(download=True, scheduled=scheduled)['state'] == 'COMPLETE'
@@ -94,7 +99,7 @@ def test_resume_and_explicit_maintenance_preserve_business_day(settings, monkeyp
                                          'quiet_start = true'])
 def test_invalid_quiet_configuration_fails_before_writes(project, replacement):
     path = project / 'configs/default.toml'
-    path.write_text(path.read_text().replace('quiet_start = "17:00"', replacement))
+    path.write_text(path.read_text().replace('[schedule]', '[schedule]\n' + replacement + '\nquiet_end = "19:00"'))
     with pytest.raises(ValueError):
         load_settings(project)
     assert not (project / 'data').exists()

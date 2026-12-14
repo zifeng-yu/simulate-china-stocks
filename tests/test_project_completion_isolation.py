@@ -1,6 +1,6 @@
 """Independent late-input recovery boundaries through real isolated services."""
 
-from execution_fixtures import CODES, FIRST, advance, execution_book, set_quote
+from execution_fixtures import CODES, FIRST, advance, execution_book, set_pool, set_quote
 from test_strategy_acceptance import response, strategy_world, tree_state
 from test_workflow_application import application
 
@@ -40,6 +40,7 @@ def test_failed_input_refresh_blocks_only_its_account_restatement_and_planning(
     original_fills = {a: book.fills(a)['rows'] for a in ACCOUNTS}
     failed_revision = book.account_state('S1', FIRST)['account_revision']
     late_price(book)
+    set_pool(book, FIRST, NEXT, CODES)
     for strategy in book.settings.raw['strategies'].values():
         strategy['enabled'] = True
     model.responses.append(response(NEXT, intents=[]))

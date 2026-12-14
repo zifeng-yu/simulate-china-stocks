@@ -112,3 +112,42 @@ def test_llm_spawn_configuration_error_is_not_echoed_as_provider_or_secret_error
         call_with_deadline(_NotPickleableClient(), _MESSAGES, timeout_seconds=1)
     assert info.value.code == 'FAILED'
     assert 'pickle' not in str(info.value)
+
+
+class _MeasuredWorker:
+    def complete(self, messages, *, max_output_tokens, json_mode):
+        from china_stock_sim.runtime.net_time import network_wait
+
+        time.sleep(0.025)
+        with network_wait('model'):
+            time.sleep(0.025)
+        time.sleep(0.025)
+        return ModelResult('{"test": true}', 'isolated', 'stop')
+
+
+def test_spawned_model_accounts_only_its_positive_transport_interval(monkeypatch):
+    from contextlib import contextmanager
+
+    from china_stock_sim.runtime.net_time import _Transport, stamp
+    from china_stock_sim.strategies import llm_call
+
+    begin = stamp()
+    with_intervals = []
+
+    @contextmanager
+    def capture(family):
+        assert family == 'model'
+        subject = _Transport(True)
+        try:
+            yield subject
+            complete, pairs = subject.decode(begin, stamp())
+            assert complete
+            with_intervals.extend(pairs)
+        finally:
+            subject.close()
+
+    monkeypatch.setattr(llm_call, 'transport_capture', capture)
+    assert llm_call.call_with_deadline(_MeasuredWorker(), _MESSAGES, timeout_seconds=4).model == 'isolated'
+    assert len(with_intervals) == 1
+    start, end = with_intervals[0]
+    assert begin[0] < start[0] < end[0] < stamp()[0]

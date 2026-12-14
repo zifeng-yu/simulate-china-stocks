@@ -10,6 +10,9 @@ from threading import Thread
 from types import SimpleNamespace
 
 import pytest
+from execution_fixtures import CODES, advance, execution_book, set_quote
+from test_project_completion_audit import completed_workflow
+from test_workflow_acceptance import offline_application
 
 from china_stock_sim.application.workflow import WorkflowApplication
 from china_stock_sim.application.workflow_ledger import LedgerWorkflow
@@ -21,9 +24,150 @@ from china_stock_sim.market.events import normalize_eastmoney_events
 from china_stock_sim.market.repository import MarketRepository
 from china_stock_sim.market.service import MarketDataService
 
+assert execution_book
+
 DAY = '2026-11-03'
 EARLY = DAY + 'T19:00:00+08:00'
 LATE = DAY + 'T21:00:00+08:00'
+
+
+def _independent_review(root, now, old_rules, send):
+    """Exercise only the scheduled statement and recovery phases on the fixture in a fresh process."""
+    import socket
+    from unittest.mock import patch
+
+    from china_stock_sim.application import workflow_due
+    from china_stock_sim.config import load_settings
+    from china_stock_sim.runtime import recording
+
+    with (patch.object(socket.socket, 'connect', side_effect=AssertionError('network prohibited')),
+          patch('china_stock_sim.market.service.timestamp', return_value=now.isoformat())):
+        settings = load_settings(root)
+        settings.raw['schedule']['enabled'] = settings.raw['execution']['enabled'] = True
+        app = WorkflowApplication(settings, clock=lambda: now, test_mode=True)
+        if old_rules:
+            # Simulate a superseded release only for the two disposable accelerators.
+            inputs.verification_identity = workflow_due.verification_identity = lambda: 'a' * 64
+        observations = {}
+
+        def phases(download):
+            assert not download
+            schedule = app._schedule()
+            assert schedule['completed_session'] == DAY
+            observations['invocation'] = recording.invocation_location()
+            observations['refresh'] = app._refresh_inputs('LLM', DAY, reuse_schedule=schedule)
+            observations['due'] = app._due('LLM', schedule)
+            return {'state': 'READY', 'session': DAY, 'target_session': schedule['planning_target']}
+
+        app._run = phases
+        result, _ = recording.run_observed(root, 'workflow',
+            lambda: (app.run(scheduled=True, download=False), 0), scheduled=True)
+        assert result['state'] == 'READY', result
+        send.send(observations)
+        send.close()
+
+
+def test_review_release_change_then_two_independent_reuses_and_late_price(execution_book, record_property):
+    from multiprocessing import get_context
+
+    from china_stock_sim.market.statement_changes import install
+
+    book = execution_book
+    assert install(book.market.repository)['state'] == 'APPLIED'
+    completed_workflow(book)
+    ctx = get_context('spawn')
+    index = inputs._review_index(book.root, 'LLM')
+    original_fills = book.fills('LLM')['rows']
+    before = {day: book.daily_statement('LLM', day) for day in ('2026-11-02', DAY)}
+    initial = book.revision_state('LLM')
+    measurements = []
+
+    def run(which, at):
+        advance(book, DAY, at=at)
+        expected = book.statement_input_changes('LLM', DAY)
+        receive, send = ctx.Pipe(duplex=False)
+        process = ctx.Process(target=_independent_review,
+                              args=(book.root, book._now(), which == 'old', send))
+        process.start()
+        send.close()
+        process.join(90)
+        if process.is_alive():
+            process.terminate()
+            process.join()
+            pytest.fail('isolated review process did not finish')
+        assert process.exitcode == 0
+        observed = receive.recv()
+        receive.close()
+        date, invocation = observed['invocation']
+        logfile = book.root / 'logs/runtime' / date / (invocation + '.jsonl')
+        rows = [json.loads(line) for line in logfile.read_text().splitlines()]
+        assert rows[0]['event'] == 'START' and rows[-1]['event'] == 'END' and not rows[-1]['dropped_events']
+        stages = {r['stage_id']: r for r in rows if r['event'] == 'STAGE_END'}
+        proof = next(r for r in rows if r.get('kind') == 'workflow.due_proof')
+        assert stages[proof['stage_id']]['stage'] == 'workflow.input_review'
+        reviews = [(stages[r['stage_id']]['stage'], r['reason'], r['reviewed_dates'], r['changed'])
+                   for r in rows if r.get('kind') == 'workflow.statement_review']
+        body = json.loads(index.read_bytes())['body']
+        assert body['binding']['validator'] == ('a' * 64 if which == 'old' else inputs.verification_identity())
+        measurements.append({'case': which, 'invocation': invocation, 'pid': rows[0]['pid'],
+            'proof': proof['reason'], 'reviews': reviews, 'index_roll': body['roll'],
+            'proof_ms': proof['active_ms'], 'review_ms': [row['active_ms'] for row in rows
+                if row.get('kind') == 'workflow.statement_review'],
+            'full_from': expected['affected_from'], 'full_through': expected['affected_through'],
+            'index_sequence': body['token']['sequence'], 'market_sequence':
+            book.market.statement_changes(None, knowledge_cutoff=book._now().isoformat())['token']['sequence'],
+            'input_seconds': stages[proof['stage_id']]['metrics']['elapsed_seconds'],
+            'recovery_seconds': next(r['metrics']['elapsed_seconds'] for r in stages.values()
+                                     if r['stage'] == 'workflow.recovery')})
+        refreshed = observed['refresh']
+        assert refreshed['state'] in {'APPLIED', 'ALREADY_APPLIED'}
+        assert refreshed['changed'] == bool(expected['changes'])
+        assert (refreshed.get('restate_from'), refreshed.get('restate_through')) == (
+            expected['affected_from'], expected['affected_through'])
+        if which == 'late':
+            assert expected['affected_from'] == '2026-11-02' and expected['affected_through'] == DAY
+            assert observed['due'] == ['2026-11-02', DAY]
+            assert proof['reason'] == 'RELEVANT_OR_UNKNOWN_CHANGE'
+            assert reviews[0][1] == 'INCREMENTAL_REVIEW' and reviews[0][3]
+        else:
+            assert not observed['due'] and book.revision_state('LLM') == initial
+            if which in {'old', 'cold'}:
+                assert proof['reason'] == 'NO_CURRENT_PROOF'
+                assert reviews[0] == ('workflow.input_review', 'NO_CURRENT_INDEX', 3, False)
+                assert reviews[1] == ('workflow.recovery', 'INCREMENTAL_REVIEW', 1, False)
+            elif which == 'reset':
+                assert proof['reason'] == 'MARKET_CHANGES_INCOMPLETE'
+                assert reviews[0] == ('workflow.input_review', 'FULL_COMPARISON_REQUIRED', 3, False)
+                assert reviews[1] == ('workflow.recovery', 'INCREMENTAL_REVIEW', 1, False)
+            else:
+                assert proof['reason'] == 'PROOF_REUSED' and not reviews
+
+    run('old', '20:05:00')
+    run('cold', '20:15:00')
+    run('warm-1', '20:30:00')
+    run('warm-2', '20:45:00')
+    with book.market.repository.connection(write=True) as db:
+        # An update invalidates the change feed even when the business facts stay identical.
+        db.execute("UPDATE observations SET code=code WHERE kind='bar' AND session='2026-11-02'")
+    run('reset', '20:50:00')
+    advance(book, DAY, at='21:00:00')
+    set_quote(book, CODES[0], '2026-11-02', '11.00', preclose='10.00', fetched=book._now().isoformat())
+    run('late', '21:00:00')
+    assert len({row['invocation'] for row in measurements}) == len(measurements)
+    assert offline_application(book).run()['state'] == 'COMPLETE'
+    for day, statement in before.items():
+        revised = book.daily_statement('LLM', day)
+        assert revised['closing_cash_fen'] == statement['closing_cash_fen']
+        assert revised['valuation_status'] == 'FINAL' and revised['accounting_status'] == 'COMPLETE'
+        assert revised['market_value_fen'] - statement['market_value_fen'] == (
+            100000 if day == '2026-11-02' else 0)
+        assert book.daily_statement('LLM', day, statement_revision=statement['statement_revision']) == statement
+        if day == DAY:
+            assert revised['daily_pnl_fen'] == statement['daily_pnl_fen'] - 100000
+    final = book.revision_state('LLM')
+    assert not final.get('restate_from') and book.fills('LLM')['rows'] == original_fills
+    assert final['settled_through'] == final['valued_through'] == DAY
+    record_property('review_measurements', measurements)
 
 
 class Facts:
@@ -389,3 +533,77 @@ def test_workflow_revision_only_writes_keep_ids_and_cas_with_legacy_fallback(set
     assert adapter.close('S1', DAY)['receipt']['state'] == 'APPLIED'
     assert seen[0][2]['expected_revision'] == 7
     assert seen[0][2]['operation_id'].startswith('workflow:')
+
+
+def test_published_dividend_conflict_only_reuses_unchanged_recovery(book, monkeypatch):
+    from time import monotonic
+
+    from china_stock_sim.application.workflow_due import (
+        UNCHANGED_CONFLICT_VERSION,
+        WorkflowDueReuse,
+    )
+
+    event = {'event_id': 'known', 'code': 'SH600000', 'record_date': DAY,
+             'cash_per_share': None, 'conflicts': ['CONFLICT_CASH_PER_SHARE']}
+    issue = {'kind': 'EVENT_CONFLICT', 'event_id': 'known', 'details': event['conflicts']}
+    result = {'state': 'CONFLICT', 'data': [event], 'issues': [issue]}
+    seed(book, revision=2, query={'method': 'events', 'kwargs': {'code': 'SH600000',
+         'knowledge_cutoff': EARLY}, 'result': result})
+    calls, position, files = [], [1], {'sample': [1, 2, 3, 4, 5]}
+    def query(**kw):
+        calls.append(kw)
+        return SimpleNamespace(as_dict=lambda: deepcopy(result))
+    monkeypatch.setattr(book.market, 'events', query, raising=False)
+    monkeypatch.setattr(book.market, 'statement_input_dependencies', lambda *a: {
+        'state': 'READY', 'fingerprint': 'event-fixture', 'files': dict(files)}, raising=False)
+    monkeypatch.setattr(book.market, 'statement_changes', lambda token, **kw: {
+        'token': position[0], 'changes': [] if token == position[0] else [('event', 'SH600000', DAY)]},
+        raising=False)
+    monkeypatch.setattr(book.market, 'statement_dependencies_unchanged', lambda saved: saved == files,
+                        raising=False)
+    app = WorkflowApplication(book.settings, market=book.market, ledger=book,
+                              clock=book._now, test_mode=True)
+    app.deadline = monotonic() + 600
+    app.scheduled, app.run_id = True, 'statement-test'
+    schedule = {'state': 'READY', 'trading_sessions': [DAY], 'completed_session': DAY,
+                'planning_target': '2026-11-04'}
+    monkeypatch.setattr(book, 'workflow_status', lambda *a, **kw: {
+        'simulation_start_session': DAY, 'orders': [], 'statements': [{'session': DAY,
+         'accounting_status': 'COMPLETE', 'valuation_status': 'FINAL'}]})
+    app.due_reuse = WorkflowDueReuse(app)
+    assert app._due('S1', schedule) == []
+    proof = json.loads(app.due_reuse._checkpoint('S1').read_bytes())['proof']
+    assert proof['version'] == UNCHANGED_CONFLICT_VERSION
+    assert app._due('S1', schedule) == []
+    app.due_reuse = WorkflowDueReuse(app)
+    assert app.due_reuse.confirmed_empty('S1', schedule) and len(calls) == 1
+    assert not app.due_reuse.confirmed_empty('S1-LT', schedule)
+    files['sample'] = [1, 2, 3, 4, 6]
+    assert not app.due_reuse.confirmed_empty('S1', schedule)
+    files['sample'] = proof['files']['sample']
+    assert app.due_reuse.confirmed_empty('S1', schedule)
+    position[0] += 1
+    assert not app.due_reuse.confirmed_empty('S1', schedule)
+    event['cash_per_share'] = '0.30'
+    assert app._due('S1', schedule) == [DAY]
+    event['conflicts'] = []
+    result.update(state='READY', issues=[])
+    assert app._due('S1', schedule) == [DAY]
+
+
+@pytest.mark.parametrize('fault', ['unknown', 'details', 'missing', 'partial', 'files', 'method'])
+def test_uncertain_conflict_cannot_earn_absence_of_work(fault):
+    row = {'event_id': 'event', 'conflicts': ['CONFLICT_CASH_PER_SHARE']}
+    issue = {'kind': 'EVENT_CONFLICT', 'event_id': 'event', 'details': list(row['conflicts'])}
+    result = {'state': 'CONFLICT', 'data': [row], 'issues': [issue]}
+    dep = {'state': 'READY', 'files': {'parent': [1, 2, 3, 4, 5]}}
+    if fault == 'unknown':
+        row['conflicts'] = issue['details'] = ['UNCLASSIFIED']
+    elif fault == 'details':
+        issue['event_id'] = 'other'
+    elif fault == 'files':
+        dep['files'] = {}
+    elif fault in ('partial', 'missing'):
+        result['state'] = fault.upper()
+    assert not inputs._unchanged_event_conflict('prices' if fault == 'method' else 'events',
+                                                True, result, dep)

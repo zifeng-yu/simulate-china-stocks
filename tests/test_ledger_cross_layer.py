@@ -187,9 +187,7 @@ def test_real_full_buy_cash_sell_tax_close_report_and_account_isolation(realbook
     assert book.required_market_inputs('LLM', '2026-11-04')['pending_event_ranges'] == []
 
 
-def test_real_unknown_tax_allows_cash_payment_and_blocks_new_dependent_plan(realbook):
-    book = realbook
-    event = put_event(book, bonus='0.1')
+def sell_after_bonus_accrual(book, event):
     buy(book)
     assert corporate(book, 'register_entitlements', event, DAY, 'eligibility')['state'] == 'APPLIED'
     case = book.corporate_action_cases('LLM')[0]['case_id']
@@ -199,6 +197,13 @@ def test_real_unknown_tax_allows_cash_payment_and_blocks_new_dependent_plan(real
     for action in ('cash_accrual', 'share_accrual'):
         assert corporate(book, 'recognize_entitlements', event, '2026-11-02', action, case)['state'] == 'APPLIED'
     assert call(book, 'apply_execution_results', execute_payload(book, sale, sale['orders'][0], price='9.50'))['state'] == 'APPLIED'
+    return case
+
+
+def test_real_unknown_tax_allows_cash_payment_and_blocks_new_dependent_plan(realbook):
+    book = realbook
+    event = put_event(book, bonus='0.1')
+    case = sell_after_bonus_accrual(book, event)
     uncertain = close(book, '2026-11-02')
     assert uncertain['net_assets_fen'] is None
     assert uncertain['accounting_status'] == 'PARTIAL'
@@ -218,14 +223,18 @@ def test_real_unknown_tax_allows_cash_payment_and_blocks_new_dependent_plan(real
     assert book.required_market_inputs('LLM', '2026-11-04')['pending_event_ranges']
 
 
-def test_real_late_share_facts_invalidate_and_restate_historical_days(realbook):
-    book = realbook
+def close_sale_before_late_disclosure(book):
     buy(book)
     close(book, DAY)
     sale = freeze_sell(book)
     at(book, '2026-11-02')
     assert call(book, 'apply_execution_results', execute_payload(book, sale, sale['orders'][0], price='10.30'))['state'] == 'APPLIED'
-    original = close(book, '2026-11-02')
+    return close(book, '2026-11-02')
+
+
+def test_real_late_share_facts_invalidate_and_restate_historical_days(realbook):
+    book = realbook
+    original = close_sale_before_late_disclosure(book)
     assert original['net_assets_fen'] == 5028465
     at(book, '2026-11-03')
     close(book, '2026-11-03')
@@ -257,12 +266,7 @@ def test_real_late_share_facts_invalidate_and_restate_historical_days(realbook):
 
 def test_real_late_cash_facts_restate_to_final_without_rewriting_original_fill(realbook):
     book = realbook
-    buy(book)
-    close(book, DAY)
-    sale = freeze_sell(book)
-    at(book, '2026-11-02')
-    assert call(book, 'apply_execution_results', execute_payload(book, sale, sale['orders'][0], price='10.30'))['state'] == 'APPLIED'
-    original = close(book, '2026-11-02')
+    original = close_sale_before_late_disclosure(book)
     at(book, '2026-11-03')
     close(book, '2026-11-03')
     original_fills = book.fills('LLM')['rows']
@@ -287,15 +291,7 @@ def test_real_late_cash_facts_restate_to_final_without_rewriting_original_fill(r
 def test_real_known_bonus_tax_source_and_costs_settle_to_final(realbook):
     book = realbook
     event = put_event(book, bonus='0.1', face='1')
-    buy(book)
-    assert corporate(book, 'register_entitlements', event, DAY, 'eligibility')['state'] == 'APPLIED'
-    case = book.corporate_action_cases('LLM')[0]['case_id']
-    close(book, DAY)
-    sale = freeze_sell(book, price='9.50')
-    at(book, '2026-11-02')
-    for action in ('cash_accrual', 'share_accrual'):
-        assert corporate(book, 'recognize_entitlements', event, '2026-11-02', action, case)['state'] == 'APPLIED'
-    assert call(book, 'apply_execution_results', execute_payload(book, sale, sale['orders'][0], price='9.50'))['state'] == 'APPLIED'
+    case = sell_after_bonus_accrual(book, event)
     first = close(book, '2026-11-02')
     assert first['net_assets_fen'] == 5049505
     assert first['tax_payable_fen'] == 4000

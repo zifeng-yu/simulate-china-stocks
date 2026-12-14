@@ -13,6 +13,11 @@ dependencies = ["baostock==0.9.4"]
 [project.scripts]
 china-stock-sim = "china_stock_sim.cli:main"
 
+[project.optional-dependencies]
+disclosure = [
+    "pypdf>=6,<7",
+]
+
 [dependency-groups]
 dev = ["pytest>=8.3,<9", "ruff>=0.11,<1"]
 

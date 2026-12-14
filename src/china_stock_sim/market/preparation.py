@@ -26,6 +26,7 @@ from china_stock_sim.market.storage import (
     write_json,
 )
 from china_stock_sim.market.universe import normalize_securities, select_pool
+from china_stock_sim.runtime.recording import emit_event
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 PIPELINE_VERSION = 1
@@ -193,6 +194,18 @@ def data_status(root) -> dict:
     return read_json(path)
 
 
+def preparation_identity(config, provider, as_of):
+    return {
+        "as_of": as_of,
+        "pipeline_version": PIPELINE_VERSION,
+        "provider": provider.provider_id,
+        "adapter_version": provider.adapter_version,
+        "history_sessions": 121,
+        "pool_size": config["max_pool_size"],
+        "calendar_lookback_days": config["calendar_lookback_days"],
+    }
+
+
 class Preparation:
     def __init__(
         self,
@@ -205,11 +218,15 @@ class Preparation:
         max_requests=None,
         budget_seconds=None,
         repair=False,
+        probe_duplicate_dividends=False,
+        publish_selection=None,
     ):
         self.root, self.clock, self.download = root, clock, download
         if repair and not download:
             raise ValueError("缓存修复需要显式允许 download")
         self.repair = repair
+        self.publish_selection = publish_selection
+        self.probe_duplicate_dividends = probe_duplicate_dividends
         self.config = load_preparation_config(root)
         self.as_of = validate_as_of(as_of, clock()).isoformat()
         self.provider = provider or BaoStockProvider(timeout=self.config["request_timeout_seconds"])
@@ -219,15 +236,7 @@ class Preparation:
             raise ValueError("每次请求上限必须在 1 到 1000 之间")
         if type(self.budget) is not int or not 5 <= self.budget <= 7200:
             raise ValueError("本次时间预算必须在 5 到 7200 秒之间")
-        identity = {
-            "as_of": self.as_of,
-            "pipeline_version": PIPELINE_VERSION,
-            "provider": self.provider.provider_id,
-            "adapter_version": self.provider.adapter_version,
-            "history_sessions": 121,
-            "pool_size": self.config["max_pool_size"],
-            "calendar_lookback_days": self.config["calendar_lookback_days"],
-        }
+        identity = preparation_identity(self.config, self.provider, self.as_of)
         self.run_id = self.as_of + "-" + digest(identity)[:16]
         self.state_dir = local_path(root, f"data/state/preparation/{self.run_id}")
         self.output_dir = local_path(root, f"data/normalized/preparation/{self.run_id}")
@@ -351,6 +360,19 @@ class Preparation:
         cache_problem = None
         try:
             cached = self.cache.load(identity)
+            if cached is None and query == "session_bars" and self.download and key not in self.expected_dependencies:
+                previous = getattr(self, "warm_units", {}).get(params["date"], {})
+                if previous.get("request_id") == key and previous.get("state") == "CAPTURED":
+                    from china_stock_sim.market.repository import MarketRepository
+                    try:
+                        warmed = MarketRepository(self.root).read_validated_raw(previous["raw_ref"])
+                        if (warmed["provider"] == identity["provider"] and warmed["adapter_version"] == identity["adapter_version"]
+                                and warmed["fetched_at"] == previous["fetched_at"]):
+                            validator(warmed)  # Ordinary D universe and quality rules apply before adoption.
+                            self.cache.save(identity, warmed)
+                            cached = warmed
+                    except (KeyError, ValueError, TypeError, OSError):
+                        pass  # An unusable optional prewarm does not replace the usual source request.
             if cached is not None:
                 self.check_frozen_content(key, cached)
                 value = validator(cached)
@@ -390,6 +412,16 @@ class Preparation:
             status["next_retry_at"]
         ):
             return None
+        duplicate_failures = status.get("duplicate_dividend_failures",
+            min(2, status["attempts"]) if status.get("error") == "权益线索记录重复" else 0)
+        probe = self.probe_duplicate_dividends and query == "dividends" and duplicate_failures >= 2
+        if probe:
+            if (not self.dividend_probe_recovered
+                    and (self.duplicate_dividend_probes >= 2 or self.probe_keys and key not in self.probe_keys)):
+                return None
+            self.duplicate_dividend_probes += 1
+            emit_event("market.dividend_probe", request_id=key, run_id=self.run_id,
+                       attempt_number=status["attempts"] + 1, reason="RECHECK_DUPLICATE_RESPONSE")
         if cache_problem is not None:
             repair = self.cache.quarantine(identity, cache_problem)
             status.setdefault("repairs", []).append(repair)
@@ -427,10 +459,25 @@ class Preparation:
             status.pop("error_category", None)
             status.pop("next_retry_at", None)
             status.pop("retryable", None)
+            status.pop("duplicate_dividend_failures", None)
             self.state["network_tested"] = True
             self.seen[key] = value
+            if probe:
+                self.dividend_probe_recovered = True
+                emit_event("market.dividend_probe", request_id=key, run_id=self.run_id,
+                           reason="SOURCE_RECOVERED", source_identity=status.get("content_sha256"))
         except (ProviderError, ValueError, KeyError, TypeError) as exc:
             retryable = exc.retryable if isinstance(exc, ProviderError) else True
+            if self.probe_duplicate_dividends and query == "dividends":
+                duplicate = isinstance(exc, ValueError) and str(exc) == "权益线索记录重复"
+                status["duplicate_dividend_failures"] = duplicate_failures + int(duplicate)
+                if duplicate and response:
+                    status.setdefault("first_failure_at", self.clock().isoformat())
+                    status["last_failure_at"] = self.clock().isoformat()
+                    emit_event("market.dividend_rejection", request_id=key, run_id=self.run_id,
+                               attempt_number=status["attempts"], source_identity=response_content_digest(response),
+                               reason="DUPLICATE_DIVIDEND_ROWS", first_failure_at=status["first_failure_at"],
+                               rejected_count=status["duplicate_dividend_failures"], observed_at=status["last_failure_at"])
             delays = self.config["retry_delays_seconds"]
             delay = delays[min(status["attempts"] - 1, len(delays) - 1)]
             status.update(
@@ -456,6 +503,17 @@ class Preparation:
         with preparation_lock(self.root):
             self.started = time.monotonic()
             self.calls, self.seen = 0, {}
+            self.warm_units = {}
+            warm_path = self.state_dir / "prewarm.json"
+            if warm_path.is_file():
+                try:
+                    warm = read_json(warm_path)
+                    if warm.get("run_id") == self.run_id and warm.get("target") == self.as_of:
+                        self.warm_units = warm["units"]
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+            self.duplicate_dividend_probes = 0
+            self.dividend_probe_recovered = False
             self.frozen_pool, self.expected_dependencies = None, {}
             if self.manifest_path.exists():
                 self.state = read_json(self.manifest_path)
@@ -470,6 +528,12 @@ class Preparation:
                     "requests": {},
                     "network_tested": False,
                 }
+            now = self.clock().isoformat()
+            due = [(item.get("last_attempt_at", ""), key) for key, item in self.state["requests"].items()
+                   if item.get("query") == "dividends" and item.get("next_retry_at", "") <= now and (
+                       item.get("duplicate_dividend_failures", 0) >= 2 or
+                       item.get("error") == "权益线索记录重复" and item.get("attempts", 0) >= 2)]
+            self.probe_keys = {key for _, key in sorted(due)[:2]}
             self.state.update(
                 state="PREPARING",
                 phase="calendar",
@@ -577,6 +641,10 @@ class Preparation:
             self.state.update(state="NO_ELIGIBLE_SECURITIES", phase="complete")
             return
         self.state.update(phase="history_and_clues", securities=[])
+        if self.publish_selection:
+            self.publish()
+            self.state["shared_pool"] = self.publish_selection()
+            self.publish()
         for stock in pool["selected"]:
             code = stock["code"]
             params = {"code": code, "start_date": sessions[0], "end_date": sessions[-1]}

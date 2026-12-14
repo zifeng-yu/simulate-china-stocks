@@ -27,7 +27,7 @@ from china_stock_sim.market.contracts import aware_time, session_date
 from china_stock_sim.market.service import MarketDataService
 from china_stock_sim.models import create_model_client, load_model_settings
 from china_stock_sim.models.audit import ModelAudit
-from china_stock_sim.runtime.recording import stage
+from china_stock_sim.runtime.recording import emit_event, stage
 
 
 def audit_wire(value):
@@ -71,6 +71,7 @@ class StrategyApplication:
                                                clock=clock, test_mode=test_mode)
         self.execution = ExecutionApplication(settings, market=self.market, ledger=self.ledger,
                                               clock=clock, test_mode=test_mode)
+        self._prepared_rule = None
         self.model_client, self.model_settings, self.model_caller = (
             model_client, model_settings, model_caller)
 
@@ -91,6 +92,13 @@ class StrategyApplication:
         assembled = assemble_inputs(self.settings, self.market, self.ledger, account,
                                      target, self._now(), cutoff)
         bundle = assembled.get('input_bundle')
+        diagnostics = None
+        calculated = None
+        if bundle:
+            pool = next((entry['result'] for entry in bundle['data_evidence'] if entry['method'] == 'pool'), None)
+            if pool and pool['state'] == 'READY':
+                diagnostics = {'pool_member_count': len(pool['data']['selected']),
+                               'pool_observation_id': next(iter(pool['observation_ids']), None)}
         if bundle and bundle['definition']['uses_model']:
             from china_stock_sim.strategies.llm import build_messages, build_request
 
@@ -99,6 +107,11 @@ class StrategyApplication:
             request = build_request(context_from_bundle(bundle))
             bundle['model_configuration'] = configuration
             bundle['planning_request'] = request
+            if diagnostics is not None:
+                excluded = {item['code'] for item in request['excluded']}
+                eligible = [code for code, item in bundle['context']['securities'].items()
+                            if item['in_pool'] and item['eligibility'] == 'READY' and code not in excluded]
+                diagnostics.update(rankable_count=len(eligible), candidate_count=len(request['buy_candidates']))
             if request['state'] != 'READY':
                 assembled.update(state='WAITING_INPUT', reasons=request.get('reasons', []),
                                  required_inputs=request.get('reasons', []))
@@ -108,10 +121,24 @@ class StrategyApplication:
             from china_stock_sim.strategies.rules import plan
 
             calculated = plan(context_from_bundle(bundle))
+            self._prepared_rule = (assembled['input_hash'], calculated)
+            if diagnostics is not None and 'ranking' in calculated.calculation:
+                diagnostics['rankable_count'] = len(calculated.calculation['ranking'])
             if calculated.state != 'READY':
                 assembled.update(state=calculated.state, reasons=to_wire(calculated.reasons),
                                  required_inputs=to_wire(calculated.reasons))
-        if bundle:
+        if diagnostics is not None:
+            members = [item for item in bundle['context']['securities'].values() if item['in_pool']]
+            diagnostics['rule_excluded_count'] = sum(item['eligibility'] == 'EXCLUDED' for item in members)
+            missing = {item['code'] for item in members if item['eligibility'] == 'UNAVAILABLE'}
+            if bundle['definition']['uses_model']:
+                missing.update(item['code'] for item in request['excluded'] if item['reason'] == 'UNAVAILABLE')
+            elif calculated is not None:
+                missing.update(item['code'] for item in calculated.calculation.get('exclusions', ())
+                               if item['reason'] == 'UNAVAILABLE')
+            diagnostics['unavailable_count'] = len(missing)
+            assembled['input_coverage'] = diagnostics
+        if bundle and bundle['definition']['uses_model']:
             assembled['input_hash'] = policy_digest(bundle)
         return assembled
 
@@ -149,11 +176,12 @@ class StrategyApplication:
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error) as exc:
             return self._error(exc)
 
-    def _write(self, method, account, payload, revision, *, with_operation=False):
+    def _write(self, method, account, payload, revision, *, with_operation=False, validation_error_ref=None):
         operation = 'strategy:' + policy_digest({'method': method, 'account': account,
                                                 'payload': payload, 'revision': revision})
+        extra = {'validation_error_ref': validation_error_ref} if validation_error_ref else {}
         result = getattr(self.ledger, method)(account, payload,
-                            operation_id=operation, expected_revision=revision)
+                            operation_id=operation, expected_revision=revision, **extra)
         if result['state'] not in {'APPLIED', 'ALREADY_APPLIED'}:
             raise LedgerError(result['state'], '策略持久操作未完成', receipt=result)
         return (result, operation) if with_operation else result
@@ -191,19 +219,33 @@ class StrategyApplication:
 
     def _no_plan(self, account, target, reason):
         current = self.ledger.account_state(account, target)
-        return self._write('record_no_plan', account, {'target_session': target, 'reason': reason},
-                           current['account_revision'])
+        payload = {'target_session': target, 'reason': reason}
+        if reason == 'MODEL_FAILED':
+            row = self._decision(account, target)
+            if row and row.get('retry_authorization_document'):
+                payload['retry_authorization_document'] = row['retry_authorization_document']
+        return self._write('record_no_plan', account, payload, current['account_revision'])
 
     def _prepare(self, account, target, cutoff):
         row = self._decision(account, target)
-        snapshot = self.ledger.report_snapshot(account, target, mode='recent')
-        attempts = [a for a in snapshot['model_attempts'] if a['target_session'] == target]
-        if row and (attempts or row['state'] not in {'WAITING_INPUT', 'PREPARED'}):
-            return row
+        if row:
+            recovery = self.ledger.planning_recovery(account, target)
+            grant = recovery.get('retry_authorization')
+            reopening = bool(grant and row['state'] == 'MODEL_FAILED' and row['document'] == grant['prior_decision_ref'])
+            occupied = recovery['model_attempts'][2:] if grant else recovery['model_attempts']
+            if occupied or row['state'] not in {'WAITING_INPUT', 'PREPARED'} and not reopening:
+                return row
         identity = {'account_id': account, 'target_session': target}
         assembled = stage('strategy.assemble', lambda: self._assemble(account, target, cutoff), **identity)
         bundle = assembled.get('input_bundle')
+        if assembled.get('input_coverage'):
+            emit_event('strategy.input_coverage', **identity, **assembled['input_coverage'],
+                       state=assembled['state'], input_hash=assembled.get('input_hash'))
         if bundle is None:
+            for reason in assembled.get('reasons', ()):
+                if reason.get('kind') == 'SUCCESSOR_POOL_NOT_VISIBLE':
+                    emit_event('strategy.pool_wait', **identity, state=assembled['state'], reason=reason['kind'],
+                               pool_observation_id=next(iter(reason['observation_ids']), None))
             return assembled
         context = bundle['context']
         stage('strategy.prepare_write', lambda: self._write('prepare_strategy_decision', account, {
@@ -282,10 +324,13 @@ class StrategyApplication:
         return {**proposal, 'decision_ref': {**dummy, 'decision_core': core_reference}}, core
 
     def _accept(self, row, proposal, core, *, summary=False):
-        validation = self.execution.validate(proposal)
+        validation = stage('strategy.proposal_validation', lambda: self.execution.validate(proposal),
+                           account_id=row['account_id'], target_session=row['target_session'])
         state = validation['status']
         if state == 'VALID':
-            updated = self._save(row, 'PROPOSED', proposal=proposal, core=core, summary=summary)
+            updated = stage('strategy.ledger_proposal_commit',
+                            lambda: self._save(row, 'PROPOSED', proposal=proposal, core=core, summary=summary),
+                            account_id=row['account_id'], target_session=row['target_session'])
             if updated.get('audit_scope') == 'PROPOSED_COMMIT_RECEIPT':
                 return {'state': updated['state'], 'proposed_commit': updated}
             return {'state': updated['state'], 'decision': updated, 'validation': to_wire(validation)}
@@ -300,7 +345,12 @@ class StrategyApplication:
         from china_stock_sim.strategies.rules import plan
 
         context = context_from_bundle(bundle)
-        calculated = plan(context)
+        checked = self._prepared_rule
+        if (checked is not None and checked[0] == row['input_hash']
+                and row['input_document']['content_hash'] == row['input_hash']):
+            calculated = checked[1]
+        else:
+            calculated = plan(context)
         if calculated.state != 'READY':
             return {'state': calculated.state, 'decision': row, 'reasons': to_wire(calculated.reasons)}
         if calculated.targets and context.parent_task is None:
@@ -319,7 +369,7 @@ class StrategyApplication:
             accepted['decision'] = updated
         return accepted
 
-    def _finish_attempt(self, row, attempt, status, *, response=None, reason=None):
+    def _finish_attempt(self, row, attempt, status, *, response=None, reason=None, validation_error_ref=None):
         account = self.ledger.account_state(row['account_id'], row['target_session'])
         payload = {'target_session': row['target_session'], 'attempt_id': attempt['attempt_id'],
                    'status': status, 'decision_id': row['decision_id'], 'input_hash': row['input_hash']}
@@ -327,7 +377,8 @@ class StrategyApplication:
             payload['response'] = response
         if reason is not None:
             payload['reason'] = reason
-        return self._write('finish_model_attempt', row['account_id'], payload, account['account_revision'])
+        return self._write('finish_model_attempt', row['account_id'], payload, account['account_revision'],
+                           validation_error_ref=validation_error_ref)
 
     def _llm(self, row, bundle, *, summary=False):
         from china_stock_sim.strategies.llm import build_messages, parse_response
@@ -337,12 +388,12 @@ class StrategyApplication:
         parameters = bundle['context']['policy']['parameters']
         model_settings, audit, configuration = self._model(parameters['model_ref'])
         client = self.model_client
-        attempts = [a for a in self.ledger.report_snapshot(account, target, mode='recent')['model_attempts']
-                    if a['target_session'] == target]
+        attempts = self.ledger.planning_recovery(account, target)['model_attempts']
         for attempt in attempts:
             if attempt['status'] == 'CLAIMED':
                 self._finish_attempt(row, attempt, 'INTERRUPTED', reason='PROCESS_INTERRUPTED')
-        first = aware_time(attempts[0]['claimed_at']) if attempts else self._now()
+        resumable = parameters['max_attempts_per_target_session'] > 2
+        first = self._now() if resumable or not attempts else aware_time(attempts[0]['claimed_at'])
         deadline = min(first + timedelta(seconds=parameters['timeout_seconds']),
                        datetime.fromisoformat(target + 'T08:59:50+08:00'))
         budget_end = monotonic() + max(0, (deadline - self._now()).total_seconds())
@@ -351,21 +402,34 @@ class StrategyApplication:
             row = self._guard(row, bundle)
             if row['state'] in TERMINAL:
                 return {'state': row['state'], 'decision': row}
-            attempts = [a for a in self.ledger.report_snapshot(account, target, mode='recent')['model_attempts']
-                        if a['target_session'] == target]
+            attempts = self.ledger.planning_recovery(account, target)['model_attempts']
             active = next((a for a in reversed(attempts) if a['status'] in {'RECEIVED', 'SUCCEEDED'}), None)
             if active:
                 response, _ = read_business_document(self.root, active['response_document'])
             else:
                 remaining = min((deadline - self._now()).total_seconds(), budget_end - monotonic())
+                if resumable and len(attempts) < parameters['max_attempts_per_target_session'] and remaining < 1:
+                    return {'state': 'WAITING_INPUT', 'reason': 'MODEL_EXECUTION_WINDOW_PAUSED',
+                            'attempts_used': len(attempts), 'decision': row}
                 if len(attempts) >= parameters['max_attempts_per_target_session'] or remaining < 1:
                     row = self._save(row, 'MODEL_FAILED', reasons=[{'kind': 'MODEL_ATTEMPT_OR_TIME_LIMIT'}])
                     return {'state': row['state'], 'decision': row}
                 if previous is None and attempts and attempts[-1].get('response_document'):
                     prior, _ = read_business_document(self.root, attempts[-1]['response_document'])
                     previous = prior.get('text')
-                    errors = ([{'code': attempts[-1].get('reason') or attempts[-1]['status']}]
-                              if previous is not None else None)
+                    if previous is not None:
+                        last = attempts[-1]
+                        errors = [{'code': last.get('reason') or last['status']}]
+                        if last.get('validation_error_document'):
+                            try:
+                                detail, _ = read_business_document(self.root, last['validation_error_document'])
+                                if (detail.get('decision_id') == row['decision_id']
+                                        and detail.get('attempt_id') == last['attempt_id']
+                                        and isinstance(detail.get('errors'), list) and detail['errors']
+                                        and all(isinstance(item, dict) for item in detail['errors'])):
+                                    errors = detail['errors']
+                            except (OSError, ValueError):
+                                pass
                 messages = build_messages(bundle['planning_request'], previous, errors)
                 request = audit_wire(audit.request(parameters['model_ref'], messages,
                     max_output_tokens=model_settings.max_output_tokens, json_mode=True))
@@ -377,8 +441,17 @@ class StrategyApplication:
                 active = {'attempt_id': claim['attempt_id']}
                 try:
                     client = client or create_model_client(model_settings)
-                    result = (self.model_caller or call_with_deadline)(client, messages,
-                        timeout_seconds=remaining, max_output_tokens=model_settings.max_output_tokens)
+                    def send():
+                        available = min((deadline - self._now()).total_seconds(), budget_end - monotonic())
+                        if available < 1:
+                            emit_event('strategy.model_dispatch', account_id=account, target_session=target,
+                                       decision_id=row['decision_id'], attempt_id=active['attempt_id'],
+                                       dispatched=False, reason='MODEL_SHARED_TIME_EXHAUSTED')
+                            raise TimeoutError('MODEL_SHARED_TIME_EXHAUSTED')
+                        return (self.model_caller or call_with_deadline)(client, messages,
+                            timeout_seconds=available, max_output_tokens=model_settings.max_output_tokens)
+                    result = stage('strategy.provider_call', send, account_id=account, target_session=target,
+                                   decision_id=row['decision_id'], attempt_id=active['attempt_id'])
                     response = audit_wire(audit.result(result))
                 except Exception as exc:
                     # Provider errors may contain private material: only a fixed category is persisted.
@@ -398,7 +471,7 @@ class StrategyApplication:
                 if calculated.state == 'READY':
                     calculation = {**calculated.calculation, 'model_attempt_id': active['attempt_id'],
                                    'model_response': next(a['response_document'] for a in
-                                     self.ledger.report_snapshot(account, target, mode='recent')['model_attempts']
+                                     self.ledger.planning_recovery(account, target)['model_attempts']
                                      if a['attempt_id'] == active['attempt_id'])}
                     from dataclasses import replace
 
@@ -410,9 +483,20 @@ class StrategyApplication:
                     errors = accepted.get('reasons', [])
                 else:
                     errors = to_wire(calculated.reasons)
-            document(self.root, 'strategy-model-errors', {'decision_id': row['decision_id'],
-                     'attempt_id': active['attempt_id'], 'errors': errors})
-            self._finish_attempt(row, active, 'INVALID', reason='MODEL_OUTPUT_INVALID')
+            error_ref = None
+            try:
+                error_ref = document(self.root, 'strategy-model-errors', {'decision_id': row['decision_id'],
+                                     'attempt_id': active['attempt_id'], 'errors': errors})
+            except (OSError, ValueError):
+                # Optional validation detail cannot consume another provider attempt or prevent its terminal booking.
+                pass
+            booked = self._finish_attempt(row, active, 'INVALID', reason='MODEL_OUTPUT_INVALID',
+                                          validation_error_ref=error_ref)
+            emit_event('strategy.model_validation', account_id=account, target_session=target,
+                       decision_id=row['decision_id'], attempt_id=active['attempt_id'], state='INVALID',
+                       operation_id=booked.get('operation_id'), commit_id=booked.get('commit_id'),
+                       validation_error_hash=(error_ref or {}).get('content_hash'),
+                       reason='MODEL_OUTPUT_INVALID')
             previous = response.get('text')
 
     def _frozen_receipt(self, account, target):
@@ -453,17 +537,27 @@ class StrategyApplication:
                 return {'state': 'FROZEN', 'plan_id': existing['plan_id'], 'plan': existing,
                         'decision': self._decision(account_id, target), 'replayed': True}
             prior = self._decision(account_id, target)
+            if prior and prior['state'] == 'MODEL_FAILED' and self._now() < datetime.fromisoformat(target + 'T09:00:00+08:00'):
+                grant = self.ledger.planning_recovery(account_id,target).get('retry_authorization')
+                if grant and grant['prior_decision_ref'] == prior['document']:
+                    prior = self._prepare(account_id,target,cutoff)
+                    if not prior.get('decision_id'):
+                        return prior
             if prior and prior['state'] in TERMINAL:
+                if (prior['state'] != 'FROZEN' and
+                        self._now() >= datetime.fromisoformat(target + 'T09:00:00+08:00')):
+                    cutoff_record = self.ledger.no_plan_status(account_id, target)
+                    if not cutoff_record or cutoff_record.get('reason') != 'MISSED_CUTOFF':
+                        self._no_plan(account_id, target, 'MISSED_CUTOFF')
                 return {'state': prior['state'], 'decision': prior}
             if prior and self._now() >= datetime.fromisoformat(target + 'T09:00:00+08:00'):
                 row = self._save(prior, 'MISSED_CUTOFF', reasons=[{'kind': 'MISSED_CUTOFF'}])
                 self._no_plan(account_id, target, 'MISSED_CUTOFF')
                 return {'state': row['state'], 'decision': row}
             if prior and prior['state'] == 'PREPARED':
-                snapshot = self.ledger.report_snapshot(account_id, target, mode='recent')
-                occupied = any(a['target_session'] == target for a in snapshot['model_attempts'])
-                task_saved = any(t.get('decision_id') == prior['decision_id']
-                                 for t in snapshot['rebalance_tasks'])
+                snapshot = self.ledger.planning_recovery(account_id, target, decision_id=prior['decision_id'])
+                occupied = bool(snapshot['model_attempts'])
+                task_saved = snapshot['task_saved']
                 definition = get_definition(prior['strategy_id'], self.settings)
                 same_definition = (definition['implementation_hash'] == prior['strategy_implementation_hash']
                     and self.ledger.get_account_policy(account_id, target)['policy_hash'] == prior['policy_hash'])
@@ -513,7 +607,8 @@ class StrategyApplication:
                 if result['state'] in {'APPLIED', 'ALREADY_APPLIED'}:
                     if summary:
                         return {'state': 'FROZEN', 'plan_id': result['plan_id'],
-                                'decision_id': row['decision_id'], 'audit_scope': 'FROZEN_COMMIT_RECEIPT'}
+                                'decision_id': row['decision_id'], 'audit_scope': 'FROZEN_COMMIT_RECEIPT',
+                                **{k: result[k] for k in ('confirmed_at', 'operation_id', 'commit_id') if k in result}}
                     return stage('strategy.result_read', lambda: {
                         'state': 'FROZEN', 'decision': self._decision(account_id, target),
                         'plan_id': result['plan']['plan_id'], 'publication': to_wire(result)},
@@ -527,7 +622,15 @@ class StrategyApplication:
 
     def _invoke(self, action, account, target, cutoff, *, summary=False):
         try:
-            return self._run(action, account, target, cutoff, summary=summary)
+            try:
+                return self._run(action, account, target, cutoff, summary=summary)
+            except LedgerError as exc:
+                if exc.state != 'WAITING_FREEZE_CONFIRMATION':
+                    raise
+                recovered = self.ledger.recover_freeze_confirmation(account, target)
+                if recovered['state'] not in {'APPLIED', 'ALREADY_APPLIED'}:
+                    return recovered
+                return self._run(action, account, target, cutoff, summary=summary)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error) as exc:
             return self._error(exc)
 

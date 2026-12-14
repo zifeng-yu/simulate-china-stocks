@@ -11,6 +11,7 @@ private func safeStack(_ data: Data) -> [String] {
     return text.components(separatedBy: .newlines).filter {
         $0.range(of: #"^\s*File \"[^\"]+\", line [0-9]+, in [A-Za-z0-9_<>.]+\s*$"#, options: .regularExpression) != nil ||
         $0.range(of: #"^[A-Za-z_][A-Za-z0-9_.]*(Error|Exception)\s*$"#, options: .regularExpression) != nil ||
+        $0.range(of: #"^SQLITE (readiness|market_version) [0-9]{1,4} [0-9]{1,10} SQLITE_[A-Z0-9_]{1,64}$"#, options: .regularExpression) != nil ||
         $0 == "Traceback (most recent call last):"
     }.suffix(64).map { String($0.prefix(500)) }
 }
@@ -19,7 +20,10 @@ private func safeText(_ value: String, limit: Int = 220) -> String {
     String(value.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ").prefix(limit))
 }
 
-private func stamp(_ value: Date) -> String { ISO8601DateFormatter().string(from: value) }
+private func stamp(_ value: Date) -> String {
+    let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter.string(from: value)
+}
 
 private func clockText(_ value: String?) -> String {
     guard let value = value, let date = StatusModel.timestamp(value) else { return "尚无" }
@@ -65,8 +69,22 @@ private final class Diagnostics {
             let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
             guard data.count <= StatusModel.maximumBytes else { return }
             try data.write(to: latest, options: .atomic)
+            if value["test_instance"] as? Bool == false, let generation = value["delivery_generation"] as? String,
+               generation.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil {
+                do {
+                    let witnesses = directory.appendingPathComponent("witnesses", isDirectory: true)
+                    try secureDirectory(witnesses)
+                    let file = witnesses.appendingPathComponent(generation + ".json")
+                    try rejectSymlink(file)
+                    if !FileManager.default.fileExists(atPath: file.path) {
+                        let temporary = witnesses.appendingPathComponent(UUID().uuidString + ".tmp")
+                        try data.write(to: temporary, options: .withoutOverwriting)
+                        defer { try? FileManager.default.removeItem(at: temporary) }
+                        guard Darwin.link(temporary.path, file.path) == 0 || errno == EEXIST else { throw ProbeFailure("WITNESS_WRITE_FAILED") }
+                    }
+                } catch { /* Retain the normal diagnostic stream when the independent witness is unavailable. */ }
+            }
             guard key != fingerprint else { return }
-            fingerprint = key
             if let attributes = try? FileManager.default.attributesOfItem(atPath: current.path),
                let size = attributes[.size] as? NSNumber,
                size.intValue + data.count + 1 > diagnosticLimit {
@@ -76,7 +94,7 @@ private final class Diagnostics {
             if !FileManager.default.fileExists(atPath: current.path) { FileManager.default.createFile(atPath: current.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
             let file = try FileHandle(forWritingTo: current)
             defer { try? file.close() }
-            try file.seekToEnd(); try file.write(contentsOf: data + Data([10]))
+            try file.seekToEnd(); try file.write(contentsOf: data + Data([10])); fingerprint = key
         } catch { /* Display must remain available if diagnostics are not writable. */ }
     }
 }
@@ -92,9 +110,38 @@ private final class ProbeRunner {
     private var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
 
     func run(python: String, root: String) throws -> ReadinessPayload {
+        let started = ProcessInfo.processInfo.systemUptime
+        let data = try readCommand(python: python, root: root, arguments: ["shutdown-status"], started: started)
+        var value = try StatusModel.decode(data, now: Date()); value.nativeContext = nil
+        if value.state == "READY" {
+            let raw = try readCommand(python: python, root: root, arguments: ["shutdown-context", "--sampled-at", value.sampled_at], started: started)
+            let context: NativeContext
+            do { context = try JSONDecoder().decode(NativeContext.self, from: raw) } catch { throw ProbeFailure("INVALID_NATIVE_SCOPE") }
+            try StatusModel.validateScope(value, context: context)
+            if value.strategy_four != nil {
+                let rows = value.accounts + (value.strategy_four.map { [$0] } ?? [])
+                guard let delivery = context.delivery, delivery.shutdown_ready == true, delivery.complete == true,
+                      delivery.coverage_complete == true, delivery.pending_count == 0,
+                      let gen = delivery.generation, gen.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+                      gen == value.shutdown_generation,
+                      let ready = delivery.ready_after.flatMap(StatusModel.timestamp),
+                      let end = delivery.necessary_end_at.flatMap(StatusModel.timestamp),
+                      let sample = StatusModel.timestamp(value.sampled_at), ready <= end, end <= sample,
+                      let versions = delivery.delivery_versions,
+                      versions.count == rows.count, Set(versions.map { $0.account }) == Set(rows.map { $0.account_id }),
+                      versions.allSatisfy({ v in rows.contains { r in r.account_id == v.account &&
+                          r.account_revision == v.ledger && r.report_revision == v.report } })
+                else { throw ProbeFailure("DELIVERY_DEPENDENCIES_CHANGED") }
+            }
+            value.nativeContext = context
+            if let issue = StatusModel.issue(value, now: Date()) { throw ProbeFailure(issue) }
+        }
+        return value
+    }
+    private func readCommand(python: String, root: String, arguments: [String], started: TimeInterval) throws -> Data {
         let child = Process(), output = Pipe(), errors = Pipe()
         child.executableURL = URL(fileURLWithPath: python)
-        child.arguments = ["-m", "china_stock_sim", "--root", root, "shutdown-status"]
+        child.arguments = ["-m", "china_stock_sim", "--root", root] + arguments
         child.currentDirectoryURL = URL(fileURLWithPath: root)
         child.standardOutput = output; child.standardError = errors
         var environment = ProcessInfo.processInfo.environment
@@ -110,7 +157,6 @@ private final class ProbeRunner {
             if child.isRunning { child.terminate(); usleep(50_000); if child.isRunning { _ = Darwin.kill(child.processIdentifier, SIGKILL) } }
         }
         var data = Data(), errorData = Data(), count = 0
-        let started = ProcessInfo.processInfo.systemUptime
         while true {
             for (index, fd) in fds.enumerated() {
                 var buffer = [UInt8](repeating: 0, count: 8192)
@@ -141,7 +187,7 @@ private final class ProbeRunner {
             }
         }
         guard child.terminationStatus == 0 else { throw ProbeFailure("PROBE_FAILED", diagnostic: safeStack(errorData)) }
-        return try StatusModel.decode(data, now: Date())
+        return data
     }
 }
 
@@ -157,12 +203,14 @@ private final class Indicator: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var checked: Date?
     private var lastWall = Date()
     private var nextCheck = Date.distantPast
+    private let processInstance = UUID().uuidString
     private var lockFD: Int32 = -1
     private var root: URL!
     private var python = ""
     private var diagnostic: Diagnostics!
     private var testing = false
     private var lastDiagnostic: [String] = []
+    private var powerEvent: (name: String, at: Date)?
     #if INDICATOR_TEST
     private var fixture: URL!
     #endif
@@ -201,8 +249,13 @@ private final class Indicator: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
                          NSWorkspace.sessionDidBecomeActiveNotification] {
                 notifications.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                    if note.name == NSWorkspace.willSleepNotification { self?.gate.sleep() }
-                    else { self?.gate.wake() }
+                    if note.name == NSWorkspace.willSleepNotification {
+                        self?.powerEvent = ("SLEEP", Date())
+                        self?.gate.sleep()
+                    } else {
+                        if note.name == NSWorkspace.didWakeNotification { self?.powerEvent = ("WAKE", Date()) }
+                        self?.gate.wake()
+                    }
                     self?.invalidate("WAKE_RECHECK")
                     if note.name != NSWorkspace.willSleepNotification { self?.requestCheck() }
                 })
@@ -274,38 +327,81 @@ private final class Indicator: NSObject, NSApplicationDelegate, NSMenuDelegate {
         render()
     }
 
-    private func addLine(_ title: String) { let row = NSMenuItem(title: safeText(title), action: nil, keyEquivalent: ""); row.isEnabled = false; menu.addItem(row) }
+    private func addLine(_ title: String) {
+        let label = NSTextField(wrappingLabelWithString: safeText(title)); label.textColor = .labelColor
+        label.font = .menuFont(ofSize: 13); label.frame.size.width = 360; label.sizeToFit()
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 384, height: label.frame.height + 6))
+        label.frame.origin = NSPoint(x: 12, y: 3); label.setAccessibilityLabel(label.stringValue); view.addSubview(label)
+        let row = NSMenuItem(title: label.stringValue, action: nil, keyEquivalent: "")
+        row.view = view; menu.addItem(row)
+    }
     private func render() {
         guard item != nil else { return }
         let state = issue == nil ? payload?.state ?? "UNKNOWN" : "UNKNOWN"
         let label = StatusModel.label(state: state, payload: issue == nil ? payload : nil)
+        let archiveTitle = issue == nil ? payload.flatMap(StatusModel.archiveTitle) : nil
+        let title = archiveTitle ?? label
+        let fourReady = issue == nil && (payload.map(StatusModel.tradingReady) ?? false)
         let color: NSColor = state == "READY" ? .systemGreen : state == "BLOCKED" ? .systemRed :
             ["WORKING", "WAITING"].contains(state) ? .systemYellow : .systemGray
         let image = NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
             color.setFill(); NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1)).fill(); return true
         }
         item.button?.image = image
-        item.button?.title = (testing ? "测试·" : "") + "A股 " + label
+        item.button?.title = (testing ? "测试·" : "") + "A股 " + title
         item.button?.toolTip = "本机模拟关机就绪状态；点击立即复查"
-        item.button?.setAccessibilityLabel((testing ? "隔离测试 " : "") + "A股模拟 " + label)
+        item.button?.setAccessibilityLabel((testing ? "隔离测试 " : "") + "A股模拟 " + title)
         menu.removeAllItems()
-        addLine(testing ? "隔离测试 — 不代表正式账户" : "A股模拟 · 本机关机就绪")
-        addLine("当前：" + label)
+        addLine(testing ? "隔离测试 — 不代表正式账户" : "本机模拟 · 关机状态")
+        addLine("本机关机状态：" + label)
+        if issue == nil, let value = payload {
+            if fourReady { addLine("本期四户交易就绪 · 计划已冻结 4/4 户") }
+            else if let extra = value.strategy_four, value.accounts.count == 3 {
+                let rows = value.accounts + [extra]
+                let known = rows.filter { $0.plan_verified == true }.count
+                addLine("本次可证明已冻结 " + String(known) + "/4 户")
+            }
+            if value.shutdown_scope == "THREE_ACCOUNT_FINANCIAL" {
+                addLine("三户模式已核次日交易准备；报告与恢复点见各自办理回执")
+            }
+            if let archive = archiveTitle, let day = value.archive_target {
+                addLine(archive + " · 计划日 " + day + "，关机会中断后台办理")
+            }
+        }
+        if let why = issue.map(issueMessage) ?? payload?.reasons.first?.message ?? payload?.strategy_four?.reasons.first?.message { addLine(why) }
         addLine("D 应完成交易日：" + (payload?.business_session ?? "待核"))
         addLine("N 下一交易日：" + (payload?.target_session ?? "待核"))
         addLine("最近检查：" + clockText(checked.map(stamp)))
         addLine("证据采样：" + clockText(payload?.sampled_at))
-        if let issue = issue { addLine("状态待核：" + issueMessage(issue)) }
+        if let value = payload {
+            if let last = value.last_delivered_at { addLine("本计划日上次正式交付：" + clockText(last)) }
+            for line in StatusModel.timingLines(value) { addLine(line) }
+        }
+        if let issue = issue {
+            addLine("状态待核：" + issueMessage(issue))
+            if payload != nil { addLine("以下为上次采样，当前关机就绪尚未确认") }
+        }
         menu.addItem(.separator())
         if let value = payload {
+            if let primary = value.primary_state, !StatusModel.tradingReady(value) {
+                addLine("原三户：" + (primary == "READY" ? "就绪" : StatusModel.label(state: primary, payload: value)))
+            }
             for account in value.accounts {
                 addLine(account.account_id + "：" + account.summary)
-                for reason in account.reasons.prefix(6) { addLine("  " + reason.message) }
+                for reason in account.reasons.prefix(6) where !account.summary.contains(reason.message) { addLine("  " + reason.message) }
+            }
+            if let extra = value.strategy_four {
+                addLine("策略四 · " + extra.account_id + "：" + extra.summary)
+                for reason in extra.reasons.prefix(6) where !extra.summary.contains(reason.message) { addLine("  " + reason.message) }
             }
             for reason in value.reasons.prefix(10) { addLine(reason.message) }
-            for work in value.optional_work.prefix(6) { addLine("非阻断：" + work) }
+            if state == "READY" {
+                if let scope = value.nativeContext?.delivery, scope.coverage_complete == true {
+                    if scope.complete != true { addLine("后台仍有待办，关闭本机会暂停本地办理") }
+                } else { addLine("后台交付状态待核，关闭本机会暂停本地办理") }
+            }
+            for work in value.optional_work.prefix(6) { addLine("在途工作：" + work + "，关机会中断") }
         }
-        if issue != nil, payload != nil { addLine("上述历史结果仅供排查，已撤销绿色") }
         menu.addItem(.separator())
         addLine("仅表示本项目本次检查；不自动关机")
         let check = NSMenuItem(title: "立即检查", action: #selector(checkNow), keyEquivalent: "")
@@ -316,34 +412,93 @@ private final class Indicator: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "checked_at": checked.map(stamp) ?? NSNull(), "observed_at": stamp(Date()),
             "sampled_at": payload?.sampled_at ?? NSNull(), "expires_at": payload?.expires_at ?? NSNull(),
             "business_session": payload?.business_session ?? NSNull(), "target_session": payload?.target_session ?? NSNull(),
-            "issue": issue ?? NSNull(), "pid": ProcessInfo.processInfo.processIdentifier,
+            "issue": issue ?? NSNull(), "process_instance": processInstance, "pid": ProcessInfo.processInfo.processIdentifier,
             "test_instance": testing, "financial_write": false, "diagnostic_stack": lastDiagnostic]
-        observation["accounts"] = payload?.accounts.map { ["account_id": $0.account_id, "ready": $0.ready, "summary": safeText($0.summary)] as [String: Any] } ?? []
+        observation["reason_codes"] = payload?.reasons.prefix(12).map { $0.code } ?? []
+        if let last = payload?.last_delivered_at { observation["last_delivered_at"] = last }
+        if issue == nil, let value = payload {
+            let rows = value.accounts + (value.strategy_four.map { [$0] } ?? [])
+            observation["verified_plan_count"] = rows.filter { $0.plan_verified == true }.count
+        }
+        observation["menu_title"] = title
+        observation["four_trading_ready_shown"] = fourReady
+        if let archive = archiveTitle, let work = payload?.archive_target {
+            observation["archive_activity"] = archive
+            observation["archive_target"] = work
+        }
+        func accountObservation(_ row: AccountReadiness) -> [String: Any] {
+            var fields: [String: Any] = ["account_id": row.account_id, "ready": row.ready, "summary": safeText(row.summary),
+                "reason_codes": row.reasons.prefix(16).map { $0.code }]
+            fields["account_revision"] = row.account_revision; fields["report_revision"] = row.report_revision
+            fields["reviewed_at"] = row.reviewed_at; fields["market_watermark"] = row.market_watermark; fields["scope"] = row.scope
+            return fields
+        }
+        observation["accounts"] = payload?.accounts.map(accountObservation) ?? []
+        if let power = powerEvent {
+            observation["power_event"] = ["name": power.name, "at": stamp(power.at)]
+        }
+        if let extra = payload?.strategy_four {
+            observation["primary_state"] = payload?.primary_state
+            if issue == nil, let primary = payload?.primary_state {
+                observation["primary_label"] = primary == "READY" ? "原三户交易就绪" : StatusModel.label(state: primary, payload: payload)
+            }
+            observation["strategy_four"] = accountObservation(extra)
+        }
         let accountKeys: [String] = (payload?.accounts ?? []).map { account in
             let codes = account.reasons.map { $0.code }.joined(separator: ",")
             return [account.account_id, String(account.ready), account.summary, codes].joined(separator: ":")
         }
-        var keyParts = [state, label, issue ?? "", payload?.business_session ?? "", payload?.target_session ?? ""]
+        var keyParts = [state, label, title, payload?.archive_target ?? "", issue ?? "", payload?.business_session ?? "", payload?.target_session ?? ""]
+        if let extra = payload?.strategy_four {
+            keyParts += [payload?.primary_state ?? "", extra.account_id, String(extra.ready), extra.summary]
+        }
         keyParts.append((payload?.reasons ?? []).map { $0.code }.joined(separator: ","))
         keyParts.append(accountKeys.joined(separator: "|"))
         keyParts.append((payload?.optional_work ?? []).joined(separator: "|"))
         keyParts.append(lastDiagnostic.joined(separator: "|"))
+        if let power = powerEvent { keyParts += [power.name, stamp(power.at)] }
+        if let context = payload?.nativeContext, issue == nil {
+            observation["expected_accounts"] = context.expected_accounts
+            observation["scope_verified"] = true
+            if state == "READY", let delivery = context.delivery, delivery.shutdown_ready == true, delivery.coverage_complete == true,
+               delivery.complete == true, let gen = delivery.generation, let versions = delivery.delivery_versions,
+               gen.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+               versions.map({ $0.account }).sorted() == context.expected_accounts.sorted(),
+               let financial = payload, versions.allSatisfy({ rev in
+                   (financial.accounts + (financial.strategy_four.map { [$0] } ?? [])).contains { row in
+                       row.account_id == rev.account && row.account_revision == rev.ledger && row.report_revision == rev.report
+                   }
+               }),
+               let after = delivery.ready_after.flatMap(StatusModel.timestamp), let sample = (payload?.sampled_at).flatMap(StatusModel.timestamp), after <= sample {
+                observation["delivery_generation"] = gen
+                observation["delivery_versions"] = versions.map { [$0.account, $0.ledger, $0.report] as [Any] }
+                keyParts.append(gen)
+            }
+        }
         let key = keyParts.joined(separator: "|")
         diagnostic?.record(observation, key: key)
     }
 
     private func issueMessage(_ code: String) -> String {
         switch code {
+        case "INVALID_NATIVE_SCOPE": return "本机启用户集、适用交易日或采样窗口未通过独立核对"
         case "TIMEOUT": return "检查超过8秒，稍后自动重试"
         case "OUTPUT_LIMIT": return "检查输出超过安全上限"
         case "EXPIRED": return "检查结果已过期，正在重新核查"
+        case "DELIVERY_DEPENDENCIES_CHANGED": return "两次核对之间当期制品或修订已变化，正在复查关机条件"
         case "WAKE_RECHECK", "CLOCK_OR_RESUME_RECHECK": return "启动、唤醒或时钟变化后正在重新核查"
         case "CHECKING", "STARTING": return "正在检查，请稍候"
         default: return "读取或校验失败，稍后自动重试（" + safeText(code, limit: 40) + "）"
         }
     }
     func menuWillOpen(_ menu: NSMenu) { checkNow() }
-    @objc private func checkNow() { invalidate("CHECKING"); requestCheck() }
+    @objc private func checkNow() {
+        if let value = payload, issue == nil, let expired = StatusModel.issue(value, now: Date()) {
+            issue = expired
+            render()
+        }
+        requestCheck()
+    }
     @objc private func quitApp() { NSApp.terminate(nil) }
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate(); gate.invalidate(); runner?.cancel()
@@ -359,9 +514,19 @@ struct ShutdownIndicatorMain {
         do {
             let args = CommandLine.arguments
             let output: [String: Any]
-            if args.count == 4 && args[1] == "--validate" {
+            if args.count == 5 && args[1] == "--validate-scope" {
+                let value = try StatusModel.decode(Data(contentsOf: URL(fileURLWithPath: args[2])), now: Date(timeIntervalSince1970: Double(args[4])!))
+                let context = try JSONDecoder().decode(NativeContext.self, from: Data(contentsOf: URL(fileURLWithPath: args[3])))
+                try StatusModel.validateScope(value, context: context); output = ["state": value.state]
+            } else if args.count == 4 && args[1] == "--timing" {
                 let payload = try StatusModel.decode(Data(contentsOf: URL(fileURLWithPath: args[2])), now: Date(timeIntervalSince1970: Double(args[3])!))
-                output = ["state": payload.state, "label": StatusModel.label(state: payload.state, payload: payload)]
+                output = ["state": payload.state, "timing_lines": StatusModel.timingLines(payload),
+                          "account_summaries": Dictionary(uniqueKeysWithValues: payload.accounts.map { ($0.account_id, $0.summary) })]
+            } else if args.count == 4 && args[1] == "--validate" {
+                let payload = try StatusModel.decode(Data(contentsOf: URL(fileURLWithPath: args[2])), now: Date(timeIntervalSince1970: Double(args[3])!))
+                output = ["state": payload.state, "label": StatusModel.label(state: payload.state, payload: payload),
+                          "menu_title": StatusModel.archiveTitle(payload) ?? StatusModel.label(state: payload.state, payload: payload),
+                          "trading_ready": StatusModel.tradingReady(payload)]
             } else if args.count == 4 && args[1] == "--probe" {
                 let payload = try ProbeRunner().run(python: args[2], root: args[3])
                 output = ["state": payload.state]

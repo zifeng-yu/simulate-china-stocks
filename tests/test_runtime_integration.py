@@ -40,7 +40,9 @@ def test_cli_records_all_three_invocations_without_changing_results(
     assert rows[0]['event'] == 'START' and rows[-1]['event'] == 'END'
     assert rows[0]['scheduled'] is True
     assert rows[-1]['exit_code'] == 0 and rows[-1]['result_state'] == result['state']
-    assert not list(project.glob('data/**/*.sqlite3'))
+    from china_stock_sim.runtime.net_time import _STORE
+    expected_indexes = {project / _STORE} if command == 'workflow-run' else set()
+    assert set(project.glob('data/**/*.sqlite3')) == expected_indexes
     assert not list(project.glob('data/plans/**/*'))
 
 
@@ -141,9 +143,9 @@ def test_upload_release_and_noop_keep_stable_references_without_new_transfer(pro
     monkeypatch.setattr('china_stock_sim.publishing.sync.load_publishing_settings', lambda root: settings)
     class UnusedTransport:
         def current_manifest(self):
-            pytest.fail('A completed-day noop must not access the transport')
+            pytest.fail('A completed-slot noop must not access the transport')
     result, code = run_observed(project, 'upload', lambda: (sync_dashboard(
-        project, now=clock('2026-11-02T12:00:00+08:00'), transport=UnusedTransport()), 0))
+        project, now=clock('2026-11-02T09:15:00+08:00'), transport=UnusedTransport()), 0))
     assert result['changed'] is False and code == 0
     rows = [r for r in events(project) if r.get('kind') in {'upload_state', 'upload_release'}]
     assert len(rows) == 2

@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import closing
 
 import pytest
+from file_snapshots import file_bytes
 
 from china_stock_sim.config import MAX_CASH_FEN, load_settings
 from china_stock_sim.ledger import LedgerService
@@ -30,11 +31,6 @@ def seed(identity, principal=5_000_000, strategy='S1'):
     return {'id': identity, 'strategy': strategy, 'initial_cash_fen': principal}
 
 
-def contents(project):
-    return {str(path.relative_to(project)): path.read_bytes()
-            for path in project.rglob('*') if path.is_file()}
-
-
 class NoMarket:
     def __getattr__(self, name):
         raise AssertionError(f'registry query must not access market: {name}')
@@ -44,7 +40,7 @@ def test_multiple_same_strategy_accounts_keep_real_independent_principal(project
     settings = configure(project, [seed('Z', 250_000), seed('A', 8_000_000),
                                    seed('M', 1, 'future-strategy'), seed('LLM', 5_000_000, 'LLM-Daily')])
     assert initialize(settings)['created_accounts'] == 4
-    before = contents(project)
+    before = file_bytes(project)
     service = LedgerService(settings, market=NoMarket())
     rows = service.list_accounts()
     assert [row['account_id'] for row in rows] == ['A', 'LLM', 'M', 'Z']
@@ -58,7 +54,7 @@ def test_multiple_same_strategy_accounts_keep_real_independent_principal(project
     assert service.get_account_profile('Z') == rows[-1]
     rows[-1]['cash_fen'] = 0
     assert service.get_account_profile('Z')['cash_fen'] == 250_000
-    assert contents(project) == before
+    assert file_bytes(project) == before
 
 
 def test_existing_registry_does_not_change_with_seed_config(project):
@@ -66,7 +62,7 @@ def test_existing_registry_does_not_change_with_seed_config(project):
     initialize(settings)
     original = read_snapshot(settings)
     settings = configure(project, [seed('A', 999_999, 'another-strategy'), seed('NEW')], default='absent')
-    before = contents(project)
+    before = file_bytes(project)
     assert settings.default_account == 'absent'
     assert initialize(settings)['created_accounts'] == 0
     assert read_snapshot(settings) == original
@@ -77,16 +73,16 @@ def test_existing_registry_does_not_change_with_seed_config(project):
     with pytest.raises(LedgerError, match='未知账户') as error:
         service.get_account_profile('NEW')
     assert error.value.state == 'INVALID_INPUT'
-    assert contents(project) == before
+    assert file_bytes(project) == before
 
 
 @pytest.mark.parametrize('identity', ['../reports/<script>"\n测试', 'a' * 256])
 def test_opaque_account_ids_are_stored_without_becoming_paths(project, identity):
     settings = configure(project, [seed(identity)], default='not-present')
     initialize(settings)
-    before = contents(project)
+    before = file_bytes(project)
     assert LedgerService(settings, market=NoMarket()).get_account_profile(identity)['account_id'] == identity
-    assert contents(project) == before
+    assert file_bytes(project) == before
 
 
 @pytest.mark.parametrize('seeds', [
@@ -125,26 +121,26 @@ def test_registered_account_integrity_still_checked_without_seed_equality(settin
     with closing(sqlite3.connect(settings.database)) as db:
         db.execute(statement, parameters)
         db.commit()
-    before = contents(settings.root)
+    before = file_bytes(settings.root)
     with pytest.raises(ValueError):
         LedgerService(settings, market=NoMarket()).list_accounts()
-    assert contents(settings.root) == before
+    assert file_bytes(settings.root) == before
 
 
 def test_registry_query_does_not_create_missing_database(settings):
-    before = contents(settings.root)
+    before = file_bytes(settings.root)
     service = LedgerService(settings, market=NoMarket())
     with pytest.raises(FileNotFoundError):
         service.list_accounts()
-    assert contents(settings.root) == before
+    assert file_bytes(settings.root) == before
 
 
 def test_legacy_registry_query_needs_no_account_state_or_implicit_migration(settings):
     from test_ledger_kernel import legacy
 
     legacy(settings)
-    before = contents(settings.root)
+    before = file_bytes(settings.root)
     service = LedgerService(settings, market=NoMarket())
     assert [row['account_id'] for row in service.list_accounts()] == ['LLM', 'S1', 'S1-LT']
     assert service.get_account_profile('S1')['initial_cash_fen'] == 5_000_000
-    assert contents(settings.root) == before
+    assert file_bytes(settings.root) == before

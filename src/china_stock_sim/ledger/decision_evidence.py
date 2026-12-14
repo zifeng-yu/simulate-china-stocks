@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 from china_stock_sim.common.decisions import (
@@ -20,11 +21,43 @@ from china_stock_sim.common.decisions import (
 from china_stock_sim.common.fees import ExecutionSupportError, number
 from china_stock_sim.common.sizing import intent_quantity
 from china_stock_sim.config import local_path
-from china_stock_sim.ledger import backup_proofs
+from china_stock_sim.ledger import backup_proofs, validator_release
 from china_stock_sim.ledger.document_objects import document_layout, read_document_bytes
-from china_stock_sim.ledger.kernel import LedgerError, canonical, digest, reject_credentials
+from china_stock_sim.ledger.kernel import (
+    EvidenceChanged,
+    LedgerError,
+    canonical,
+    digest,
+    reject_credentials,
+)
 from china_stock_sim.market.contracts import aware_time
 from china_stock_sim.market.quality import normalize_code
+
+_UNIT_FILES = ContextVar('archive_unit_files', default=None)
+_ARCHIVE_DOCUMENT_BYTES = ContextVar('archive_document_bytes', default=None)
+
+
+@contextmanager
+def archive_unit_files(root):
+    files = {}
+    token = _UNIT_FILES.set((Path(root), files))
+    raw_token = _ARCHIVE_DOCUMENT_BYTES.set((Path(root), OrderedDict()))
+    try:
+        yield files
+    finally:
+        _ARCHIVE_DOCUMENT_BYTES.reset(raw_token)
+        _UNIT_FILES.reset(token)
+
+
+def _unit_files(root, dependencies):
+    capture = _UNIT_FILES.get()
+    if capture is None or Path(root) != capture[0]:
+        return
+    for dep in dependencies:
+        path, stamp = dep['path'], dep['file_identity']
+        if capture[1].setdefault(path, stamp) != stamp:
+            raise EvidenceChanged(path)
+
 
 _SCOPE = ContextVar('ledger_verification_scope', default=None)
 _DOCUMENTS = OrderedDict()
@@ -37,7 +70,86 @@ _MAX_CACHE_BYTES = 64 * 1024 * 1024
 _MAX_DOCUMENT_BYTES = 128 * 1024 * 1024
 _RULE_CACHE = None
 _REBIND_KINDS = frozenset({'frozen_plan_header', 'strategy_decision', 'strategy_index_binding',
-    'plan_decision', 'public_plan_summary', 'opaque_evidence_object', 'backup_archive_layout_v2'})
+    'plan_decision', 'public_plan_summary', 'opaque_evidence_object', 'backup_archive_layout_v2',
+    'backup_document_references'})
+
+# Partitioned eviction: bulk identity receipts must not evict expensive semantic
+# proofs. _VALIDATIONS remains one OrderedDict for lookup compatibility; quotas
+# are enforced per partition at every store/trim. Unlisted kinds default to the
+# semantic partition so a new kind is never silently dropped into bulk eviction.
+_BULK_CACHE_KINDS = frozenset({'opaque_evidence_object', 'archive_source_bytes'})
+_SEMANTIC_CACHE_CAP = 2048
+_BULK_CACHE_CAP = 512
+_SEMANTIC_CACHE_BYTES = 192 * 1024 * 1024
+_BULK_CACHE_BYTES = 48 * 1024 * 1024
+_CACHE_PARTS = {'semantic': [0, 0], 'bulk': [0, 0]}
+_CACHE_SIZES = {}
+_SCOPE_RAW_CACHE_BYTES = 256 * 1024 * 1024
+
+
+def _cache_partition(kind):
+    return 'bulk' if kind in _BULK_CACHE_KINDS else 'semantic'
+
+
+def _proof_size(proof):
+    return len(json.dumps(proof, ensure_ascii=False, separators=(',', ':'), default=str).encode())
+
+
+def _cache_drop(key):
+    info = _CACHE_SIZES.pop(key, None)
+    if _VALIDATIONS.pop(key, None) is not None and info is not None:
+        part, size = info
+        _CACHE_PARTS[part][0] -= 1
+        _CACHE_PARTS[part][1] -= size
+
+
+def _recount_cache():
+    _CACHE_SIZES.clear()
+    for part in _CACHE_PARTS.values():
+        part[0] = part[1] = 0
+    for key, proof in _VALIDATIONS.items():
+        part = _cache_partition(proof.get('kind'))
+        size = _proof_size(proof)
+        _CACHE_SIZES[key] = (part, size)
+        _CACHE_PARTS[part][0] += 1
+        _CACHE_PARTS[part][1] += size
+
+
+def _trim_validations():
+    if _CACHE_PARTS['semantic'][0] + _CACHE_PARTS['bulk'][0] != len(_VALIDATIONS):
+        _recount_cache()  # direct manipulation (tests/clear) only loses accounting
+    for part, cap, budget in (('semantic', _SEMANTIC_CACHE_CAP, _SEMANTIC_CACHE_BYTES),
+                              ('bulk', _BULK_CACHE_CAP, _BULK_CACHE_BYTES)):
+        count, size = _CACHE_PARTS[part]
+        if count <= cap and size <= budget:
+            continue
+        for key in list(_VALIDATIONS):
+            proof = _VALIDATIONS.get(key)
+            if proof is None or _cache_partition(proof.get('kind')) != part:
+                continue
+            info = _CACHE_SIZES.get(key)
+            ksize = info[1] if info is not None else _proof_size(proof)
+            _cache_drop(key)
+            count -= 1
+            size -= ksize
+            if count <= cap and size <= budget:
+                break
+
+
+def _cache_store(identity, proof):
+    previous = _CACHE_SIZES.get(identity)
+    if previous is not None and identity in _VALIDATIONS:
+        part, size = previous
+        _CACHE_PARTS[part][0] -= 1
+        _CACHE_PARTS[part][1] -= size
+    part = _cache_partition(proof.get('kind'))
+    size = _proof_size(proof)
+    _VALIDATIONS[identity] = proof
+    _VALIDATIONS.move_to_end(identity)
+    _CACHE_SIZES[identity] = (part, size)
+    _CACHE_PARTS[part][0] += 1
+    _CACHE_PARTS[part][1] += size
+    _trim_validations()
 
 
 @contextmanager
@@ -51,6 +163,7 @@ def verification_scope(root, *, persist=False):
     scope = {'root': str(Path(root).resolve()), 'persist': persist,
              'touched': (previous['touched'] if previous is not None
                          and previous['root'] == str(Path(root).resolve()) else OrderedDict()),
+             'raw_cache': OrderedDict(),
              'metrics': previous['metrics'] if previous is not None else {
                  'full_checks': 0, 'cache_hits': 0, 'bytes_read': 0, 'receipts_written': 0}}
     token = _SCOPE.set(scope)
@@ -86,25 +199,64 @@ def _stamp(path):
 def verification_identity():
     """Bind derived receipts to the actual validator implementation and dependencies."""
     global _RULE_CACHE
-    package = Path(__file__).resolve().parents[1]
-    names = ('ledger/decision_evidence.py', 'ledger/strategy_decisions.py', 'ledger/trading.py',
-             'ledger/evidence.py',
+    names = ('__init__.py', 'common/validator_sources.py', 'ledger/decision_evidence.py', 'ledger/strategy_decisions.py', 'ledger/trading.py',
+             'ledger/evidence.py', 'ledger/freeze_witness.py', 'ledger/model_retry.py',
              'ledger/kernel.py', 'common/decisions.py', 'common/wire.py',
              'common/fees.py', 'common/sizing.py', 'config.py', 'ledger/statement_inputs.py',
              'market/statement_fingerprint.py', 'market/service.py', 'market/events.py',
              'market/repository.py', 'market/raw_validation.py', 'market/storage.py',
              'market/statement_changes.py',
-             'market/freshness.py', 'market/calendar.py', 'market/quality.py',
-             'market/tax_facts.py', 'application/workflow.py', 'ledger/document_objects.py',
+             'market/evidence.py', 'market/freshness.py', 'market/calendar.py', 'market/quality.py',
+             'market/tax_facts.py', 'ledger/document_objects.py',
              'common/evidence_objects.py', 'ledger/maintenance.py', 'ledger/schema.py',
              'ledger/plan_storage.py', 'ledger/queries.py', 'common/strategy_transitions.py', 'ledger/account_policies.py',
-             'ledger/backup_links.py', 'ledger/backup_proofs.py', 'ledger/backup_verification.py',
+             'ledger/backup_links.py', 'ledger/backup_proofs.py', 'ledger/backup_verification.py', 'ledger/archive_rules.py',
              'common/event_accounting_scope.py', 'ledger/statements.py')
-    stamps = tuple((name, tuple(_stamp(package / name))) for name in names)
-    if _RULE_CACHE is None or _RULE_CACHE[0] != stamps:
-        hashes = {name: hashlib.sha256((package / name).read_bytes()).hexdigest() for name in names}
-        _RULE_CACHE = stamps, digest({'verification_schema': 1, 'sources': hashes})
+    if _RULE_CACHE is None:
+        from china_stock_sim.common.validator_sources import sealed_rules, source_bytes
+        hashes = {name: hashlib.sha256(source_bytes(name)).hexdigest() for name in names}
+        identity = digest({'verification_schema': 1, 'sources': hashes, 'seal_rules': sealed_rules()})
+        if identity == validator_release.EQUIVALENT_VALIDATOR:
+            identity = validator_release.PRIOR_VALIDATOR
+        _RULE_CACHE = tuple(hashes.items()), identity
     return _RULE_CACHE[1]
+
+
+# These two report operations validate only immutable ledger documents. The
+# decision verifier has no market argument; report._plan_audit calls its plan
+# verifier without a market. Trading and archive callers never enter this scope.
+_REPORT_DOCUMENT_RULE = ContextVar('report_document_rule', default=None)
+_REPORT_DOCUMENT_KINDS = frozenset({'public_plan_summary', 'strategy_decision'})
+
+
+@lru_cache(maxsize=1)
+def _report_document_rule(full_rule):
+    from china_stock_sim.common.validator_sources import sealed_rules, source_bytes
+
+    if not _RULE_CACHE or _RULE_CACHE[1] != full_rule:
+        return full_rule
+    hashes = dict(_RULE_CACHE[0])
+    del hashes['market/repository.py']  # A live observation reader is not a document verifier.
+    for name in ('market/contracts.py', 'reporting/audit.py', 'reporting/strategy_four.py'):
+        hashes[name] = hashlib.sha256(source_bytes(name)).hexdigest()
+    return digest({'scope': 'report-immutable-documents', 'sources': hashes, 'seal_rules': sealed_rules()})
+
+
+@contextmanager
+def report_document_scope():
+    token = _REPORT_DOCUMENT_RULE.set(_report_document_rule(verification_identity()))
+    try:
+        yield
+    finally:
+        _REPORT_DOCUMENT_RULE.reset(token)
+
+
+def _validator_for(kind):
+    if kind in _REPORT_DOCUMENT_KINDS:
+        rule = _REPORT_DOCUMENT_RULE.get()
+        if rule is not None:
+            return rule
+    return verification_identity()
 
 
 def _receipt_path(root, identity):
@@ -131,7 +283,7 @@ def _receipt(root, identity):
             _metric('backup_proof_bytes_read', len(raw))
         if value.get('sha256') != digest(body) or body.get('identity') != identity:
             return None
-        if body.get('state') != 'VERIFIED' or body.get('validator') != verification_identity():
+        if body.get('state') != 'VERIFIED' or body.get('validator') != _validator_for(body.get('kind')):
             return None
         if (body.get('format') == backup_proofs.FORMAT
                 and path.stat().st_size > backup_proofs.MAX_ROOT_BYTES):
@@ -145,7 +297,10 @@ def _save_receipt(root, identity, **data):
     scope = _SCOPE.get()
     if scope is None or not scope['persist'] or scope['root'] != str(Path(root).resolve()):
         return False
-    body = {'identity': identity, 'state': 'VERIFIED', 'validator': verification_identity(),
+    if data.get('kind') == backup_proofs.KIND:
+        from china_stock_sim.common.validator_sources import require_current
+        require_current()
+    body = {'identity': identity, 'state': 'VERIFIED', 'validator': _validator_for(data.get('kind')),
             'recorded_at': datetime.now(timezone.utc).isoformat(), **data}
     raw = (json.dumps({'verification': body, 'sha256': digest(body)},
                       ensure_ascii=False, sort_keys=True) + '\n').encode()
@@ -164,6 +319,11 @@ def _save_receipt(root, identity, **data):
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
+            from china_stock_sim.common.validator_sources import release_current
+            if not release_current():
+                # A mixed process may finish its business transaction. Its
+                # derived validation must never reach the next process.
+                return False
             os.replace(temporary, path)
             _metric('receipts_written')
             if data.get('kind') == backup_proofs.KIND:
@@ -184,6 +344,14 @@ def _document_key(root, relative, expected, stamp):
                    'file_identity': stamp, 'validator': verification_identity()})
 
 
+def _remember_document_stamp(root, relative, expected, stamp):
+    key = (str(Path(root).resolve()), relative, expected)
+    _DOCUMENT_STAMPS[key] = stamp
+    _DOCUMENT_STAMPS.move_to_end(key)
+    while len(_DOCUMENT_STAMPS) > 4096:
+        _DOCUMENT_STAMPS.popitem(last=False)
+
+
 def _remember_document(key, body, info, size):
     global _DOCUMENT_BYTES
     if size > _MAX_CACHE_BYTES // 4:
@@ -200,7 +368,208 @@ def _remember_document(key, body, info, size):
 
 def _validation_key(root, kind, content_hash):
     return digest({'root': str(Path(root).resolve()), 'kind': kind,
-                   'content_hash': content_hash, 'validator': verification_identity()})
+                   'content_hash': content_hash, 'validator': _validator_for(kind)})
+
+
+def scope_link_chains(root):
+    """Index the writer's journal once per stable snapshot in this scope."""
+    scope = _SCOPE.get()
+    if scope is None or scope['root'] != str(Path(root).resolve()):
+        return {}
+    from china_stock_sim.ledger import backup_link_journal
+    current = backup_link_journal.stamp(root)
+    cached = scope.get('link_journal')
+    if cached is not None and cached[0] == current:
+        return cached[1]
+    records = backup_link_journal.load(root) if current is not None else []
+    if current != backup_link_journal.stamp(root):
+        return {}
+    chains = _journal_chains(records)
+    scope['link_journal'] = (current, chains)
+    return chains
+
+
+def _journal_chains(records):
+    chains = {}
+    for record in records:
+        try:
+            key = tuple(record['old']['stamp'][:2])
+            chains.setdefault(key, []).append(record)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return chains
+
+
+def _chain_reaches(root, chains, old_stamp, current, checksum):
+    """Walk writer-verified hops old_stamp -> current; every hop keeps sha/mode/stamp[:4].
+
+    The final hop is re-anchored against the live source exactly like a single-hop
+    transition. Ambiguous branches, missing hops or any mismatch reject the chain.
+    """
+    from china_stock_sim.ledger.backup_links import identity as link_identity
+    from china_stock_sim.ledger.backup_links import owned_regular
+    records = chains.get(tuple(old_stamp[:2]))
+    if not records:
+        return False
+    walk = list(old_stamp)
+    last = None
+    for _ in range(64):
+        if walk == current['stamp']:
+            if last is None:
+                return False
+            try:
+                return (current['mode'] == last['new']['mode']
+                        and link_identity(owned_regular(root, last['source'])) == last['new'])
+            except (OSError, ValueError):
+                return False
+        matches = [r for r in records if r['old']['stamp'] == walk]
+        if len(matches) != 1 or matches[0]['sha256'] != checksum:
+            return False
+        if last is not None and matches[0]['old'] != last['new']:
+            return False
+        last = matches[0]
+        if last['new']['stamp'][:4] != walk[:4] or last['new']['mode'] != last['old']['mode']:
+            return False
+        walk = last['new']['stamp']
+    return False
+
+
+def _archive_same_bytes(root, proof):
+    """Recover one stale semantic receipt using its verified physical bytes."""
+    from china_stock_sim.ledger.backup_links import owned_regular
+    from china_stock_sim.ledger.maintenance import _verified_backup_file
+
+    scope = _SCOPE.get()
+    capture = _UNIT_FILES.get()
+    if (not proof or capture is None or capture[0] != Path(root)
+            or not scope or not scope['persist'] or scope['root'] != str(Path(root).resolve())):
+        return None
+    dependencies = proof.get('dependencies')
+    if not isinstance(dependencies, list) or not 0 < len(dependencies) <= 4096:
+        return None
+    try:
+        updated = []
+        changed = []
+        for item in dependencies:
+            name, checksum = item['path'], item['sha256']
+            if (not re.fullmatch('[0-9a-f]{64}', checksum)
+                    or item.get('storage_format') and not item.get('storage_dependencies')):
+                return None
+            stamp = _stamp(owned_regular(root, name))
+            if item['file_identity'] != stamp:
+                if stamp[2] != item['file_identity'][2]:
+                    return None
+                changed.append((name, checksum, stamp))
+            updated.append({**item, 'file_identity': stamp})
+        if not changed:
+            return None
+        # Writer-verified transition chains can rebind ctime-only drift without
+        # rehashing: every hop keeps sha256/mode/stamp[:4] and the final hop is
+        # re-anchored against the live source. Any unwitnessed change keeps the
+        # original bounded rehash path below.
+        witnessed = False
+        chains = scope_link_chains(root)
+        if chains:
+            from china_stock_sim.ledger.backup_links import identity as link_identity
+            by_path = {item['path']: item for item in dependencies}
+            try:
+                witnessed = all(
+                    _chain_reaches(root, chains, by_path[name]['file_identity'],
+                                   link_identity(owned_regular(root, name)), checksum)
+                    for name, checksum, stamp in changed)
+            except (OSError, ValueError, KeyError):
+                witnessed = False
+        size = sum(stamp[2] for _, _, stamp in changed)
+        if not witnessed:
+            # Each backup slice has at most its enclosing writer's allowance.
+            spent = scope.get('archive_rehash_bytes', 0)
+            if spent + size > 64 * 1024 * 1024:
+                return None
+            scope['archive_rehash_bytes'] = spent + size
+        # This also requires every nested storage object in the original receipt.
+        files = _project_cached_files({'dependencies': updated, 'details': {'files': dependencies}})
+        if not witnessed:
+            for name, checksum, stamp in changed:
+                if _verified_backup_file(root, name, checksum)['file_identity'] != stamp:
+                    raise EvidenceChanged(name)
+        for item in files:
+            if _stamp(owned_regular(root, item['path'])) != item['file_identity']:
+                raise EvidenceChanged(item['path'])
+        _save_receipt(root, proof['identity'], kind=proof['kind'], content_hash=proof['content_hash'],
+                      dependencies=files, details=proof.get('details'))
+        _metric('archive_semantic_reuses')
+        _metric('archive_dependency_bytes', size)
+        if witnessed:
+            _metric('archive_witnessed_rebinds')
+        return {**proof, 'dependencies': files}
+    except (EvidenceChanged, BlockingIOError, InterruptedError, TimeoutError):
+        raise
+    except (OSError, KeyError, TypeError, ValueError, IndexError, RecursionError):
+        return None
+
+
+def check_sealed_proof(root, content_hash, backup_id, *, expired, rejected=None):
+    """Explicit verification writer. Ordinary read and restore keep strict guards."""
+    from china_stock_sim.ledger.backup_links import identity as link_identity
+    from china_stock_sim.ledger.backup_links import owned_regular
+    from china_stock_sim.ledger.maintenance import _verified_backup_file
+
+    scope = _SCOPE.get()
+    if not scope or not scope['persist'] or scope['root'] != str(Path(root).resolve()):
+        return cached_validation(root, backup_proofs.KIND, content_hash, persistent_only=True), None
+    key = _validation_key(root, backup_proofs.KIND, content_hash)
+    proof = _receipt(root, key)
+    if proof and 'format' not in proof:
+        return cached_validation(root, backup_proofs.KIND, content_hash, persistent_only=True), None
+    if (not proof or proof.get('kind') != backup_proofs.KIND or proof.get('content_hash') != content_hash
+            or proof.get('format') != backup_proofs.FORMAT or proof.get('archive_id') != backup_id):
+        return False, None
+    if not backup_proofs.rules_current(proof):
+        return False, None
+    signature = digest(proof)
+    if rejected == signature:
+        return False, signature
+
+    def verify_bytes(item, stamp, relative):
+        # The copy writer already hashes large source bytes. Its current, exact
+        # inode receipt can also attest the physical bytes of this archive alias.
+        if stamp[2] >= 1024 * 1024:
+            try:
+                source = owned_regular(root, relative)
+                source_key = digest([relative, item['sha256']])
+                witness = _receipt(root, _validation_key(root, 'archive_source_bytes', source_key))
+                if (witness and witness.get('kind') == 'archive_source_bytes'
+                        and witness.get('content_hash') == source_key
+                        and witness.get('dependencies') == [{'path': relative, 'sha256': item['sha256'],
+                                                             'file_identity': stamp}]
+                        and link_identity(source)['stamp'] == stamp):
+                    if link_identity(owned_regular(root, item['path']))['stamp'] != stamp:
+                        raise EvidenceChanged(item['path'])
+                    _metric('backup_recheck_copy_receipts')
+                    return
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+        info = _verified_backup_file(root, item['path'], item['sha256'])
+        if info['file_identity'] != stamp:
+            raise EvidenceChanged(item['path'])
+        _metric('backup_recheck_bytes', stamp[2])
+
+    def save(value):
+        return _save_receipt(root, key, **{k: v for k, v in value.items()
+                             if k not in {'identity', 'state', 'validator', 'recorded_at'}})
+    try:
+        result = backup_proofs.refresh_current(root, proof, verify_bytes=verify_bytes,
+                                              save_root=save, expired=expired, metric=_metric)
+    except (EvidenceChanged, BlockingIOError, InterruptedError, TimeoutError):
+        raise
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        result = False
+    if result is True:
+        backup_proofs.index_verified_proof(root, proof)
+        _metric('backup_proof_hits')
+    elif not result:
+        _metric('backup_proof_misses')
+    return result, signature
 
 
 def cached_validation(root, kind, content_hash, *, persistent_only=False):
@@ -210,6 +579,8 @@ def cached_validation(root, kind, content_hash, *, persistent_only=False):
     identity = _validation_key(root, kind, content_hash)
     def current(proof):
         if not proof or proof.get('kind') != kind or proof.get('content_hash') != content_hash:
+            return False
+        if kind == backup_proofs.KIND and not backup_proofs.rules_current(proof):
             return False
         if kind == backup_proofs.KIND and 'format' in proof:
             return (proof.get('identity') == identity
@@ -233,24 +604,44 @@ def cached_validation(root, kind, content_hash, *, persistent_only=False):
         # A separate backup writer may have atomically rebound the durable proof.
         # Reload it once, using every ordinary guard, without writing from a reader.
         proof = _receipt(root, identity)
+        if (kind in _REPORT_DOCUMENT_KINDS and _REPORT_DOCUMENT_RULE.get() is not None
+                and not current(proof)):
+            token = _REPORT_DOCUMENT_RULE.set(None)
+            try:
+                full_key = _validation_key(root, kind, content_hash)
+                full = _receipt(root, full_key)
+            finally:
+                _REPORT_DOCUMENT_RULE.reset(token)
+            if current(full):
+                # Both exact keys were used. Give each a chance at the next bounded link rebind.
+                _touch_fixed(root, kind, full_key)
+                proof = {**full, 'identity': identity, 'validator': _validator_for(kind)}
+                _save_receipt(root, identity, kind=kind, content_hash=content_hash,
+                              dependencies=proof['dependencies'], details=proof.get('details'))
         if not current(proof):
-            if kind == backup_proofs.KIND:
+            if (kind in {'strategy_decision', 'strategy_index_binding'} and _UNIT_FILES.get()
+                    and proof and proof.get('kind') == kind and proof.get('content_hash') == content_hash):
+                proof = _archive_same_bytes(root, proof)
+                if proof is None:
+                    return False
+            elif kind == backup_proofs.KIND:
                 _metric('backup_proof_misses')
-            return False
-    _VALIDATIONS[identity] = proof
-    _VALIDATIONS.move_to_end(identity)
+                return False
+            else:
+                return False
+    _cache_store(identity, proof)
     if kind == backup_proofs.KIND:
         if proof.get('memory_only_backup') and identity in _BACKUP_MEMORY:
             _BACKUP_MEMORY.move_to_end(identity)
             _metric('backup_proof_memory_hits')
         else:
             _BACKUP_MEMORY.pop(identity, None)
-    while len(_VALIDATIONS) > 128:
-        _VALIDATIONS.popitem(last=False)
     _metric('cache_hits')
     if kind == backup_proofs.KIND:
         _metric('backup_proof_hits')
     _touch_fixed(root, kind, identity)
+    if _UNIT_FILES.get() is not None:
+        _unit_files(root, proof.get('dependencies', ()))
     return True
 
 
@@ -274,7 +665,7 @@ def _remember_backup_memory(root, header, files):
         if archive != owner:
             return
         if link_identity(owned_regular(root, item['path']))['stamp'] != item['file_identity']:
-            raise ValueError('备份文件在核验后发生变化')
+            raise EvidenceChanged(item['path'])
         if dependencies is None:
             continue
         size += len(canonical(item).encode()) + 1
@@ -296,13 +687,10 @@ def _remember_backup_memory(root, header, files):
     key = header['identity']
     _BACKUP_MEMORY[key] = size
     _BACKUP_MEMORY.move_to_end(key)
-    _VALIDATIONS[key] = proof
-    _VALIDATIONS.move_to_end(key)
+    _cache_store(key, proof)
     while len(_BACKUP_MEMORY) > 8 or sum(_BACKUP_MEMORY.values()) > _MAX_BACKUP_MEMORY_BYTES:
         expired, _ = _BACKUP_MEMORY.popitem(last=False)
-        _VALIDATIONS.pop(expired, None)
-    while len(_VALIDATIONS) > 128:
-        _VALIDATIONS.popitem(last=False)
+        _cache_drop(expired)
     _touch_fixed(root, backup_proofs.KIND, key)
 
 
@@ -312,6 +700,8 @@ def remember_validation(root, kind, content_hash, files, *, details=None, persis
         scope = _SCOPE.get()
         writable = (persist and scope is not None and scope['persist']
                     and scope['root'] == str(Path(root).resolve()))
+        from china_stock_sim.common.validator_sources import sealed_rules
+        details = {**(details or {}), 'sealed_rules': sealed_rules()}
         header = {'identity': identity, 'kind': kind, 'content_hash': content_hash,
                   'state': 'VERIFIED', 'validator': verification_identity(), 'details': details}
         if not writable:
@@ -324,17 +714,14 @@ def remember_validation(root, kind, content_hash, files, *, details=None, persis
             metric=_metric)
         if proof is not None:
             _BACKUP_MEMORY.pop(identity, None)
-            _VALIDATIONS[identity] = proof
-            _VALIDATIONS.move_to_end(identity)
-            while len(_VALIDATIONS) > 128:
-                _VALIDATIONS.popitem(last=False)
+            _cache_store(identity, proof)
             _touch_fixed(root, kind, identity)
         return
     dependencies = []
     for info in files:
         if 'file_identity' in info:
             if _stamp(local_path(root, info['path'])) != info['file_identity']:
-                raise LedgerError('INTEGRITY_ERROR', '核验过程中业务CAS依赖变化')
+                raise EvidenceChanged(info['path'])
             dependencies.append(dict(info))
             continue
         key = (str(Path(root).resolve()), info['path'], info['content_hash'])
@@ -343,25 +730,27 @@ def remember_validation(root, kind, content_hash, files, *, details=None, persis
             return  # A bounded metadata eviction only loses this optimization.
         try:
             if _stamp(local_path(root, info['path'])) != stamp:
-                raise LedgerError('INTEGRITY_ERROR', '核验过程中业务证据变化', path=info['path'])
+                raise EvidenceChanged(info['path'])
+        except (BlockingIOError, InterruptedError, TimeoutError):
+            raise
         except OSError:
             raise LedgerError('INTEGRITY_ERROR', '核验过程中业务证据缺失', path=info['path']) from None
         dependencies.append({**info, 'file_identity': stamp})
+    if _UNIT_FILES.get() is not None:
+        _unit_files(root, dependencies)
     identity = _validation_key(root, kind, content_hash)
     proof = {'identity': identity, 'kind': kind, 'content_hash': content_hash,
-             'state': 'VERIFIED', 'validator': verification_identity(), 'dependencies': dependencies,
+             'state': 'VERIFIED', 'validator': _validator_for(kind), 'dependencies': dependencies,
              'details': details}
-    _VALIDATIONS[identity] = proof
-    _VALIDATIONS.move_to_end(identity)
-    while len(_VALIDATIONS) > 128:
-        _VALIDATIONS.popitem(last=False)
+    _cache_store(identity, proof)
     _touch_fixed(root, kind, identity)
     if persist:
         _save_receipt(root, identity, kind=kind, content_hash=content_hash,
                       dependencies=dependencies, details=details)
 
 
-def rebind_verified_dependencies(root, transitions, *, max_receipts=4096, max_bytes=64 * 1024 * 1024):
+def rebind_verified_dependencies(root, transitions, *, max_receipts=4096, max_bytes=64 * 1024 * 1024,
+                                 journal=()):
     """Move only exact, writer-verified filesystem identities in fixed-key proofs.
 
     This optimization is confined to an explicit persistent writer scope. It
@@ -389,15 +778,20 @@ def rebind_verified_dependencies(root, transitions, *, max_receipts=4096, max_by
             approved[tuple(old['stamp'])] = record
         except (OSError, ValueError, KeyError, TypeError):
             continue
-    if not approved:
+    if not approved and not journal:
         return stats
+    chains = _journal_chains(journal) if journal else {}
     validator = verification_identity()
 
     def valid_header(proof):
-        return (isinstance(proof, dict) and proof.get('state') == 'VERIFIED'
-                and proof.get('validator') == validator and proof.get('kind') in _REBIND_KINDS
-                and proof.get('identity') == digest({'root': str(root), 'kind': proof['kind'],
-                    'content_hash': proof.get('content_hash'), 'validator': validator}))
+        if not isinstance(proof, dict) or proof.get('state') != 'VERIFIED':
+            return False
+        kind, original_rule = proof.get('kind'), proof.get('validator')
+        if kind not in _REBIND_KINDS or (original_rule != validator and
+                (kind not in _REPORT_DOCUMENT_KINDS or original_rule != _report_document_rule(validator))):
+            return False
+        return proof.get('identity') == digest({'root': str(root), 'kind': kind,
+            'content_hash': proof.get('content_hash'), 'validator': original_rule})
 
     def project(proof):
         if not valid_header(proof):
@@ -417,6 +811,15 @@ def rebind_verified_dependencies(root, transitions, *, max_receipts=4096, max_by
             record = approved.get(tuple(old))
             if (record is None or current != record['new']
                     or item.get('sha256', record['sha256']) != record['sha256']):
+                # Journal chains cover hops verified in earlier slices/backups;
+                # every hop keeps sha/mode/stamp[:4] and the last hop re-anchors
+                # against the live source. Any doubt rejects the whole proof.
+                checksum = item.get('sha256')
+                if (chains and isinstance(checksum, str)
+                        and _chain_reaches(root, chains, old, current, checksum)):
+                    updated.append({**deepcopy(item), 'file_identity': current['stamp']})
+                    changed = True
+                    continue
                 return None
             updated.append({**deepcopy(item), 'file_identity': current['stamp']})
             changed = True
@@ -438,7 +841,7 @@ def rebind_verified_dependencies(root, transitions, *, max_receipts=4096, max_by
         try:
             replacement = project(proof)
             if replacement is not None:
-                _VALIDATIONS[key] = replacement
+                _cache_store(key, replacement)
                 stats['memory_rebound'] += 1
         except (OSError, ValueError, KeyError, TypeError):
             pass
@@ -525,20 +928,20 @@ def rebind_verified_dependencies(root, transitions, *, max_receipts=4096, max_by
                     elif replacement is not None:
                         stats['rebound'] += 1
                         stats['priority_rebound'] += priority
-                        _VALIDATIONS[replacement['identity']] = replacement
+                        _cache_store(replacement['identity'], replacement)
                         _metric('backup_proof_rebound')
                     continue
                 replacement = project(proof)
                 if replacement is not None:
                     prior_writes = scope['metrics']['receipts_written']
                     _save_receipt(root, replacement['identity'], kind=replacement['kind'],
-                        content_hash=replacement['content_hash'],
+                        validator=replacement['validator'], content_hash=replacement['content_hash'],
                         dependencies=replacement['dependencies'], details=replacement.get('details'))
                     written = scope['metrics']['receipts_written'] - prior_writes
                     stats['rebound'] += written
                     stats['priority_rebound'] += written if priority else 0
                     stats['write_failures'] += not written
-                    _VALIDATIONS[replacement['identity']] = replacement
+                    _cache_store(replacement['identity'], replacement)
             except backup_proofs.ProofLimit:
                 if stats['truncated']:
                     break
@@ -551,8 +954,7 @@ def rebind_verified_dependencies(root, transitions, *, max_receipts=4096, max_by
     except (OSError, ValueError):
         stats['state'] = 'CACHE_UNAVAILABLE'
         return stats
-    while len(_VALIDATIONS) > 128:
-        _VALIDATIONS.popitem(last=False)
+    _trim_validations()
     stats['state'] = 'PARTIAL' if stats['truncated'] or stats['write_failures'] else 'COMPLETE'
     return stats
 
@@ -604,9 +1006,35 @@ def read_business_document(root, reference):
         if stamp[2] > _MAX_DOCUMENT_BYTES:
             raise ValueError('业务原件超出有界核验大小，须显式迁移')
         key = _document_key(root, relative, expected, [stamp, layout['storage_dependencies']])
+        if _UNIT_FILES.get() is not None:
+            _unit_files(root, [{'path': relative, 'file_identity': stamp}, *layout['storage_dependencies']])
+        # The cache is private to one archive verification unit. Consumers get
+        # a new object from the authenticated bytes, never a shared mutable body.
+        scope = _ARCHIVE_DOCUMENT_BYTES.get()
+        raw_cache = scope[1] if scope and Path(root) == scope[0] else None
+        raw_max = _MAX_CACHE_BYTES
+        raw_budget = 2 * _MAX_CACHE_BYTES
+        # Within one verification scope the authenticated raw bytes may be shared
+        # across units: the key binds the full file identity and every reuse
+        # rechecks the layout. Larger documents stay eligible up to the read limit.
+        vscope = _SCOPE.get()
+        if vscope is not None and vscope['root'] == str(Path(root).resolve()) and vscope.get('raw_cache') is not None:
+            raw_cache = vscope['raw_cache']
+            raw_max = _MAX_DOCUMENT_BYTES
+            raw_budget = _SCOPE_RAW_CACHE_BYTES
+        if raw_cache is not None and key in raw_cache:
+            trusted, info = raw_cache[key]
+            raw_cache.move_to_end(key)
+            result = json.loads(trusted)
+            if document_layout(root, relative, expected) != layout:
+                raise EvidenceChanged(relative)
+            _remember_document_stamp(root, relative, expected, stamp)
+            _metric('cache_hits')
+            return result, deepcopy(info)
         cached = _DOCUMENTS.get(key)
         if cached is not None:
             _DOCUMENTS.move_to_end(key)
+            _remember_document_stamp(root, relative, expected, stamp)
             _metric('cache_hits')
             if _receipt(root, key) is None:
                 _save_receipt(root, key, path=relative, content_hash=expected,
@@ -618,10 +1046,13 @@ def read_business_document(root, reference):
         raw_size = len(raw)
         _metric('bytes_read', raw_size)
         if _stamp(path) != stamp:
-            raise ValueError('读取过程中原件变化')
+            raise EvidenceChanged(reference['path'])
         body = json.loads(raw, parse_float=_invalid_json, parse_constant=_invalid_json,
                           object_pairs_hook=_unique_object)
         raw_hash = hashlib.sha256(raw).hexdigest()
+        # Larger documents cannot enter the parsed-object cache. Keep a
+        # bounded immutable byte representation only after all checks pass.
+        keep_raw = raw if (raw_cache is not None and _MAX_CACHE_BYTES//4 < raw_size <= raw_max) else None
         del raw
         reused = (proof is not None and proof.get('path') == relative
                   and proof.get('content_hash') == expected and proof.get('sha256') == raw_hash
@@ -642,14 +1073,16 @@ def read_business_document(root, reference):
         if layout['wrapper']:
             info.update(original_sha256=raw_hash, storage_format='cas-json-v1',
                         storage_dependencies=layout['storage_dependencies'])
-        stamp_key = (str(Path(root).resolve()), relative, expected)
-        _DOCUMENT_STAMPS[stamp_key] = stamp
-        _DOCUMENT_STAMPS.move_to_end(stamp_key)
-        while len(_DOCUMENT_STAMPS) > 4096:
-            _DOCUMENT_STAMPS.popitem(last=False)
+        _remember_document_stamp(root, relative, expected, stamp)
+        if keep_raw is not None:
+            retained = sum(len(item[0]) for item in raw_cache.values())
+            while raw_cache and retained + raw_size > raw_budget:
+                _, (old, _) = raw_cache.popitem(last=False)
+                retained -= len(old)
+            raw_cache[key] = keep_raw, deepcopy(info)
         _remember_document(key, body, info, raw_size)
         return body, info
-    except LedgerError:
+    except (LedgerError, BlockingIOError, InterruptedError, TimeoutError):
         raise
     except (KeyError, TypeError, ValueError, OSError):
         raise LedgerError('INTEGRITY_ERROR', '业务决策原件缺失、路径无效或内容损坏',

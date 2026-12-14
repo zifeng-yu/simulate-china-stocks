@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from time import perf_counter
 
 import pytest
+from file_snapshots import file_hashes
 from test_market_service import bar, populate, source
 
 from china_stock_sim.ledger import LedgerService
@@ -27,11 +28,6 @@ NOW = '2026-11-03T12:00:00+08:00'
 def _book(settings):
     initialize(settings, recorded_at=NOW)
     return LedgerService(settings, clock=lambda: datetime.fromisoformat(NOW), test_mode=True)
-
-
-def _tree(root):
-    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in root.rglob('*') if p.is_file()}
 
 
 def test_schema_shape_check_does_not_run_full_integrity_scan():
@@ -88,10 +84,10 @@ def test_year_scale_metadata_reads_do_not_decode_audit_rows(settings, monkeypatc
 
 def test_document_verification_is_readonly_then_persisted_and_reused(tmp_path):
     ref = document(tmp_path, 'test', {'important': 'original'})
-    before = _tree(tmp_path)
+    before = file_hashes(tmp_path)
     with evidence.verification_scope(tmp_path) as first:
         evidence.read_business_document(tmp_path, ref)
-    assert first['full_checks'] == 1 and _tree(tmp_path) == before
+    assert first['full_checks'] == 1 and file_hashes(tmp_path) == before
     with evidence.verification_scope(tmp_path, persist=True) as second:
         result, _ = evidence.read_business_document(tmp_path, ref)
     assert second['cache_hits'] == 1 and second['receipts_written'] == 1
@@ -135,11 +131,11 @@ def test_validation_cache_invalidates_changed_dependency_and_rule(tmp_path, monk
 
 def test_nested_readonly_validation_scope_cannot_write_receipts(tmp_path):
     ref = document(tmp_path, 'test', {'value': 1})
-    before = _tree(tmp_path)
+    before = file_hashes(tmp_path)
     with evidence.verification_scope(tmp_path, persist=True):
         with evidence.verification_scope(tmp_path, persist=False):
             evidence.read_business_document(tmp_path, ref)
-    assert _tree(tmp_path) == before
+    assert file_hashes(tmp_path) == before
 
 
 def test_cas_document_preserves_exact_original_and_closure_and_rejects_tamper(tmp_path):

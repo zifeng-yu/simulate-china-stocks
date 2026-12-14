@@ -4,7 +4,6 @@ import json
 import os
 import sqlite3
 from copy import deepcopy
-from pathlib import Path
 
 import pytest
 from execution_fixtures import FIRST, advance, execution_book
@@ -363,17 +362,7 @@ def test_disabled_proof_cache_does_not_prevent_fully_verified_freeze(strategy_wo
                                  'ledger/trading.py', 'ledger/evidence.py'])
 def test_verification_identity_binds_static_validation_dependencies(monkeypatch, name):
     original = decision_evidence.verification_identity()
-    read = Path.read_bytes
-    source = Path(decision_evidence.__file__).resolve().parents[1] / name
-    visited = []
-
-    def changed(path):
-        value = read(path)
-        if path == source:
-            visited.append(True)
-            return value + b'\n# isolated identity probe\n'
-        return value
-
-    monkeypatch.setattr(Path, 'read_bytes', changed)
+    from china_stock_sim.common import validator_sources
+    monkeypatch.setitem(validator_sources._SOURCES, name, validator_sources.source_bytes(name) + b' changed')
     monkeypatch.setattr(decision_evidence, '_RULE_CACHE', None)
-    assert decision_evidence.verification_identity() != original and visited
+    assert decision_evidence.verification_identity() != original

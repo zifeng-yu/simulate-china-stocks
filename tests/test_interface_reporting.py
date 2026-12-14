@@ -10,7 +10,8 @@ from urllib.parse import quote
 
 import pytest
 from execution_fixtures import FIRST, advance, execution_book
-from test_execution_decision_audit import freeze, publish, strategy_request, tree
+from file_snapshots import file_bytes
+from test_execution_decision_audit import freeze, publish, strategy_request
 from test_execution_integration import settle
 from test_ledger_cross_layer import close
 from test_ledger_trading import Facts, book, buy_and_close, call
@@ -374,7 +375,7 @@ def test_audit_view_preserves_unicode_numbers_and_safely_displays_markup(executi
     ]
     audit['public_notes'] = {'client_secret': 'synthetic-private-secret', 'reason': '中文保留'}
     original = json.loads(json.dumps(audit))
-    before = tree(book.root)
+    before = file_bytes(book.root)
     destination = Path('reports/strategies/中文 #audit.html')
     json_path = destination.with_suffix('.json')
     audit_module.write_audit_output(book.root, json_path, audit)
@@ -395,7 +396,7 @@ def test_audit_view_preserves_unicode_numbers_and_safely_displays_markup(executi
                for tag, attrs in parsed.elements)
     assert [attrs['href'] for tag, attrs in parsed.elements if tag == 'a'] == [
         quote(json_path.name, safe='')]
-    after = tree(book.root)
+    after = file_bytes(book.root)
     for output in (str(destination), str(json_path)):
         after.pop(output)
     assert after == before
@@ -408,10 +409,10 @@ def test_audit_view_preserves_unicode_numbers_and_safely_displays_markup(executi
 def test_audit_view_rejects_unsafe_destination_without_writing(execution_book, destination):
     book = execution_book
     audit = audit_module.audit_account(book.root, book.report_snapshot('LLM', FIRST))
-    before = tree(book.root)
+    before = file_bytes(book.root)
     with pytest.raises(ValueError):
         audit_module.write_audit_view(book.root, destination, audit)
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 @pytest.mark.parametrize('symlink_directory', [False, True])
@@ -429,11 +430,11 @@ def test_audit_view_rejects_symlink_escape(execution_book, tmp_path, symlink_dir
     else:
         destination.parent.mkdir()
         destination.symlink_to(existing)
-    before = tree(book.root)
+    before = file_bytes(book.root)
     with pytest.raises(ValueError):
         audit_module.write_audit_view(book.root, destination, audit)
     assert existing.read_text() == 'unchanged'
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 def test_audit_view_atomic_failure_preserves_previous_view_and_business_data(
@@ -444,7 +445,7 @@ def test_audit_view_atomic_failure_preserves_previous_view_and_business_data(
     destination = book.root / 'reports/strategies/LLM-audit.html'
     destination.parent.mkdir(parents=True)
     destination.write_text('previous view')
-    before = tree(book.root)
+    before = file_bytes(book.root)
 
     def fail_replace(source, target):
         assert target == destination
@@ -453,7 +454,7 @@ def test_audit_view_atomic_failure_preserves_previous_view_and_business_data(
     monkeypatch.setattr('china_stock_sim.market.storage.os.replace', fail_replace)
     with pytest.raises(OSError, match='publication failure'):
         audit_module.write_audit_view(book.root, destination, audit)
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
     assert not list(destination.parent.glob('.writing-*'))
 
 
@@ -471,11 +472,11 @@ def test_audit_report_rejects_internal_alias_before_any_publication(settings, su
     counterpart.write_text('previous counterpart')
     settings.report.parent.mkdir(parents=True)
     settings.report.write_text('previous dashboard')
-    before = tree(settings.root)
+    before = file_bytes(settings.root)
 
     with pytest.raises(ValueError, match='符号链接'):
         write_initial_report(settings, snapshot)
 
     assert linked.is_symlink() and linked.readlink() == Path(alias.name)
-    assert tree(settings.root) == before
+    assert file_bytes(settings.root) == before
     assert settings.report.read_text() == 'previous dashboard'

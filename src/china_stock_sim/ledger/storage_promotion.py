@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from china_stock_sim.common.evidence_objects import is_reference, verify
+from china_stock_sim.ledger.backup_links import require_sealed_workflow_captures
 from china_stock_sim.ledger.kernel import ledger_lock
 from china_stock_sim.ledger.storage_migration import capture_baseline, verify_financial_equivalence
 from china_stock_sim.scheduler.workspace import writer_lock
@@ -292,6 +293,7 @@ def apply_promotion(root, plan, *, maintenance_confirmed=False, checkpoint=None)
         raise _error('PROMOTION_MAINTENANCE_REQUIRED')
     root = Path(root).resolve()
     with writer_lock(SimpleNamespace(root=root)), ledger_lock(root):
+        require_sealed_workflow_captures(root)
         _validate_plan(root, plan)
         production = _path(root, plan['production_path'])
         rollback = _path(root, plan['rollback_path'])
@@ -357,6 +359,7 @@ def rollback_promotion(root, plan, *, maintenance_confirmed=False):
         raise _error('PROMOTION_MAINTENANCE_REQUIRED')
     root = Path(root).resolve()
     with writer_lock(SimpleNamespace(root=root)), ledger_lock(root):
+        require_sealed_workflow_captures(root)
         _validate_plan(root, plan, require_staging=False)
         production = _path(root, plan['production_path'])
         rollback = _path(root, plan['rollback_path'])

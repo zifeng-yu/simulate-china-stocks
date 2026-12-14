@@ -1,5 +1,7 @@
 """Frozen plans, reservations and atomic booking of externally computed executions."""
 
+import sqlite3
+from contextlib import closing
 from datetime import datetime, time
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -19,7 +21,15 @@ from china_stock_sim.ledger.execution_support import (
     assert_execution_guards,
     capture_original_resources,
 )
-from china_stock_sim.ledger.kernel import LedgerError, canonical, digest, identifier
+from china_stock_sim.ledger.freeze_witness import PROTOCOL, confirm, pending_error
+from china_stock_sim.ledger.kernel import (
+    LedgerError,
+    canonical,
+    digest,
+    identifier,
+    ledger_lock,
+    sqlite_write_error,
+)
 from china_stock_sim.market.contracts import aware_time, session_date
 from china_stock_sim.market.quality import normalize_code
 
@@ -42,12 +52,36 @@ class TradingMixin:
         return self._mutate(account_id, operation_id, {'action': 'activate', **payload},
                             expected_revision, target, apply)
 
+    def recover_freeze_confirmation(self, account_id, target_session):
+        """Explicit financial recovery. A read-only status query never signs a receipt."""
+        pending = self._read(account_id, lambda tx: tx.state.get('pending_freeze'), allow_pending=True)
+        if not pending:
+            return {'state': 'SKIPPED', 'reason': 'NO_UNCONFIRMED_FREEZE'}
+        if pending['target_session'] != target_session:
+            return pending_error(pending).as_dict()
+        try:
+            with ledger_lock(self.root), closing(sqlite3.connect(self.settings.database, timeout=0)) as db:
+                current = self._read(account_id, lambda tx: tx.state.get('pending_freeze'), allow_pending=True)
+                if current is None:
+                    return {'state': 'ALREADY_APPLIED'}
+                if current != pending:
+                    raise pending_error(current)
+                proof = confirm(db, self.settings, pending, self._now)
+                return {'state': 'APPLIED', 'plan_id': pending['plan_id'], 'confirmed_at': proof['observed_at']}
+        except LedgerError as exc:
+            return exc.as_dict()
+        except (OSError, sqlite3.Error) as exc:
+            return sqlite_write_error(exc, 'CONFIRM')
+
     def freeze_plan(self, account_id, payload, *, operation_id, expected_revision):
         payload = self._payload(payload)
         target = payload.get('target_session')
         # This check also protects an idempotent operation replay, which returns
         # before the transaction callback. Recheck inside the transaction below.
         try:
+            confirmation = self.recover_freeze_confirmation(account_id, target)
+            if confirmation['state'] not in {'SKIPPED', 'APPLIED', 'ALREADY_APPLIED'}:
+                return confirmation
             decision = verify_plan_decision(self.root, payload, market=self.market, projection='freeze')
             self._read(account_id, lambda tx: self._verify_registered_decision_tx(tx, payload, decision))
         except LedgerError as exc:
@@ -64,6 +98,9 @@ class TradingMixin:
                 if existing[0]['plan_hash'] == plan_hash:
                     return {'state': 'ALREADY_APPLIED', 'plan_id': existing[0]['plan_id']}
                 raise LedgerError('CONFLICT', '目标交易日已有冻结计划，不可改写')
+            no_plan = tx.get('job_runs', f'no-plan:{target}')
+            if no_plan and no_plan.get('status') == 'MISSED_CUTOFF':
+                raise LedgerError('CONFLICT', '本户目标日已登记最终截止缺单')
             self._session(target)
             self._before_cutoff(target)
             if not tx.state.get('simulation_start_session') or target < tx.state['simulation_start_session']:
@@ -116,6 +153,14 @@ class TradingMixin:
             if canonical(rules) != canonical(self.settings.raw['execution']):
                 raise LedgerError('INVALID_INPUT', '冻结执行规则与当前配置不一致')
             ruleset = bind_policy_bundle(self, payload, target, payload['input_cutoff'], fees, rules)
+            if tx.account['strategy_id'] == 'S4':
+                from china_stock_sim.common.execution_controls import execution_blocks
+                from china_stock_sim.ledger.strategy_four_admission import verify_freeze
+
+                verify_freeze(self, account, payload, ruleset)
+                if execution_blocks(self.root / 'configs/execution_rules.toml', ruleset, intents,
+                                    target, now=self._now()):
+                    raise LedgerError('WAITING_VALIDATION', '执行规则尚有未解决维护事项')
             security_facts = capture_security_facts(self, codes, payload['input_cutoff'])
             event_facts = {code: {'method': 'events',
                 'kwargs': {'code': code, 'knowledge_cutoff': payload['input_cutoff']},
@@ -186,11 +231,15 @@ class TradingMixin:
                     done = task.get('completed_quantities', {}).get(key, 0)
                     if not goal or order['quantity'] + pending + done > goal['quantity']:
                         raise LedgerError('INVALID_INPUT', '子计划超出父任务剩余调仓目标')
+            authorized_at = self._now().isoformat()
+            if aware_time(authorized_at) < aware_time(tx.now):
+                raise LedgerError('INTEGRITY_ERROR', '事务内系统时钟回退，停止冻结')
             plan = {**payload, 'plan_id': plan_id, 'account_id': account_id,
+                    'freeze_protocol': PROTOCOL, 'freeze_operation_id': operation_id,
                     'provenance_mode': payload.get('provenance_mode', 'MANUAL'),
                     'decision_ref': payload.get('decision_ref'),
                     'strategy_id': tx.account['strategy_id'], 'plan_hash': plan_hash,
-                    'frozen_at': tx.now, 'market_as_of': as_of, 'target_session': target,
+                    'frozen_at': authorized_at, 'market_as_of': as_of, 'target_session': target,
                     'account_revision_at_freeze': tx.state['account_revision'],
                     'buy_budget_fen': total, 'order_ids': [o['order_id'] for o in orders],
                     'status': 'FROZEN' if orders else 'EMPTY', 'fee_policy': fees,
@@ -202,7 +251,12 @@ class TradingMixin:
                     'original_resources': capture_original_resources(tx, snapshot, orders, reservations)}
             plan['document'] = document(self.root, 'frozen', plan)
             from china_stock_sim.ledger.plan_storage import plan_header
-            tx.append('plans', plan_id, plan_header(plan))
+            self._before_cutoff(target)
+            header = plan_header(plan)
+            tx.append('plans', plan_id, header)
+            tx.state['pending_freeze'] = {'account_id': account_id, 'target_session': target,
+                                          'plan_id': plan_id, 'operation_id': operation_id,
+                                          'header_hash': header['header_hash']}
             self._freeze_registered_decision_tx(tx, registered_decision, plan)
             for order, reserve in zip(orders, reservations):
                 tx.append('orders', order['order_id'], order)
@@ -211,9 +265,9 @@ class TradingMixin:
                 task['child_plan_ids'] = [*task.get('child_plan_ids', []), plan_id]
                 tx.save('rebalance_tasks', task_id, task)
             return {'plan_id': plan_id, 'plan_hash': plan_hash, 'buy_budget_fen': total,
-                    'frozen_at': tx.now, 'order_ids': plan['order_ids']}
+                    'frozen_at': authorized_at, 'order_ids': plan['order_ids']}
         return self._mutate(account_id, operation_id, {'action': 'freeze_plan', **payload},
-                            expected_revision, target, apply)
+                            expected_revision, target, apply, freeze_target=target)
 
     def record_no_plan(self, account_id, payload, *, operation_id, expected_revision):
         payload = self._payload(payload)
@@ -224,9 +278,33 @@ class TradingMixin:
             if tx.list('plans', target_session=target):
                 raise LedgerError('CONFLICT', '已有冻结计划不能标记为无计划')
             reason = identifier(payload['reason'], '无计划原因')
+            if reason == 'MODEL_FAILED':
+                grant = tx.get('job_runs', 'llm-retry:'+target)
+                if grant:
+                    from china_stock_sim.ledger.model_retry import verify_authorization
+                    verify_authorization(self.root, grant)
+                    decision = tx.get('strategy_decisions', grant['decision_id'])
+                    if (not decision or decision['state'] != 'MODEL_FAILED'
+                            or decision.get('retry_authorization_document') != grant['authorization_document']
+                            or payload.get('retry_authorization_document') != grant['authorization_document']):
+                        raise LedgerError('CONFLICT', '不得以已被授权续办的原失败覆盖当前决策')
+            final = reason == 'MISSED_CUTOFF'
+            deadline = datetime.combine(datetime.fromisoformat(target).date(), time(9), SHANGHAI)
+            if final and self._now() < deadline:
+                raise LedgerError('INVALID_INPUT', '尚未到目标日09:00，不能登记截止缺单')
+            record_key = f'no-plan:{target}'
+            existing = tx.get('job_runs', record_key)
+            if existing and existing.get('status') == reason:
+                return {'state': 'ALREADY_APPLIED', 'target_session': target, 'plan_status': reason}
+            if existing and existing.get('status') == 'MISSED_CUTOFF':
+                raise LedgerError('CONFLICT', '已登记的截止缺单不能由其他原因覆盖')
             record = {**payload, 'kind': 'NO_PLAN', 'target_session': target,
                       'status': reason, 'effective_date': target, 'processed_at': tx.now}
-            tx.save('job_runs', f'no-plan:{target}', record)
+            if final:
+                record['deadline'] = deadline.isoformat()
+                if existing:
+                    record['prior_no_plan'] = {key: existing.get(key) for key in ('reason', 'status', 'processed_at')}
+            tx.save('job_runs', record_key, record)
             return {'target_session': target, 'plan_status': reason}
         return self._mutate(account_id, operation_id, {'action': 'no_plan', **payload},
                             expected_revision, target, apply, financial=False)

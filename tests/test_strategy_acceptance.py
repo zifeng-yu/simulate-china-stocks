@@ -88,6 +88,13 @@ def strategy_world(execution_book):
     return book, app, model
 
 
+def use_legacy_two_attempt_policy(book):
+    receipt = call(book, 'schedule_account_policy', {
+        'effective_session': FIRST, 'reason': '隔离历史双次策略',
+        'strategy_parameters': {'max_attempts_per_target_session': 2}})
+    assert receipt['state'] == 'APPLIED', receipt
+
+
 def frozen(book, account, target=FIRST):
     plan = book.get_plan(account, target_session=target)
     assert plan is not None and plan['provenance_mode'] == 'STRATEGY'
@@ -155,13 +162,21 @@ def test_three_strategies_public_prepare_plan_publish_settle_close_and_html(stra
 def test_month_end_uses_next_pool_and_never_requests_future_prices(strategy_world):
     book, make_app, _ = strategy_world
     advance(book, FIRST)
-    set_pool(book, FIRST, '2026-11-02', [CODES[1]])
     opened = book.create_account({'account_id': 'NEXT', 'strategy_id': 'S1',
         'initial_cash_fen': 123_456, 'strategy_parameters': {'target_count': 1}}, operation_id='next-account')
     assert opened['state'] == 'APPLIED'
     assert call(book, 'activate_simulation', {'target_session': '2026-11-02'}, account='NEXT')['state'] == 'APPLIED'
+    waiting = make_app().plan('NEXT', '2026-11-02')
+    assert waiting['state'] == 'WAITING_INPUT'
+    assert waiting['reasons'][0]['kind'] == 'SUCCESSOR_POOL_NOT_VISIBLE'
+    assert not book.get_plan('NEXT', target_session='2026-11-02')
+    set_pool(book, FIRST, '2026-11-02', [CODES[1]], at='20:01:00')
+    assert make_app().plan('NEXT', '2026-11-02')['state'] == 'WAITING_INPUT'
+    advance(book, FIRST, '20:02:00')
     inspected = make_app().inspect('NEXT', '2026-11-02', include_input=True)
     assert inspected['state'] == 'READY', inspected
+    assert inspected['input_coverage']['pool_member_count'] == 1
+    assert inspected['input_coverage']['rankable_count'] == 1
     bundle = inspected['input_bundle']
     assert bundle['context']['market_as_of'] == FIRST
     assert {code for code, item in bundle['context']['securities'].items() if item['in_pool']} == {CODES[1]}
@@ -193,6 +208,7 @@ def test_custom_history_requirement_is_retained_on_each_public_input_assembly(st
 
 def test_two_invalid_model_responses_are_terminal_and_other_account_can_publish(strategy_world):
     book, make_app, _ = strategy_world
+    use_legacy_two_attempt_policy(book)
     model = ControlledModel([ModelResult('{}', 'isolated-model', 'stop')] * 2)
     app = make_app(client=model)
     app.publish('LLM', FIRST)
@@ -204,6 +220,12 @@ def test_two_invalid_model_responses_are_terminal_and_other_account_can_publish(
     assert len(model.calls) == 2
     app.publish('S1', FIRST)
     assert frozen(book, 'S1')['orders']
+    assert book.no_plan_status('LLM', FIRST)['reason'] == 'MODEL_FAILED'
+    advance(book, FIRST, '09:00:00')
+    assert app.recover('LLM', FIRST)['state'] == 'MODEL_FAILED'
+    no_plan = book.no_plan_status('LLM', FIRST)
+    assert no_plan['reason'] == 'MISSED_CUTOFF' and no_plan['prior_no_plan']['status'] == 'MODEL_FAILED'
+    assert len(model.calls) == 2
 
 
 def test_received_response_survives_admission_failure_without_requestion(strategy_world, monkeypatch):
@@ -404,3 +426,89 @@ def test_dynamic_account_and_real_model_decision_backup_preserve_full_audit_chai
         assert recovered.get_strategy_decision(account, target_session=FIRST) == row
         assert recovered.get_plan(account, target_session=FIRST)['decision_ref'] == row['decision_ref']
     assert len(model.calls) == 1
+
+
+def test_hold_without_reason_retries_with_original_answer_and_field_error(strategy_world):
+    from china_stock_sim.ledger.decision_evidence import read_business_document
+
+    book, make_app, _ = strategy_world
+    text = json.dumps({'target_session': FIRST, 'ordered_intents': [], 'no_order_reason': None})
+    model = ControlledModel([ModelResult(text, 'isolated-model', 'stop'), response(intents=[])])
+    app = make_app(client=model)
+    outcome = app.publish('LLM', FIRST)
+    assert outcome['state'] == 'FROZEN'
+    assert len(model.calls) == 2
+    first, second = [call['messages'] for call in model.calls]
+    assert second[:2] == first
+    assert second[-2].content == text
+    assert {'path': 'no_order_reason', 'code': 'NO_ORDER_REASON_REQUIRED'} in json.loads(second[-1].content)['errors']
+    attempts = book.planning_recovery('LLM', FIRST)['model_attempts']
+    assert [attempt['status'] for attempt in attempts] == ['INVALID', 'SUCCEEDED']
+    diagnostic, _ = read_business_document(book.root, attempts[0]['validation_error_document'])
+    assert diagnostic['attempt_id'] == attempts[0]['attempt_id']
+    plan = frozen(book, 'LLM')
+    assert not plan['orders']
+    assert app.recover('LLM', FIRST)['state'] == 'FROZEN' and len(model.calls) == 2
+
+
+def test_settlement_failure_identity_requires_complete_financial_scope(strategy_world, monkeypatch):
+    from china_stock_sim.application.workflow import WorkflowApplication
+
+    book, make_app, _ = strategy_world
+    workflow = WorkflowApplication(book.settings, market=book.market, ledger=book, clock=book._now, test_mode=True)
+    workflow._remaining = lambda: 60
+    before = workflow._failure_fingerprint('S1', FIRST, 'settle')
+    assert before and workflow._failure_fingerprint('S1', FIRST, 'settle') == before
+    with monkeypatch.context() as active:
+        active.setitem(workflow.settings.raw['execution'], 'standalone_failure_identity_fixture', True)
+        assert workflow._failure_fingerprint('S1', FIRST, 'settle') != before
+    assert make_app().publish('S1', FIRST)['state'] == 'FROZEN'
+    assert workflow._failure_fingerprint('S1', FIRST, 'settle') is None
+
+
+def test_pre_send_delay_counts_against_original_shared_model_deadline(strategy_world, monkeypatch):
+    from datetime import timedelta
+    book, make_app, model = strategy_world
+    use_legacy_two_attempt_policy(book)
+    original = book.claim_model_attempt
+    def claim(*args, **kwargs):
+        receipt = original(*args, **kwargs)
+        book.test_now[0] += timedelta(seconds=121)
+        return receipt
+    monkeypatch.setattr(book, 'claim_model_attempt', claim)
+    assert make_app().publish('LLM', FIRST)['state'] == 'MODEL_FAILED'
+    attempts = book.planning_recovery('LLM', FIRST)['model_attempts']
+    assert [row['status'] for row in attempts] == ['TIMEOUT'] and not model.calls
+    assert book.get_plan('LLM', target_session=FIRST) is None
+
+
+@pytest.mark.parametrize('correction', ['', '根据本次输入，缺少足够把握，保持现有仓位。'])
+def test_no_trade_correction_persists_only_model_authored_reason_and_never_reopens(strategy_world, correction):
+    from china_stock_sim.ledger.decision_evidence import read_business_document
+
+    book, make_app, _ = strategy_world
+    use_legacy_two_attempt_policy(book)
+    def output(reason):
+        raw = json.dumps({'target_session': FIRST, 'ordered_intents': [], 'no_order_reason': reason},
+                         ensure_ascii=False)
+        return ModelResult(raw, 'isolated-model', 'stop')
+    model = ControlledModel([output(None), output(correction)])
+    result = make_app(client=model).publish('LLM', FIRST)
+    rows = book.report_snapshot('LLM', FIRST)['model_attempts']
+    assert len(rows) == len(model.calls) == 2 and rows[0]['input_hash'] == rows[1]['input_hash']
+    first, second = (call['messages'] for call in model.calls)
+    assert second[:2] == first and second[2].content == model.responses[0].text
+    feedback = json.loads(second[3].content)
+    assert any(e == {'path':'no_order_reason','code':'NO_ORDER_REASON_REQUIRED'} for e in feedback['errors'])
+    assert 'JSON 根对象' in feedback['field_instruction']
+    for row, reply in zip(rows,model.responses,strict=True):
+        prior, _ = read_business_document(book.root, row['response_document'])
+        assert prior['text'] == reply.text
+    if correction:
+        assert result['state'] == 'FROZEN', result
+        assert book.get_plan('LLM',target_session=FIRST)['no_order_reason'] == correction
+    else:
+        assert result['state'] == 'MODEL_FAILED'
+        assert book.get_plan('LLM', target_session=FIRST) is None
+    assert make_app(client=model).publish('LLM', FIRST)['state'] in {'MODEL_FAILED','FROZEN'}
+    assert len(model.calls) == 2

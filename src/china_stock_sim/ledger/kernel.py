@@ -11,7 +11,7 @@ from dataclasses import asdict, fields, is_dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 from china_stock_sim.config import local_path
@@ -51,6 +51,13 @@ class LedgerError(ValueError):
 
     def as_dict(self):
         return {'state': self.state, 'reason': self.reason, **self.details}
+
+
+class EvidenceChanged(LedgerError):
+    """The file identity changed between two observations in this verification."""
+    def __init__(self, path):
+        super().__init__('INTEGRITY_ERROR', 'EVIDENCE_CHANGED_DURING_READ',
+                         dependency_id=hashlib.sha256(str(path).encode()).hexdigest())
 
 
 def _json_value(value):
@@ -181,7 +188,7 @@ def ledger_lock(root):
 
 
 class Transaction:
-    def __init__(self, db, account_id, now, operation_id=None):
+    def __init__(self, db, account_id, now, operation_id=None, *, allow_pending=False):
         self.db, self.account_id, self.now = db, account_id, now
         self.operation_id = operation_id
         row = db.execute('SELECT * FROM accounts WHERE account_id=?', (account_id,)).fetchone()
@@ -192,6 +199,9 @@ class Transaction:
         if state is None:
             raise LedgerError('INTEGRITY_ERROR', '缺少账户运行状态')
         self.state = json.loads(state['data'])
+        if self.state.get('pending_freeze') and not allow_pending:
+            from china_stock_sim.ledger.freeze_witness import pending_error
+            raise pending_error(self.state['pending_freeze'])
 
     def _table(self, table):
         if table not in TABLES and table != 'cash_entries':
@@ -212,7 +222,28 @@ class Transaction:
             result['id'] = result['entry_id']
             return result
         data = json.loads(row['data'])
+        if table == 'plans':
+            self._verify_freeze(row['id'], data.get('header_hash'), data.get('freeze_operation_id'),
+                                data.get('freeze_protocol'))
         return {**data, 'id': row['id'], 'account_id': row['account_id']}
+
+    def _verify_freeze(self, plan_id, header_hash, operation, protocol):
+        from china_stock_sim.ledger.freeze_witness import require_receipt
+        if protocol is None:
+            require_receipt(self.db, self.account_id, plan_id, header_hash, operation, protocol)
+        else:
+            pending = self.state.get('pending_freeze')
+            if pending and self.operation_id == operation == pending['operation_id']:
+                return  # The original writer is verifying its own uncommitted decision.
+            if header_hash is None:
+                # Historical full-row representation may also contain a verified new plan.
+                from china_stock_sim.ledger.plan_storage import plan_header
+                row = self.db.execute("SELECT data FROM plans WHERE account_id=? AND id=? "
+                                      "AND length(CAST(data AS BLOB))<=16777216", (self.account_id, plan_id)).fetchone()
+                if not row:
+                    raise LedgerError('INTEGRITY_ERROR', '完整计划超过受支持的核验范围')
+                header_hash = plan_header(json.loads(row[0]))['header_hash']
+            require_receipt(self.db, self.account_id, plan_id, header_hash, operation, protocol)
 
     def list(self, table, **filters):
         table = self._table(table)
@@ -239,6 +270,11 @@ class Transaction:
 
     def _where(self, table, *, equals=None, in_values=None, ranges=None):
         clauses, parameters = ['account_id=?'], [self.account_id]
+        # Use the existing WHERE 1 partial indexes for targeted session reads.
+        # Keep broad historical scans and explicit ordering unchanged.
+        session_key = {'daily_nav': 'session', 'plans': 'target_session'}.get(table)
+        if session_key and (session_key in (equals or {}) or session_key in (in_values or {})):
+            clauses.append('1')
         for field, value in (equals or {}).items():
             expression = self._field(table, field)
             clauses.append(f'{expression} IS ?')
@@ -266,6 +302,10 @@ class Transaction:
         if not fields or not isinstance(fields, (tuple, list)):
             raise LedgerError('INVALID_INPUT', '查询投影须为字段列表')
         selected = ','.join(f'{self._field(table, field)} AS "{field}"' for field in fields)
+        if table == 'plans':
+            selected += (",id AS _plan_id,json_extract(data,'$.header_hash') AS _plan_header,"
+                         "json_extract(data,'$.freeze_operation_id') AS _freeze_op,"
+                         "json_extract(data,'$.freeze_protocol') AS _freeze_protocol")
         where, parameters = self._where(table, equals=equals, in_values=in_values, ranges=ranges)
         ordering = ','.join(self._field(table, f) for f in (order_by or ('rowid',)))
         sql = f'SELECT {selected} FROM {table} WHERE {where} ORDER BY {ordering}'
@@ -275,6 +315,10 @@ class Transaction:
             sql += ' LIMIT ?'
             parameters.append(limit)
         rows = [dict(row) for row in self.db.execute(sql, parameters)]
+        if table == 'plans':
+            for row in rows:
+                self._verify_freeze(row.pop('_plan_id'), row.pop('_plan_header'),
+                                    row.pop('_freeze_op'), row.pop('_freeze_protocol'))
         # SQLite JSON projections return arrays/objects as text. Scalar strings
         # stay strings; only declared JSON-valued financial columns are decoded.
         nested = {'data_evidence', 'snapshot_ids', 'market_snapshot_ids', 'positions',
@@ -355,15 +399,69 @@ class LedgerKernel:
         now = self._clock() if self._clock else datetime.now(timezone.utc)
         return aware_time(now).astimezone(timezone.utc)
 
-    def _read(self, account_id, callback):
+    def _read(self, account_id, callback, *, allow_pending=False):
         with closing(readonly_connection(self.settings.database)) as db:
             db.execute('BEGIN')
             check_schema(db, full=False)
             validate_accounts(db, self.settings)
-            return callback(Transaction(db, account_id, self._now().isoformat()))
+            return callback(Transaction(db, account_id, self._now().isoformat(), allow_pending=allow_pending))
+
+    def _commit_prepared(self, db, account, target, operation):
+        """Keep validated preparation inside its existing transaction during brief reader contention."""
+        from china_stock_sim.runtime.recording import emit_event
+
+        start = monotonic()
+        workflow_deadline = _WRITE_DEADLINE.get()
+        deadline = min(workflow_deadline, start + 8) if workflow_deadline is not None else start
+        cutoff = aware_time(target + 'T09:00:00+08:00')
+        attempts = 0
+
+        def record(state, reason):
+            emit_event('ledger.prepare_commit', account_id=account, target_session=target,
+                       operation_id=operation, state=state, reason=reason, attempt_number=attempts,
+                       elapsed_ms=round((monotonic() - start) * 1000))
+
+        db.execute('PRAGMA busy_timeout=0')
+        while True:
+            attempts += 1
+            self._before_cutoff(target)
+            try:
+                db.commit()
+            except sqlite3.OperationalError as exc:
+                if sqlite_write_error(exc, 'COMMIT')['state'] != 'BUSY':
+                    raise
+                from china_stock_sim.runtime.ledger_lock_observation import observe_prepare_lock
+                from china_stock_sim.runtime.net_time import idle_wait
+
+                left = min(deadline - monotonic(), (cutoff - self._now()).total_seconds())
+                if attempts == 1:
+                    observe_prepare_lock(self.settings, account, target, operation,
+                                         budget_seconds=max(0.0, min(0.35, left)))
+                    left = min(deadline - monotonic(), (cutoff - self._now()).total_seconds())
+                if left <= 0 or not db.in_transaction:
+                    if self._now() >= cutoff:
+                        record('MISSED_CUTOFF', 'PREPARE_COMMIT_CUTOFF')
+                        self._before_cutoff(target)
+                    record('BUSY', 'SQLITE_BUSY_AT_PREPARE_COMMIT')
+                    raise
+                if attempts == 1:
+                    record('WAITING', 'SQLITE_BUSY_AT_PREPARE_COMMIT')
+                with idle_wait():
+                    sleep(min(0.1, left))
+                if self._now() >= cutoff:
+                    record('MISSED_CUTOFF', 'PREPARE_COMMIT_CUTOFF')
+                    self._before_cutoff(target)
+                if monotonic() >= deadline:
+                    record('BUSY', 'SQLITE_BUSY_AT_PREPARE_COMMIT')
+                    raise
+                continue
+            if attempts > 1:
+                record('APPLIED', 'PREPARE_COMMIT_RESUMED')
+            return
 
     def _mutate(self, account_id, operation_id, payload, expected_revision, effective_date,
-                callback, financial=True, report=True):
+                callback, financial=True, report=True, *, freeze_target=None, before_commit_target=None,
+                retry_prepared_commit=False):
         phase = 'BEGIN'
         try:
             reject_credentials({'operation_id': operation_id, 'payload': payload})
@@ -386,15 +484,24 @@ class LedgerKernel:
                 try:
                     check_schema(db, full=False)
                     validate_accounts(db, self.settings)
+                    tx = Transaction(db, account_id, self._now().isoformat(), operation_id)
                     old = db.execute('SELECT * FROM operations WHERE account_id=? AND operation_id=?',
                                      (account_id, operation_id)).fetchone()
                     if old:
                         if old['payload_hash'] != payload_hash:
                             raise LedgerError('CONFLICT', '同一操作ID对应不同业务内容')
                         saved = json.loads(old['result'])
+                        if freeze_target is not None:
+                            prior = tx.get('plans', saved.get('plan_id'))
+                            if prior is None:
+                                raise LedgerError('INTEGRITY_ERROR', '冻结操作未匹配原计划')
+                            from china_stock_sim.ledger.freeze_witness import require_receipt
+                            proof = require_receipt(db, account_id, prior['plan_id'], prior.get('header_hash'),
+                                                    prior.get('freeze_operation_id'), prior.get('freeze_protocol'))
+                            if proof:
+                                saved['confirmed_at'] = proof['observed_at']
                         db.rollback()
                         return {**saved, 'original_state': saved['state'], 'state': 'ALREADY_APPLIED'}
-                    tx = Transaction(db, account_id, self._now().isoformat(), operation_id)
                     revision = tx.state['account_revision']
                     report_revision = tx.state['report_revision']
                     if type(expected_revision) is not int or expected_revision != revision:
@@ -440,7 +547,22 @@ class LedgerKernel:
                                 canonical(result, max_bytes=16 * 1024 * 1024), tx.now))
                     phase = 'COMMIT'
                     db.execute(f'PRAGMA busy_timeout={_busy_milliseconds()}')
-                    db.commit()
+                    if freeze_target is not None:
+                        self._before_cutoff(freeze_target)
+                    if before_commit_target is not None:
+                        self._before_cutoff(before_commit_target)
+                    if retry_prepared_commit:
+                        self._commit_prepared(db, account_id, before_commit_target, operation_id)
+                    else:
+                        db.commit()
+                    if freeze_target is not None:
+                        from china_stock_sim.ledger.freeze_witness import confirm
+                        try:
+                            proof = confirm(db, self.settings, tx.state['pending_freeze'], self._now)
+                        except (OSError, sqlite3.Error) as exc:
+                            from china_stock_sim.ledger.freeze_witness import pending_error
+                            raise pending_error(tx.state['pending_freeze']) from exc
+                        result = {**result, 'confirmed_at': proof['observed_at']}
                     return result
                 except Exception as exc:
                     db.rollback()

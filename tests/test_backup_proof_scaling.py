@@ -465,3 +465,103 @@ def test_cleanup_rechecks_archive_absence_immediately_before_deletion(tmp_path, 
     assert calls == 2
     assert cache._receipt_path(tmp_path, old_id).exists()
     assert (segments._directory(tmp_path, old_id) / '0.json').exists()
+
+
+@pytest.mark.parametrize('mutation', ['link', 'unlink', 'same_size_rewrite', 'replace', 'chmod', 'symlink'])
+def test_sealed_writer_refreshes_only_identical_physical_evidence(tmp_path, mutation):
+    files = files_at(tmp_path, 3)
+    path = tmp_path / files[1]['path']
+    alias = tmp_path / 'alias'
+    if mutation == 'unlink':
+        os.link(path, alias)
+        files[1]['file_identity'] = identity(path)['stamp']
+    key, _, _ = remember(tmp_path, files)
+    old_stat = path.stat()
+    if mutation == 'link':
+        os.link(path, alias)
+    elif mutation == 'unlink':
+        alias.unlink()
+    elif mutation == 'same_size_rewrite':
+        path.write_bytes(b'EVIDENCE')
+        os.utime(path, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    elif mutation == 'replace':
+        alias.write_bytes(path.read_bytes())
+        alias.replace(path)
+    elif mutation == 'chmod':
+        path.chmod(0o400)
+    else:
+        path.rename(alias)
+        path.symlink_to(alias)
+    with cache.verification_scope(tmp_path, persist=True) as metrics:
+        ready, _ = cache.check_sealed_proof(tmp_path, key, 'manual-isolated', expired=lambda: False)
+        assert ready is (mutation in ('link', 'unlink'))
+        assert cache.cached_validation(tmp_path, segments.KIND, key) is ready
+        if ready:
+            assert metrics['backup_recheck_bytes'] == old_stat.st_size
+
+
+def test_paused_physical_recheck_persists_and_checks_all_members_at_finish(tmp_path):
+    files = files_at(tmp_path, 300)
+    key, _, _ = remember(tmp_path, files)
+    for i in (7, 260, 299):
+        os.link(tmp_path/files[i]['path'], tmp_path/f'alias-{i}')
+    observed = []
+    with cache.verification_scope(tmp_path, persist=True) as metrics:
+        for _ in range(5):
+            cache._VALIDATIONS.clear()
+            checked, _ = cache.check_sealed_proof(tmp_path, key, 'manual-isolated', expired=lambda: True)
+            if checked is True:
+                break
+            observed.append(checked['units_completed'])
+        assert checked is True and observed == sorted(set(observed))
+        assert metrics['backup_recheck_bytes'] == 3 * len(b'evidence')
+        assert cache.cached_validation(tmp_path, segments.KIND, key)
+        os.link(tmp_path/files[10]['path'], tmp_path/'next')
+        os.link(tmp_path/files[280]['path'], tmp_path/'last')
+        assert isinstance(cache.check_sealed_proof(tmp_path, key, 'manual-isolated', expired=lambda: True)[0], dict)
+        (tmp_path/files[0]['path']).write_bytes(b'TAMPERED')
+        assert cache.check_sealed_proof(tmp_path, key, 'manual-isolated', expired=lambda: False)[0] is False
+
+
+def test_failed_sealed_root_publish_never_returns_ready(tmp_path, monkeypatch):
+    files = files_at(tmp_path, 3)
+    key, _, _ = remember(tmp_path, files)
+    os.link(tmp_path/files[0]['path'], tmp_path/'alias')
+    with cache.verification_scope(tmp_path, persist=True):
+        monkeypatch.setattr(cache, '_save_receipt', lambda *a, **kw: False)
+        assert cache.check_sealed_proof(tmp_path, key, 'manual-isolated', expired=lambda: False)[0] is False
+        assert not cache.cached_validation(tmp_path, segments.KIND, key)
+
+
+def test_large_copy_receipt_requires_exact_archive_alias_and_sha(tmp_path):
+    from china_stock_sim.ledger import maintenance
+    rel = 'data/plans/object'
+    source = tmp_path/rel
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b'x' * 1024 * 1024)
+    checksum = hashlib.sha256(source.read_bytes()).hexdigest()
+    item = {'path': rel, 'sha256': checksum}
+    folder = tmp_path/'data/backups/ledger/manual-isolated/evidence'
+    with cache.verification_scope(tmp_path, persist=True) as metrics:
+        maintenance._copy_evidence(tmp_path, folder, item)
+        path = folder/rel
+        key, _, _ = remember(tmp_path, [{'path':str(path.relative_to(tmp_path)), 'sha256':checksum,
+                                         'file_identity':identity(path)['stamp']}])
+        maintenance._copy_evidence(tmp_path, tmp_path/'data/backups/ledger/other/evidence', item)
+        assert cache.check_sealed_proof(tmp_path, key, 'manual-isolated', expired=lambda: False)[0] is True
+        assert metrics['backup_recheck_copy_receipts'] == 1
+        assert not metrics.get('backup_recheck_bytes')
+        stamp = source.stat()
+        source.write_bytes(b'y' * stamp.st_size)
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert cache.check_sealed_proof(tmp_path, key, 'manual-isolated', expired=lambda: False)[0] is False
+
+
+def test_read_only_request_never_repairs_existing_sealed_proof(tmp_path):
+    files = files_at(tmp_path, 2)
+    key, _, _ = remember(tmp_path, files)
+    os.link(tmp_path/files[0]['path'], tmp_path/'alias')
+    before = disk_snapshot(tmp_path)
+    with cache.verification_scope(tmp_path, persist=False):
+        assert cache.check_sealed_proof(tmp_path, key, 'manual-isolated', expired=lambda: False)[0] is False
+    assert disk_snapshot(tmp_path) == before

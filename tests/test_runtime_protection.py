@@ -8,7 +8,7 @@ import pytest
 from test_runtime_recording import events, runtime_root
 
 from china_stock_sim.common import audit_archive
-from china_stock_sim.runtime import protection, recording
+from china_stock_sim.runtime import protection, recording, retention
 
 assert runtime_root
 
@@ -45,6 +45,14 @@ def test_complete_inventory_includes_sealed_docs_and_original_evidence_and_reuse
     assert second['state'] == 'READY' and second['bytes_scanned'] == 0
     assert second['manifest_hash'] == first['manifest_hash']
     assert original in json.loads((tmp_path / protection.CACHE).read_bytes())['body']['sources']
+
+
+def test_protection_and_maintenance_have_independent_nonblocking_locks(tmp_path):
+    with retention._lock(tmp_path):
+        assert protection.protection_inventory(tmp_path)['state'] == 'READY'
+        with retention._lock(tmp_path, protection=True):
+            assert protection.protection_inventory(tmp_path)['reason'] == 'PROTECTION_LOCKED'
+    assert protection.protection_inventory(tmp_path)['state'] == 'READY'
 
 
 def test_new_sealed_receipt_invalidates_complete_manifest(tmp_path):
@@ -189,6 +197,8 @@ def test_protection_failure_records_safe_stack_only_with_active_runtime_context(
     put(runtime_root, 'logs/bad-receipt.json', '{PRIVATE_UNSAFE_CONTENT')
     result = protection.protection_inventory(runtime_root)
     assert result['state'] == 'WAITING' and not (runtime_root / 'logs/runtime').exists()
+    # An unchanged malformed source is quarantined; change its identity for a fresh witnessed failure.
+    put(runtime_root, 'logs/bad-receipt.json', '{ANOTHER_INVALID_DOCUMENT')
     observed = recording.run_observed(runtime_root, 'homepage', lambda: (
         protection.protection_inventory(runtime_root), 2))
     assert observed[0]['state'] == 'WAITING'
@@ -202,8 +212,9 @@ def test_explicit_node_budget_completes_large_json_and_default_reuses_it(tmp_pat
     source = put(tmp_path, 'logs/large.json', '[' + ','.join(['0'] * 1_000_000) + ']')
     before = source.read_bytes()
     failed = protection.protection_inventory(tmp_path)
-    assert failed == {'state': 'WAITING', 'reason': 'PROTECTION_JSON_TOO_COMPLEX',
-                      'source': 'logs/large.json', 'reference_inventory_complete': False}
+    assert failed['state'] == 'WAITING' and failed['reason'] == 'PROTECTION_SCAN_PENDING'
+    assert failed['source'] == 'logs/large.json' and not failed['reference_inventory_complete']
+    assert failed['nodes_checked'] == 1_000_000 and failed['cursor_bytes'] > 0
     complete = protection.protection_inventory(tmp_path, max_json_nodes=2_000_000)
     assert complete['state'] == 'READY'
     cache = json.loads((tmp_path / protection.CACHE).read_bytes())['body']
@@ -295,3 +306,74 @@ def test_failed_refresh_clears_previous_complete_manifest_marker(tmp_path):
     cache = json.loads((tmp_path / protection.CACHE).read_bytes())['body']
     assert 'manifest_hash' not in cache
     assert 'logs/a.json' in cache['sources'] and 'logs/b.json' not in cache['sources']
+
+
+def test_segmented_json_restarts_after_mutation_and_retains_every_reference(tmp_path, monkeypatch):
+    from china_stock_sim.runtime import protection_json
+    monkeypatch.setattr(protection_json, 'WINDOW', 48 * 1024)
+    put(tmp_path, LOG_A, 'one')
+    put(tmp_path, LOG_B, 'two')
+    source = put(tmp_path, 'logs/wide.json', json.dumps(['a'*99] * 11000 + [LOG_A]))
+    assert protection.protection_inventory(tmp_path)['reason'] == 'PROTECTION_SCAN_PENDING'
+    source.write_text(json.dumps(['b'*99] * 11000 + [LOG_B]).replace('/',r'\u002f'))
+    previous = 0
+    for _ in range(50):
+        result = protection.protection_inventory(tmp_path)
+        if result['state'] == 'READY':
+            break
+        assert result['cursor_bytes'] > previous
+        previous = result['cursor_bytes']
+        assert not result['reference_inventory_complete']
+    assert [r['path'] for r in result['protected_references']] == [LOG_B]
+    assert protection.protection_inventory(tmp_path)['bytes_scanned'] == 0
+
+
+def test_token_larger_than_configured_slice_reports_required_room_and_resumes(tmp_path):
+    put(tmp_path, 'logs/source.json', json.dumps(['x' * (1024 * 1024)]))
+    for _ in range(4):
+        small = protection.protection_inventory(tmp_path, max_scan_bytes=128 * 1024)
+    assert small['reason'] == 'PROTECTION_TOKEN_SLICE_TOO_SMALL'
+    assert small['required_bytes'] > small['configured_bytes']
+    assert not small['reference_inventory_complete']
+    for _ in range(8):
+        larger = protection.protection_inventory(tmp_path)
+        if larger['state'] == 'READY':
+            break
+    assert larger['state'] == 'READY'
+
+
+def test_invalid_source_quarantine_allows_independent_files_and_rechecks_changes(tmp_path, monkeypatch):
+    bad = put(tmp_path, 'logs/a.json', '{bad')
+    put(tmp_path, 'logs/z.json', '{}')
+    first = protection.protection_inventory(tmp_path)
+    assert not first['reference_inventory_complete']
+    assert 'logs/z.json' in json.loads((tmp_path/protection.CACHE).read_bytes())['body']['sources']
+    assert protection.protection_inventory(tmp_path)['skipped_unchanged']
+    bad.write_text('{}')
+    assert protection.protection_inventory(tmp_path)['state'] == 'READY'
+
+
+def test_service_indexes_keep_actual_boundaries_and_maintenance_separate(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    from china_stock_sim.runtime import service_receipts as index
+    at = '2026-12-02T14:00:00+08:00'
+    end = '2026-12-02T14:02:00+08:00'
+    roles = ('workflow', 'homepage', 'upload')
+    for role in roles:
+        start = dict(task=role, invocation_id='a'*32, event='START', recorded_at=at, pid=10, process_birth='known')
+        index.boundary(tmp_path, start)
+        index.boundary(tmp_path, {**start,'event':'END','recorded_at':end,'exit_code':2,
+                                  'result_state':'PARTIAL','result':{'reason':'WAITING_DATA'}})
+        index.boundary(tmp_path, {**start,'invocation_id':'b'*32,'recorded_at':end})
+    monkeypatch.setattr(index, 'probe_process', lambda pid: {'state':'ALIVE','birth':'known'})
+    for _ in range(2):
+        index.maintenance(tmp_path,'retention',{'state':'WAITING','reason':'PROTECTION_JSON_INVALID',
+            'source_id':'a'*64,'reference_inventory_complete':False,'source':'PRIVATE','nodes_checked':12},end)
+    index.maintenance(tmp_path,'archive',{'state':'COMPLETE','changed':True},at)
+    v = index.recent(tmp_path,datetime.fromisoformat(end))
+    for role in roles:
+        assert v[role]['current']['id']=='b'*32
+        assert v[role]['previous']['id']=='a'*32 and v[role]['previous']['exit_code']==2
+    assert v['retention']['last']['repeats']==2 and v['archive']['last_success_at']==at
+    assert 'PRIVATE' not in json.dumps(v)

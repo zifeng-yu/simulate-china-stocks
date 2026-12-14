@@ -52,26 +52,96 @@ def reason_of(order):
     return order.get('reason_code') or order.get('reason')
 
 
-def planning_notice(account, audit, session, orders):
+def target_label(audit, view, planning):
+    target = (planning or {}).get('target')
+    if not target:
+        return '目标待确认'
+    plans = [p for p in audit.get('plans', []) if p.get('target_session') == target]
+    missing = [r for r in audit.get('no_plan_records', []) if r.get('target_session') == target]
+    terminal = any('MISSED_CUTOFF' in (r.get('reason'), r.get('status')) for r in missing)
+    if plans and terminal:
+        return '冻结与最终缺单冲突，待核'
+    if plans:
+        if any(p.get('audit_state') not in {None, 'MANUAL', 'COMPLETE'} for p in plans):
+            return '账本已登记计划，原件证明待核'
+        if any(p.get('status') == 'EMPTY' for p in plans):
+            return '已冻结合法空计划'
+        orders = [r for r in view.get('plan_orders', []) if r.get('target_session') == target]
+        if not orders:
+            return '已冻结，委托明细待核'
+        if any(r.get('status') in {'WAITING_DATA', 'PENDING'} for r in orders):
+            return '计划已冻结，仍有待执行委托'
+        return '计划已冻结，执行结果已记录'
+    if terminal:
+        return '已登记截止缺单'
+    from china_stock_sim.common.model_status import model_label
+
+    model = model_label(planning.get('model_planning'))
+    if model:
+        return model
+    if missing:
+        return status_label(missing[-1].get('reason') or missing[-1].get('status')) if any(
+            missing[-1].get(k) for k in ('reason','status')) else '未生成计划，原因待核'
+    if not isinstance(audit.get('plans'), list) or not isinstance(audit.get('no_plan_records'), list):
+        return '计划或缺单记录待核'
+    return {'MODEL_FAILED':'模型规划失败，尚未冻结', 'WAITING_SOURCE':'等待新公告或日期窗口',
+            'RETRY_PENDING':'等待来源复核或下次重试', 'PENDING':'等待规划', 'WAITING_EVIDENCE':'资料待核', 'MISSED_PENDING':'已过截止，缺单登记待核',
+            'MISSED_CUTOFF':'已过截止，缺单登记待核'}.get(planning.get('state'), '规划状态待核')
+
+
+def planning_notice(account, audit, session, orders, planning=None):
     plans = [p for p in audit.get('plans', []) if p.get('target_session') == session]
     missing = [p for p in audit.get('no_plan_records', []) if p.get('target_session') == session]
+    terminal = [r for r in missing if r.get('reason') == 'MISSED_CUTOFF' or r.get('status') == 'MISSED_CUTOFF']
+    if plans and terminal:
+        return f'<div class="notice">{text(session)} · 冻结与缺单记录冲突，待核</div>'
     if plans:
+        if any(p.get('audit_state') not in {None, 'MANUAL', 'COMPLETE'} for p in plans):
+            return f'<div class="notice">{text(session)} · 账本已登记计划，原件证明待核</div>'
         pending = sum(o.get('status') in {'PENDING', 'WAITING_DATA'} for o in orders)
         if pending:
             label = f'计划已冻结 · {pending}笔订单待执行或待数据'
             detail = '已冻结计划保持原样；模拟成交结果在对应交易日收盘数据就绪后确认。'
         elif orders:
             label, detail = '计划已冻结 · 执行结果已记录', '未成交原因见对应订单；没有成交也可以正常日结。'
-        else:
+        elif plans[-1].get('status') == 'EMPTY':
             label = '计划已冻结 · 本日无买卖订单'
             detail = status_label(plans[-1].get('empty_reason') or 'NO_ORDERS')
+        else:
+            label = '计划已冻结 · 订单明细待核'
+            detail = '该快照暂未列出订单明细。'
         return f'<div class="plan-state"><strong>{text(session)} · {text(label)}</strong><p>{text(detail)}</p></div>'
+    from china_stock_sim.common.model_status import model_label
+
+    if not terminal and planning and planning.get('target') == session:
+        model = model_label(planning.get('model_planning'))
+        if model:
+            return (f'<div class="plan-state" data-plan-cutoff="{text(session)}T09:00:00+08:00" '
+                    f'data-waiting="{str(planning.get("state") in {"RETRY_AUTHORIZED","PREPARED","WAITING_VALIDATION","PROPOSED"}).lower()}">'
+                    f'<strong>{text(session)} · {text(model)}</strong><p data-cutoff-note></p></div>')
     if missing:
-        reason = missing[-1].get('reason')
+        row = terminal[-1] if terminal else missing[-1]
+        reason = row.get('reason') or row.get('status')
         message = ('该交易日09:00前未生成冻结计划，已过截止时间；记录保留，不补造当日交易。'
                    if reason == 'MISSED_CUTOFF' else status_label(reason))
-        return f'<div class="notice"><strong>{text(session)} · 当日未生成计划</strong><br>{text(message)} 正常持仓估值与日结仍可继续。</div>'
-    return f'<div class="plan-state"><strong>{text(session)} · 尚无已冻结计划</strong><p>这里仅展示已保存记录，未生成不等于程序执行失败。</p></div>'
+        earlier = row.get('prior_no_plan') or {}
+        history = (' · 盘前策略回执 ' + status_label(earlier.get('reason') or earlier.get('status'))) if earlier else ''
+        return f'<div class="notice"><strong>{text(session)} · 当日未生成计划</strong><br>{text(message)}{text(history)} 正常持仓估值与日结仍可继续。</div>'
+    if planning and planning.get('target') == session:
+        names = {'MODEL_FAILED': '模型规划失败，尚未冻结', 'WAITING_SOURCE': '等待新公告或日期窗口',
+                 'RETRY_PENDING': '等待来源复核或下次重试', 'PENDING': '等待规划', 'WAITING_EVIDENCE': '资料待核',
+                 'MISSED_PENDING': '已过截止，缺单登记待核', 'MISSED_CUTOFF': '截止缺单',
+                 'FROZEN': '已冻结，订单明细待核'}
+        message = names.get(planning.get('state'), '规划状态待核')
+        return (f'<div class="plan-state" data-plan-cutoff="{text(session)}T09:00:00+08:00" '
+                f'data-waiting="{str(planning.get("state") in {"PENDING", "WAITING_EVIDENCE", "RETRY_PENDING", "WAITING_SOURCE"}).lower()}">'
+                f'<strong>{text(session)} · {text(message)}</strong><p data-cutoff-note></p></div>')
+    if 'plans' not in audit or 'no_plan_records' not in audit:
+        first = '该日为账户首个观察交易日，' if session == account.get('simulation_start_session') else ''
+        return f'<div class="notice">{text(session)} · {first}计划或缺单记录未核实</div>'
+    detail = ('该日为账户首个观察交易日，等待冻结计划。'
+              if session == account.get('simulation_start_session') else '这里仅展示已保存的交易计划。')
+    return f'<div class="plan-state"><strong>{text(session)} · 尚无已冻结计划</strong><p>{detail}</p></div>'
 
 
 def financial_reasons(account):
@@ -98,7 +168,7 @@ def historical_no_plan(account, audit):
 def plan_audit(audit):
     result = '<details class="audit-detail"><summary>每日冻结明细与决策审计</summary><div class="detail-body">'
     if not audit.get('plans'):
-        result += '<p>尚无已冻结计划。</p>'
+        result += ('<p>本次查询范围内没有冻结记录。</p>' if isinstance(audit.get('plans'), list) else '<p>冻结记录覆盖待核。</p>')
     for plan in sorted(audit.get('plans', []), key=lambda p: (p.get('target_session') or ''), reverse=True):
         result += '<article><h3>' + text(plan.get('target_session')) + ' · ' + text(status_label(plan.get('status'))) + '</h3>'
         result += '<p>计划标识：' + text(plan.get('plan_id')) + '；审计：' + text(status_label(plan.get('audit_state'))) + '</p>'
@@ -137,37 +207,49 @@ def quote_rows(orders, fills):
     return rows
 
 
-def trade_days(account, audit, view):
+def trade_days(account, audit, view, planning=None):
     orders, fills = view.get('plan_orders', []), view.get('executions', [])
     days = {r.get('target_session') for r in [*audit.get('plans', []), *audit.get('no_plan_records', []), *orders]}
     days.update(r.get('effective_date') or r.get('target_session') for r in fills)
     days.update(view.get('daily_pnl_by_session', {}))
+    target = (planning or {}).get('target')
+    if target:
+        days.add(target)
     days = sorted((day for day in days if day), reverse=True)
     if not days:
-        days = [account.get('target_session') or view.get('valuation_session') or '尚无交易日']
-    default = days[0]
+        fallback = account.get('target_session') or view.get('valuation_session')
+        start = account.get('simulation_start_session')
+        if start and (not fallback or fallback < start):
+            fallback = start
+        days = [fallback or '尚无交易日']
+    default = target or days[0]
     content = '<div class="section-heading"><div><h2>交易计划与实际执行</h2><p>按交易日查看计划、成交、行情及个股当日盈亏。</p></div><label>交易日 <select data-trade-selector aria-label="选择交易日">'
     content += ''.join(f'<option value="{text(day)}"' + (' selected' if day == default else '') + f'>{text(day)}</option>' for day in days) + '</select></label></div>'
+    if target:
+        content += f'<span data-day-context></span><button type="button" data-return-target="{text(target)}">回到当前目标</button>'
     for day in days:
         selected = [r for r in orders if r.get('target_session') == day]
         executed = [r for r in fills if (r.get('effective_date') or r.get('target_session')) == day]
         content += f'<div data-trade-day="{text(day)}"' + ('' if day == default else ' hidden') + '>'
-        content += planning_notice(account, audit, day, selected)
+        content += planning_notice(account, audit, day, selected, planning)
         content += '<h3>交易计划</h3>' + table(
-            [{**r, 'stock': stock(r), 'limit_price': price(r.get('limit_price')), 'reason': reason_of(r)} for r in selected],
+            [{**r, 'stock': stock(r), 'limit_price': price(r.get('limit_price')), 'plan_reason_text': status_label(r.get('plan_reason')), 'execution_text': status_label(r.get('execution_reason'))} for r in selected],
             [('stock', '股票', False), ('side', '方向', False), ('quantity', '计划股数', False),
-             ('limit_price', '限价（元）', False), ('status', '执行状态', False), ('reason', '计划理由／执行说明', False)],
-            empty='该交易日没有买卖订单，详见上方计划状态。')
-        stamps = sorted({r.get('frozen_at') for r in selected if r.get('frozen_at')})
+             ('limit_price', '限价（元）', False), ('status', '执行状态', False), ('plan_reason_text', '冻结时下单理由', False), ('execution_text', '执行说明', False)],
+            empty=('冻结原件确认为合法空计划。' if any(p.get('status') == 'EMPTY' and p.get('target_session') == day for p in audit.get('plans', [])) else '该快照没有可展示的委托明细。'))
+        stamps = {r['frozen_at'] for r in selected if r.get('frozen_at')}
+        stamps.update(p['plan']['frozen_at'] for p in audit.get('plans', [])
+                      if p.get('target_session') == day and (p.get('plan') or {}).get('frozen_at'))
         if stamps:
-            content += '<p class="muted">计划冻结时间（北京时间）：' + text('；'.join(when(stamp) for stamp in stamps)) + '</p>'
+            content += '<p class="muted">计划冻结时间（北京时间）：' + text('；'.join(when(stamp) for stamp in sorted(stamps))) + '</p>'
         content += '<h3>实际成交</h3>' + table(
-            [{**r, 'stock': stock(r), 'price': price(r.get('price'))} for r in executed],
+            [{**r, 'stock': stock(r), 'price': price(r.get('price')),
+              'sell_pnl': '—' if r.get('side') == 'BUY' else money(r.get('realized_pnl_fen'))} for r in executed],
             [('stock', '股票', False), ('side', '方向', False), ('quantity', '成交股数', False),
              ('price', '成交价（元）', False), ('amount_fen', '成交额（元）', True),
              ('commission_fen', '佣金', True), ('stamp_fen', '印花税', True), ('transfer_fen', '过户费', True),
-             ('net_cash_fen', '净现金变动（元）', True), ('realized_pnl_fen', '卖出已实现盈亏（元）', True)],
-            empty='该交易日尚无实际成交记录；待执行、未成交与已成交分别见上表。')
+             ('net_cash_fen', '净现金变动（元）', True), ('sell_pnl', '卖出已实现盈亏（元）', False)],
+            empty=('该交易日尚无实际成交记录。' if isinstance(view.get('executions'), list) else '成交明细待核。'))
         quotes = quote_rows(selected, executed)
         content += '<h3>相关股票行情</h3><p class="muted">只显示已保存的日行情，不是实时价格。计划参考日与执行日分列；前收为前一交易日已保存收盘价。</p>'
         content += table(quotes, [('stock', '股票', False), ('role', '用途', False), ('session', '行情日期', False),
@@ -206,7 +288,7 @@ def holdings_section(view):
         ('cost_fen', '剩余含费成本（元）', True), ('cost_price', '含费成本均价（元/股）', False),
         ('price', '估值收盘价（元）', False), ('price_date', '价格日期', False),
         ('market_value_fen', '市值（元）', True), ('floating_pnl_fen', '持仓浮动盈亏（元）', True),
-        ('status', '估值状态', False), ('reason', '说明', False)], empty='当前没有已记录持仓。')
+        ('status', '估值状态', False), ('reason', '说明', False)], empty=('当前没有已记录持仓。' if isinstance(view.get('holdings'), list) else '持仓明细待核。'))
     content += '<p class="muted">持仓浮动盈亏＝持仓市值－剩余含费成本，属于累计持仓损益。含费成本均价＝剩余成本÷剩余股数，不等同于原始买入成交价；部分卖出后沿用账本FIFO剩余成本。尚未到账股份另列。</p>'
     content += '<p class="muted">买入日期与买入价取下方剩余批次的原始成交记录；多批次按相同编号对应列出，不合并为均价。权益到账不视为买入，缺失或不一致的批次显示待核。</p>'
     receivables = [r for r in view.get('holdings', []) if str(r.get('receivable_quantity') or '0') not in {'0', '0.0', '0.00'} or r.get('share_receivable_value_fen')]
@@ -264,18 +346,31 @@ def history_section(history, csv_name):
 
 
 def render_account(report, audit, view, *, statements, csv_name, audit_href, audit_view_href, indices,
-                   history=None, history_csv_name=None):
+                   history=None, history_csv_name=None, planning=None):
     account = report['account']
     current = report['statements'][-1] if report.get('statements') else {}
     day = current.get('session') or '尚无日结'
     content = '<div class="valuation-heading"><span class="eyebrow">账户资产 · 人民币元</span><p>账务日期 ' + text(day) + ' · ' + text(status_label(current.get('accounting_status', 'NOT_STARTED'))) + ' / ' + text(status_label(current.get('valuation_status', 'NOT_STARTED'))) + '</p></div>'
-    cards = [('最终总资产', current.get('net_assets_fen')), ('当日盈亏', current.get('daily_pnl_fen')),
+    target = (planning or {}).get('target')
+    context = ('当前目标 ' + target + ' · ' + target_label(audit, view, planning)) if target else '当前目标待确认'
+    content += f'<p>当前账户 {text(account.get("account_id"))} · {text(context)} · 估值截至 {text(current.get("session"))}</p>'
+    asset_label = {'FINAL': '最终总资产', 'PROVISIONAL': '暂估总资产'}.get(current.get('valuation_status'), '总资产')
+    cards = [(asset_label, current.get('net_assets_fen')), ('当日盈亏', current.get('daily_pnl_fen')),
              ('累计盈亏', current.get('cumulative_pnl_fen')), ('持仓市值', current.get('market_value_fen')),
              ('当前现金', account.get('cash_fen')), ('可用现金', account.get('available_cash_fen')),
              ('买单预留', account.get('reserved_cash_fen')), ('累计交易费用', current.get('cumulative_transaction_fees_fen'))]
     content += '<div class="cards summary-cards">' + ''.join('<div><span>' + label + '（元）</span><b' + (' class="loss"' if value is not None and value < 0 else '') + '>' + money(value) + '</b></div>' for label, value in cards) + '</div>'
     content += '<p class="snapshot-note">总资产与盈亏截至上述账务日；现金、预留和可用资金为页面快照。不会将今日尚未收盘的行情作为最终估值。</p>'
-    content += financial_reasons(account) + trade_days(account, audit, view) + holdings_section(view)
+    content += financial_reasons(account) + trade_days(account, audit, view, planning) + holdings_section(view)
+    if account.get('strategy_id') == 'S4':
+        plan = max((item for item in audit['plans'] if item.get('target_session')),
+                   key=lambda item: item['target_session'], default={})
+        rows = plan.get('strategy_four_summary')
+        if rows:
+            content += public_details('strategy-four-signals', '策略四最近冻结依据 · ' + plan['target_session'],
+                table(rows, [('code', '证券', False), ('trigger', '原触发依据', False),
+                    ('period', '报告期', False), ('update', '新披露', False),
+                    ('action', '决策', False), ('reason', '原因', False)]))
     if history is not None:
         content += history_section(history, history_csv_name)
     content += '<h2>账户资产与盈亏走势</h2>' + asset_charts(report['statements'], account['initial_cash_fen'])

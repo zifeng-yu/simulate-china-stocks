@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from datetime import datetime, timedelta
 from time import monotonic
 from types import SimpleNamespace
@@ -9,9 +10,44 @@ from types import SimpleNamespace
 import pytest
 
 from china_stock_sim.application.workflow import WorkflowApplication
+from china_stock_sim.scheduler import state
 from china_stock_sim.scheduler.state import WorkflowJournal
 
 NOW = '2026-11-03T12:00:00+08:00'
+
+
+def test_large_journal_reuses_only_identical_checked_bytes(settings, monkeypatch):
+    journal = WorkflowJournal(settings)
+    journal.start('sample', now=NOW, metadata={'padding': 'x' * 2_100_000, 'safe_key': 'ok'})
+    original = journal.path.read_bytes()
+    checked = []
+    reject = state.reject_credentials
+
+    def scan(value):
+        checked.append(True)
+        reject(value)
+
+    monkeypatch.setattr(state, 'reject_credentials', scan)
+    journal.read_current()['runs'].clear()
+    assert 'sample' in journal.read_current()['runs']
+    assert not checked
+    fresh = WorkflowJournal(settings)
+    fresh.read_current()
+    fresh.read_current()
+    assert len(checked) == 1
+    stat = journal.path.stat()
+    journal.path.write_bytes(original.replace(b'"safe_key"', b'"password"'))
+    os.utime(journal.path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    for reader in (fresh, journal):
+        with pytest.raises(ValueError, match='禁止包含凭据'):
+            reader.read_current()
+    assert len(checked) == 3
+    journal.path.write_bytes(original)
+    monkeypatch.setattr(state, 'MAX_CHECKED_JOURNAL_BYTES', len(original) - 1)
+    uncached = WorkflowJournal(settings)
+    uncached.read_current()
+    uncached.read_current()
+    assert len(checked) == 5
 
 
 def _app(settings):
@@ -145,3 +181,14 @@ def test_corrupt_archived_journal_fails_explicit_audit_without_affecting_current
     assert journal.read_current()['tasks']['task']['result'] == {'value': 2}
     with pytest.raises(ValueError, match='摘要'):
         journal.read()
+
+
+def test_changed_input_during_failed_step_remains_eligible(settings):
+    app = _app(settings)
+    version = ['old']
+    def changed_during_read():
+        version[0] = 'new'
+        raise KeyError('consumed previous version')
+    failed = app._step('settle:day:S1', changed_during_read, fingerprint=lambda: version[0])
+    assert failed['failure_input_changed'] and not failed.get('deterministic_failure')
+    assert app._step('settle:day:S1', lambda: {'state':'COMPLETE'}, fingerprint=lambda: version[0])['state'] == 'COMPLETE'

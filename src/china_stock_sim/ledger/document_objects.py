@@ -7,7 +7,7 @@ import tempfile
 
 from china_stock_sim.common import evidence_objects
 from china_stock_sim.config import local_path
-from china_stock_sim.ledger.kernel import LedgerError, digest
+from china_stock_sim.ledger.kernel import EvidenceChanged, LedgerError, digest
 
 FORMAT = 'cas-json-v1'
 _FIELDS = {'storage_format', 'logical_content_hash', 'object_ref'}
@@ -54,7 +54,7 @@ def document_layout(root, relative, expected):
         dependencies.append({'path': metadata['path'], 'sha256': metadata['stored_sha256'],
                              'file_identity': dependency, 'kind': 'evidence_object'})
     if file_identity(path) != identity:
-        raise LedgerError('INTEGRITY_ERROR', '业务证据读取期间变化')
+        raise EvidenceChanged(relative)
     return {'path': relative, 'file_identity': identity, 'wrapper': wrapper,
             'storage_dependencies': dependencies,
             'physical_sha256': hashlib.sha256(raw).hexdigest() if wrapper else None}
@@ -70,10 +70,10 @@ def read_document_bytes(root, layout, *, max_bytes):
             raise LedgerError('INTEGRITY_ERROR', '业务原件超出有界核验大小，须显式迁移')
         raw = local_path(root, layout['path']).read_bytes()
     if file_identity(local_path(root, layout['path'])) != layout['file_identity']:
-        raise LedgerError('INTEGRITY_ERROR', '业务证据读取期间变化')
+        raise EvidenceChanged(layout['path'])
     for dependency in layout['storage_dependencies']:
         if file_identity(local_path(root, dependency['path'])) != dependency['file_identity']:
-            raise LedgerError('INTEGRITY_ERROR', '业务CAS依赖读取期间变化')
+            raise EvidenceChanged(dependency['path'])
     return raw
 
 
@@ -83,8 +83,10 @@ def archive_document(root, reference):
     Never called by an ordinary reader. The caller owns the maintenance lock and
     rollback inventory; an interrupted pre-publication leaves only a safe orphan.
     """
+    from china_stock_sim.ledger.backup_links import require_sealed_workflow_captures
     from china_stock_sim.ledger.decision_evidence import read_business_document
 
+    require_sealed_workflow_captures(root)
     _, verified = read_business_document(root, reference)
     layout = document_layout(root, reference['path'], reference['content_hash'])
     if layout['wrapper']:

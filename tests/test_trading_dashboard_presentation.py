@@ -50,7 +50,7 @@ def test_only_enum_fields_translate_and_free_prose_remains_content():
     assert display_cell('code', 'SH600519') == 'SH600519'
     assert display_cell('strategy_id', 'BUY') == 'BUY'
     assert display_cell('reason', '持仓不足，等待下一次检查') == '持仓不足，等待下一次检查'
-    assert status_label('NEW_UNDOCUMENTED_STATE') == '状态待解释（详见审计记录）'
+    assert status_label('NEW_UNDOCUMENTED_STATE') == '该状态尚无中文解释，本户该日字段待核'
     assert 'NEW_UNDOCUMENTED_STATE' not in display_cell('reason_code', 'NEW_UNDOCUMENTED_STATE')
     assert status_label({'kind': 'MISSED_CUTOFF'}) == status_label('MISSED_CUTOFF')
     assert status_label(['BUY', 'SELL']) == '买入；卖出'

@@ -1,6 +1,6 @@
 # 数据层方案与完成验收清单
 
-当前进度、真实数据截止、用途就绪与最新回归只在[实施状态](implementation-status.md)维护；机器读取[当前项目状态](../logs/project-current-state.json)。本文保留本层契约及明确日期的验收事实，日期日志不随当前状态刷新。
+当前运行与验收进度见[实施状态](implementation-status.md)。
 
 最新策略依赖状态：SD01已完成公开声明、消费者自测和验收。D01—D20及SD01数据侧能力具备，新增15项测试、当时全项目1278项及Ruff通过；见末节逐项清单和[SD01验收](../logs/data-sd01-2026-10-30-verification.json)。
 
@@ -13,6 +13,8 @@
 **当前结论：D01—D20及SD01均已完成并验收，I01—I04已修复。** 数据层提供独立采集写入和其他层所需的公开读取能力；账本及执行消费者支持已具备，完整撮合器已接入真实数据/账本公开实现并通过隔离验收，三策略独立应用已接入，自动调度已实现，WF验收已通过，实际启用状态见唯一当前入口。来源冲突和未披露字段保持可见，D17明确当前适配器不提供额外税基字段，不能将“接口完整”写成“所有字段有值”。10月30日统一验收为1519项测试及Ruff通过，包含本轮完整执行器消费者回归。
 
 ## 更新耗时优化 WP05—WP06
+
+首次向空行情库写入时，在同一事务内建成基础表、事件来源索引、请求状态索引及任务状态索引，再向调用者交付可用于 SQLite 在线恢复的空闲连接。已有 schema 1 库在正常采集和查询时沿用原库，旧库缺辅助索引由显式维护入口 `install_query_indexes` 安装并核对定义。有表且未标记版本的文件须先按存储治理核验。
 
 本项沿用[现行性能方案第四章](strategy-performance-design.txt)，详细数据契约见[单次更新内的原件核验复用](first-preparation.md#单次更新内的原件核验复用)，不另建数据层方案或采集入口。
 
@@ -128,7 +130,7 @@ D15—D17的要求、代码与测试逐项映射见[数据扩展需求映射](..
 
 ## 实际数据与用途验收入口
 
-最新采集日期、候选池生效日、逐用途READY/等待及真实冲突统一见[实施状态](implementation-status.md#最近已核运行与验收边界)与[机器当前状态](../logs/project-current-state.json)。数据采齐不等于所有用途READY，也不授权调用模型、记账或交易。
+最新采集日期、候选池生效日、逐用途READY/等待及真实冲突统一见[实施状态](implementation-status.md#当前状态)与[机器当前状态](../logs/project-current-state.json)。数据采齐不等于所有用途READY，也不授权调用模型、记账或交易。
 
 首次准备、月末三步及分类重建分别保留发生时验收：[月末准备](../logs/month-end-preparation-2026-10-30-final-acceptance.json)、[新池补缺](../logs/month-end-new-pool-2026-10-30-final-acceptance.json)、[SC分类修复](../logs/event-classification-repair-2026-11-01-final-acceptance.json)。旧用途统计不得替代后续新解释的当前结果。执行用途仍须提供有效rule_context、目标交易日及实际计划上下文。
 
@@ -188,5 +190,3 @@ B22的税务起点/事件身份恢复属于账本维护：`resolve_tax_holding_r
 SI01既有动态账户/冻结身份/中文审计已验收，见[组件方案](interface-design.txt)及[浏览器证据](../logs/interface-si01-2026-10-30-browser-acceptance.json)。本次SL新增政策/决策API与CLI另行验收，不扩大原浏览器通过范围。
 
 本轮策略消费者契约补充（2026-11-01）：本轮策略消费者联调修正signal_prices公开issues契约：历史字符串问题以{"kind":原问题代码}返回，原对象问题及观测ID保留，符合DataResult对象列表约定；不消除来源冲突，不改变行情/权益事实，无需原件重建或重新下载。完整验收见[当前状态](implementation-status.md)。
-
-历史实施、测试、安装及云端部署的发生时事实统一见 docs/architecture-change-log.md 的日期化证据索引；本附件只定义当前契约，不重复维护历史运行快照。

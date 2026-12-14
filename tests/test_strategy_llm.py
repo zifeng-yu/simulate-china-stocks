@@ -311,3 +311,45 @@ def test_llm_fixed_prompt_and_single_correction_keep_the_exact_original_request(
     assert response_schema()['properties']
     with pytest.raises(ValueError):
         build_messages(request, prior_response='{}')
+
+
+def test_no_order_schema_and_corrective_instruction_match_semantic_intent_count():
+    request = build_request(_context())
+    schema = request['response_schema']
+    nonblank = schema['then']['properties']['no_order_reason']
+    assert nonblank == {'type': 'string', 'minLength': 1, 'maxLength': 256, 'pattern': r'\S'}
+    assert schema['properties']['no_order_reason']['anyOf'] == [nonblank, {'type': 'null'}]
+    trades = schema['if']['properties']['ordered_intents']['not']['contains']
+    assert trades['required'] == ['side'] and trades['properties']['side']['enum'] == ['BUY', 'SELL']
+    hold = _intent('SH600000', side='HOLD')
+    for intents in ([], [hold]):
+        for value in (None, '', '  \t'):
+            raw = _response(intents, value)
+            result = parse_response(raw, request)
+            assert 'NO_ORDER_REASON_REQUIRED' in _codes(result)
+            messages = build_messages(request, raw, result.reasons)
+            feedback = json.loads(messages[-1].content)
+            assert messages[2].content == raw
+            assert feedback['errors'] == list(result.reasons)
+            for term in ('全部为 HOLD', '数组为空', 'JSON 根对象', '本次输入', '纯空白', '256'):
+                assert term in feedback['field_instruction'] and term in messages[0].content
+        valid = parse_response(_response(intents, '本次输入不足以支持新交易。'), request)
+        assert valid.state == 'READY' and valid.no_order_reason == '本次输入不足以支持新交易。'
+    assert parse_response(_response([_intent()], None), request).state == 'READY'
+    missing = json.dumps({'target_session': request['target_session'], 'ordered_intents': []})
+    result = parse_response(missing, request)
+    feedback = json.loads(build_messages(request, missing, result.reasons)[-1].content)
+    assert feedback['errors'] == [{'code': 'RESPONSE_FIELDS', 'path': '$'}]
+    assert '仅包含 target_session、ordered_intents、no_order_reason' in feedback['field_instruction']
+
+
+def test_bound_prior_prompt_and_feedback_stay_compatible_and_mismatched_identity_fails():
+    from china_stock_sim.strategies import llm_prompt
+    request = build_request(_context())
+    request.update(prompt_revision=llm_prompt._PRIOR_REVISION, prompt_sha256=llm_prompt._PRIOR_SHA256)
+    old = build_messages(request, '{}', [{'code':'NO_ORDER_REASON_REQUIRED', 'path':'no_order_reason'}])
+    assert old[0].content == llm_prompt._PRIOR_PROMPT
+    assert json.loads(old[1].content) == request and 'field_instruction' not in json.loads(old[-1].content)
+    request['prompt_sha256'] = PROMPT_SHA256
+    with pytest.raises(ValueError, match='摘要'):
+        build_messages(request)

@@ -1,6 +1,6 @@
 # 可替换模型连接层
 
-当前进度、真实数据截止、用途就绪与最新回归只在[实施状态](implementation-status.md)维护；机器读取[当前项目状态](../logs/project-current-state.json)。本文保留本层契约及明确日期的验收事实，日期日志不随当前状态刷新。
+当前运行与验收进度见[实施状态](implementation-status.md)。
 
 当前模型连接层使用 OpenAI 兼容协议，实际服务地址与凭据以本机配置为准，默认模型名为 `qwen3.8-flash`。业务使用稳定引用 `daily_planner`；更换模型名或兼容服务时，优先调整配置，无需把服务细节写进选股与账本代码。
 
@@ -122,7 +122,6 @@ LLM只是决策流程中的判断组件。[策略附件第七节](strategy-desig
 
 当前后续依赖状态：SD01/SM01/SX01/SI01既有验收有效，SL01—SL04已实现并验收，生产2→3迁移已完成；三策略计算及独立应用已实现，整体流程已实现，WF验收已通过。SM01-C1—C7及当时69项新增验收保留其实际日期，当前统一结果见[实施状态](implementation-status.md)。
 
-SI01契约与浏览器验收边界见[界面方案](interface-design.txt)及[日期索引](architecture-change-log.md)；SL政策/决策API与CLI的独立验收不扩大原浏览器通过范围。
 
 策略实现身份由明确algorithm revision及真实源码摘要描述；每次决策另冻结账户政策、提示词修订/摘要、请求model_ref/模型配置和生成参数，并以不可变model_response引用保存返回模型名称、usage和finish_reason，共同构成完整可比身份。页面identity展示请求配置，返回名称按响应原件核查，不声称两者必然相同。模型配置变化即使源码摘要未变，同日恢复仍判CONFIG_CHANGED；历史core保持原身份，不假定远端服务部署可字节级复现。
 

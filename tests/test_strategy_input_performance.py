@@ -1,17 +1,18 @@
 """Fixed-input equivalence and read boundaries; all accounts/sources are isolated."""
 
+import hashlib
 import json
 from collections import Counter
 
 import pytest
-from execution_fixtures import FIRST, PREVIOUS, advance, execution_book
+from execution_fixtures import CODES, FIRST, PREVIOUS, advance, execution_book, set_pool
 from test_ledger_trading import call
 from test_market_strategy_contract import add_dividend, seed_history
 from test_strategy_acceptance import strategy_world, tree_state
 
 from china_stock_sim.application.strategy_inputs import assemble_inputs
 from china_stock_sim.ledger.decision_evidence import read_business_document
-from china_stock_sim.ledger.kernel import LedgerError, Transaction
+from china_stock_sim.ledger.kernel import LedgerError, Transaction, digest
 from china_stock_sim.market.contracts import DataResult
 
 assert execution_book and strategy_world
@@ -182,6 +183,7 @@ def test_entire_input_bundle_equal_with_exactly_one_market_read_per_code(strateg
 
 def poor_initial_plan(book, make_app):
     advance(book, FIRST)
+    set_pool(book, FIRST, '2026-11-02', CODES)
     assert book.create_account({'account_id': 'POOR', 'strategy_id': 'S1',
         'initial_cash_fen': 100}, operation_id='poor-account')['state'] == 'APPLIED'
     assert call(book, 'activate_simulation', {'target_session': '2026-11-02'},
@@ -209,6 +211,25 @@ def test_initial_empty_evaluation_uses_verified_core_without_full_history(strate
     assert tree_state(book.root) == before
     core, _ = read_business_document(book.root, prior['decision_core'])
     assert core['calculation']['initial_evaluated'] is True
+
+
+def test_history_core_uses_logical_digest_even_when_storage_formatting_differs(tmp_path):
+    core = {'calculation': {'initial_evaluated': False}}
+    formatted = json.dumps(core, indent=2).encode()
+    logical = digest(core)
+    physical = hashlib.sha256(formatted).hexdigest()
+    assert logical != physical
+
+    def reference(checksum):
+        relative = f'data/plans/strategy/{checksum}.json'
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(formatted + b'\n')
+        return {'path': relative, 'content_hash': checksum}
+
+    assert read_business_document(tmp_path, reference(logical))[0] == core
+    with pytest.raises(LedgerError, match='业务决策原件'):
+        read_business_document(tmp_path, reference(physical))
 
 
 @pytest.mark.parametrize('damage', ['missing', 'changed'])

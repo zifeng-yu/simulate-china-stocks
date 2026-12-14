@@ -224,6 +224,8 @@ def launch_settings(settings, monkeypatch):
     raw = deepcopy(settings.raw)
     raw['schedule']['enabled'] = True
     settings = replace(settings, raw=raw)
+    (settings.root / 'configs/dashboard.toml').write_bytes(
+        (Path(__file__).resolve().parents[1] / 'configs/dashboard.toml').read_bytes())
     python = settings.root / '.venv/bin/python'
     python.parent.mkdir(parents=True)
     python.symlink_to(sys.executable)
@@ -269,6 +271,8 @@ def test_render_and_status_are_read_only_absolute_and_secret_free(launch_setting
     before = {str(p): p.read_bytes() for p in settings.root.rglob('*') if p.is_file()}
     preview = launchd.render(settings)
     plist = plistlib.loads(preview['content'].encode())
+    assert plist['ProcessType'] == 'Standard'
+    assert not {'Nice', 'LowPriorityIO', 'LowPriorityBackgroundIO'}.intersection(plist)
     assert plist['ProgramArguments'][-3:] == ['workflow-run', '--download', '--scheduled']
     assert plist['ProgramArguments'][0] == str(
         settings.root / 'deploy/launchd/bin/A股模拟-业务调度')
@@ -279,10 +283,29 @@ def test_render_and_status_are_read_only_absolute_and_secret_free(launch_setting
         {'Hour': 18, 'Minute': 10}]
     assert 'KeepAlive' not in plist
     result = launchd.status(settings, **options(settings, runner))
-    assert result['state'] == 'NOT_INSTALLED'
+    assert result['state'] == 'NOT_INSTALLED' and 'disabled' not in result
     assert all(c[1] == 'print' for c in runner.calls)
     assert {str(p): p.read_bytes() for p in settings.root.rglob('*') if p.is_file()} == before
     assert 'private provider detail' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('exit_code,state,disabled,error', [
+    (0, 'DISABLED', True, None),
+    (5, 'STATUS_UNAVAILABLE', None, 'LAUNCHCTL_DISABLED_STATE_UNAVAILABLE'),
+])
+def test_homepage_disabled_status(launch_settings, exit_code, state, disabled, error):
+    from china_stock_sim.scheduler import dashboard_launchd
+
+    def query(argv, **kwargs):
+        if argv[1] == 'print':
+            return subprocess.CompletedProcess(argv, 0, stdout='state = running')
+        assert argv[1] == 'print-disabled'
+        label = dashboard_launchd.job_label(launch_settings)
+        return subprocess.CompletedProcess(argv, exit_code, stdout=f'"{label}" => true')
+
+    result = dashboard_launchd.status(launch_settings, **options(launch_settings, query))
+    assert result['loaded'] is True
+    assert (result['state'], result['disabled'], result['query_error']) == (state, disabled, error)
 
 
 def test_explicit_install_uninstall_is_idempotent_and_does_not_change_config(launch_settings):
@@ -344,9 +367,6 @@ def test_invalid_named_launcher_blocks_install_and_status_stays_read_only(launch
     from china_stock_sim.scheduler import dashboard_launchd
     from china_stock_sim.scheduler.entrypoints import launcher_path
     module = launchd if role == 'workflow' else dashboard_launchd
-    if role == 'homepage':
-        (launch_settings.root / 'configs/dashboard.toml').write_bytes(
-            (Path(__file__).resolve().parents[1] / 'configs/dashboard.toml').read_bytes())
     runner = LaunchRunner()
     args = options(launch_settings, runner)
     assert module.install(launch_settings, **args)['state'] == 'INSTALLED'
@@ -361,3 +381,80 @@ def test_invalid_named_launcher_blocks_install_and_status_stays_read_only(launch
     with pytest.raises(ValueError, match='LAUNCHER_INVALID'):
         module.install(launch_settings, **args)
     assert not runner.calls
+
+
+def test_journal_reuse_validates_changed_content_and_types(settings):
+    from china_stock_sim.common.fees import ExecutionSupportError
+
+    journal = WorkflowJournal(settings)
+    key = "derived"
+    value = {"tasks": {key: {"detail": {"1": 1}}}}
+    assert journal._wire_rows(value) == value
+    for changed in ({"1": 1.0}, {1: 1}, {"password": "field"}):
+        with pytest.raises(ExecutionSupportError):
+            journal._wire_rows({"tasks": {key: {"detail": changed}}})
+    with pytest.raises(ExecutionSupportError):
+        journal._wire_rows({"runs": {"password": value["tasks"][key]}})
+    assert journal._wire_rows(value) == value
+
+
+def test_completed_step_and_retry_cursor_share_one_commit(settings, monkeypatch):
+    journal = WorkflowJournal(settings)
+    journal.start('run', now=NOW)
+    journal.step('run', 'delivery', now=NOW, state='RUNNING')
+    committed = journal.path.read_bytes()
+    original = journal._write
+    def interrupted(value):
+        raise OSError('interrupted')
+    monkeypatch.setattr(journal, '_write', interrupted)
+    with pytest.raises(OSError):
+        journal.save_task('delivery', now=NOW, state='WAITING', result={'state': 'WAITING'},
+                          next_retry_at=NOW, run_id='run')
+    assert journal.path.read_bytes() == committed and journal.get_task('delivery') is None
+    monkeypatch.setattr(journal, '_write', original)
+    journal.save_task('delivery', now=NOW, state='WAITING', result={'state': 'WAITING'},
+                      next_retry_at=NOW, run_id='run')
+    restored = WorkflowJournal(settings).read()
+    step = restored['runs']['run']['attempts'][-1]['steps'][-1]
+    task = restored['tasks']['delivery']
+    assert (step['state'], step['result'], step['recorded_at']) == (
+        task['state'], task['result'], task['recorded_at'])
+    assert len(task['history']) == 1 and task['next_retry_at'] == NOW
+
+
+def test_journal_external_rewrite_invalidates_checked_text(settings):
+    from china_stock_sim.common.fees import ExecutionSupportError
+
+    journal = WorkflowJournal(settings)
+    journal.start('run', now=NOW, metadata={'fieldkey': 'example'})
+    text = journal.path.read_text()
+    journal.path.write_text(text.replace('"fieldkey":', '"password":'))
+    with pytest.raises(ExecutionSupportError):
+        journal.read_current()
+
+
+def test_future_freeze_timing_ignores_confirmation_and_survives_restart(settings):
+    from datetime import datetime, timedelta
+
+    now = datetime.fromisoformat("2027-12-31T19:00:00+08:00")
+    target = "2028-01-04"
+    journal = WorkflowJournal(settings)
+    journal.start("cross-year", now=now)
+    journal.context("cross-year", now=now, business_session="2027-12-31", target_session=target)
+    for account in ("S1", "S1-LT", "LLM", "S4"):
+        scope = dict(session="2027-12-31", target_session=target, account_id=account)
+        def phase(reason):
+            nonlocal now
+            journal.phase("cross-year", "plan", state="RUNNING", now=now, **scope)
+            now += timedelta(seconds=1)
+            journal.phase("cross-year", "plan", state="COMPLETE", now=now,
+                          result=dict(state="FROZEN", elapsed_ms=900, **reason), **scope)
+        phase({"reason": "FROZEN_PLAN_EXISTS"})
+        evening = journal.read_current()["evenings"][target]
+        assert account not in evening.get("frozen_plan_stages", {})
+        began = now
+        phase({})
+        ended = now
+        phase({"reason": "FROZEN_PLAN_EXISTS"})
+        saved = WorkflowJournal(settings).read_current()["evenings"][target]["frozen_plan_stages"][account]
+        assert saved == {"started_at": began.isoformat(), "finished_at": ended.isoformat(), "elapsed_ms": 900}

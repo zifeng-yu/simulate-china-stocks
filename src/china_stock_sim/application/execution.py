@@ -75,9 +75,18 @@ class ExecutionApplication:
             policy = load_policy_bundle(self.root / 'configs/execution_rules.toml',
                 target_session=proposal['target_session'], knowledge_cutoff=proposal['input_cutoff'],
                 execution_policy=self.settings.raw['execution'], fee_policy=self.settings.raw['fees'])
-            evidence = collect_planning_market(self.market, proposal)
-            result = self.engine.validate_plan(proposal, account, evidence, policy, now=self._now(),
-                                               decision_core=core)
+            if proposal['strategy_id'] == 'S4':
+                from china_stock_sim.common.strategy_four_execution import (
+                    StrategyFourPlanValidator,
+                    collect_market,
+                )
+
+                result = StrategyFourPlanValidator().validate_plan(proposal, account,
+                    collect_market(self.market, proposal), policy, now=self._now(), decision_core=core)
+            else:
+                evidence = collect_planning_market(self.market, proposal)
+                result = self.engine.validate_plan(proposal, account, evidence, policy, now=self._now(),
+                                                   decision_core=core)
             if result['status'] == 'VALID':
                 blocks = execution_blocks(self.root / 'configs/execution_rules.toml', policy,
                     result['accepted_orders'], proposal['target_session'], now=self._now())
@@ -158,8 +167,15 @@ class ExecutionApplication:
         try:
             reject_credentials({'proposal': proposal, 'operation_id': operation_id})
             request = normalize_proposal(proposal)
-            existing = self.ledger.get_plan(request['account_id'],
-                                            target_session=request['target_session'])
+            try:
+                existing = self.ledger.get_plan(request['account_id'], target_session=request['target_session'])
+            except LedgerError as exc:
+                if exc.state != 'WAITING_FREEZE_CONFIRMATION':
+                    raise
+                recovered = self.ledger.recover_freeze_confirmation(request['account_id'], request['target_session'])
+                if recovered['state'] not in {'APPLIED', 'ALREADY_APPLIED'}:
+                    return recovered
+                existing = self.ledger.get_plan(request['account_id'], target_session=request['target_session'])
             if existing:
                 if existing.get('validation_report', {}).get('proposal_hash') == policy_digest(request):
                     self._view(request['account_id'], existing['plan_id'])
@@ -181,7 +197,8 @@ class ExecutionApplication:
                 expected_revision=validation['account_revision']), **identity)
             if summary and commit['state'] in {'APPLIED', 'ALREADY_APPLIED'}:
                 return {'state': commit['state'], 'plan_id': commit['plan_id'],
-                        'audit_scope': 'FROZEN_COMMIT_RECEIPT', 'commit': commit}
+                        'audit_scope': 'FROZEN_COMMIT_RECEIPT', 'commit': commit,
+                        **{k: commit[k] for k in ('confirmed_at', 'operation_id', 'commit_id') if k in commit}}
             plan = (stage('execution.freeze_result', lambda: self.ledger.get_plan(
                 request['account_id'], target_session=request['target_session']), **identity)
                     if commit['state'] in {'APPLIED', 'ALREADY_APPLIED'} else None)

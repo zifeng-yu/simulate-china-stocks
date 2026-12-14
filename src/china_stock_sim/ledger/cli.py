@@ -9,7 +9,7 @@ from china_stock_sim.ledger.service import LedgerService
 ACTIONS = ('activate_simulation', 'freeze_plan', 'record_no_plan', 'apply_execution_results',
            'register_entitlements', 'recognize_entitlements', 'settle_entitlements', 'record_tax',
            'resolve_tax_holding_rule', 'resolve_event_identity',
-           'close_session', 'save_rebalance_task', 'claim_model_attempt', 'finish_model_attempt',
+           'close_session', 'save_rebalance_task', 'claim_model_attempt', 'finish_model_attempt', 'authorize_model_retry',
            'record_step_result', 'apply_correction', 'schedule_account_policy',
            'prepare_strategy_decision', 'save_strategy_decision')
 COMMANDS = {'ledger-status', 'ledger-query', 'ledger-audit', 'ledger-migrate',

@@ -1,22 +1,19 @@
 """Completed executions reuse original-bound headers without financial mutation."""
 
-import hashlib
 import json
 import sqlite3
 from copy import deepcopy
 from time import perf_counter
-from types import SimpleNamespace
 
 import pytest
 from execution_fixtures import FIRST, advance, execution_book, proposal
+from file_snapshots import file_hashes
 from test_strategy_acceptance import strategy_world
 
 from china_stock_sim.application.execution import ExecutionApplication
 from china_stock_sim.application.workflow import WorkflowApplication
 from china_stock_sim.ledger import decision_evidence
-from china_stock_sim.ledger.evidence import document
 from china_stock_sim.ledger.kernel import canonical, digest
-from china_stock_sim.ledger.plan_storage import plan_header
 
 assert execution_book and strategy_world
 
@@ -36,24 +33,20 @@ def completed(book):
     return plan
 
 
-def tree(root):
-    return {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in root.rglob('*') if path.is_file()}
-
-
 def test_cold_large_original_once_then_persistent_terminal_summary_without_expansion_or_write(
         execution_book, monkeypatch, record_property):
     book = execution_book
-    original = completed(book)
-    # A historical-sized original with the same economic contract. This is a
-    # temporary resolver fixture, not a new financial freeze or production edit.
-    body = {k: v for k, v in original.items() if k not in {'id', 'document'}}
-    body['legacy_audit_fixture'] = 'x' * (18 * 1024 * 1024)
-    reference = document(book.root, 'frozen', body)
-    header = plan_header({**body, 'document': reference})
-    with sqlite3.connect(book.settings.database) as db:
-        db.execute('UPDATE plans SET data=? WHERE account_id=? AND id=?',
-                   (canonical(header), 'LLM', original['plan_id']))
+    from china_stock_sim.ledger import trading
+    original_document = trading.document
+    def large_original(root, kind, body):
+        if kind == 'frozen':
+            body['legacy_audit_fixture'] = 'x' * (18 * 1024 * 1024)
+        return original_document(root, kind, body)
+    with monkeypatch.context() as patch:
+        patch.setattr(trading, 'document', large_original)
+        original = completed(book)
+    # Clear only the derived in-process proof. The real large original was bound at commit.
+    decision_evidence._VALIDATIONS.clear()
     assert book.terminal_execution_status('LLM', original['plan_id'])['reason'] == 'PLAN_HEADER_VERIFICATION_REQUIRED'
     before = book.settings.database.read_bytes()
     calls = []
@@ -76,7 +69,7 @@ def test_cold_large_original_once_then_persistent_terminal_summary_without_expan
     decision_evidence._DOCUMENT_BYTES = 0
     monkeypatch.setattr(ExecutionApplication, '_view', lambda *a: pytest.fail('warm terminal expanded plan'))
     monkeypatch.setattr(book.market, 'calendar_operation', lambda *a, **k: pytest.fail('warm terminal read market'))
-    before_tree = tree(book.root)
+    before_tree = file_hashes(book.root)
     started = perf_counter()
     with decision_evidence.verification_scope(book.root, persist=True) as metrics:
         warm = app(book).settle('LLM', original['plan_id'], operation_id='warm-terminal')
@@ -85,7 +78,7 @@ def test_cold_large_original_once_then_persistent_terminal_summary_without_expan
     assert warm['receipts'] == warm['calculations'] == warm['results'] == []
     assert 'account_view' not in warm and warm['step_receipt']['state'] == 'ALREADY_APPLIED'
     assert metrics['bytes_read'] < 10_000 and metrics['receipts_written'] == 0
-    assert tree(book.root) == before_tree
+    assert file_hashes(book.root) == before_tree
     record_property('cold_seconds', cold_seconds)
     record_property('warm_seconds', warm_seconds)
     record_property('logical_original_fixture_bytes', 18 * 1024 * 1024)
@@ -174,8 +167,8 @@ def test_workflow_execution_uses_locator_without_full_plan_read(execution_book, 
         clock=book._now, test_mode=True)
     workflow._remaining = lambda: 60
     workflow._observe = lambda name, function, **kwargs: function()
-    workflow.days = SimpleNamespace(before_execution=lambda *a: {}, after_execution=lambda *a, **k: {},
-        close=lambda *a: {'statement': {'accounting_status': 'COMPLETE', 'valuation_status': 'FINAL'}})
+    monkeypatch.setattr(workflow.days, 'before_execution', lambda *a: {})
+    monkeypatch.setattr(workflow.days, 'after_execution', lambda *a, **k: {})
     monkeypatch.setattr(book, 'get_plan', lambda *a, **k: pytest.fail('workflow expanded full plan for ID'))
     monkeypatch.setattr(workflow.execution, '_view', lambda *a: pytest.fail('terminal plan expanded'))
     result = workflow._settle_day('LLM', FIRST)

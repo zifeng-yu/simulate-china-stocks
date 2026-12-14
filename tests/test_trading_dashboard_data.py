@@ -285,7 +285,7 @@ def test_shared_cache_reads_each_code_date_once_across_accounts_and_does_not_ali
     second = build(value, market, quote_cache=cache)
     assert len(market.calls) == count
     assert max(Counter(market.calls).values()) == 1
-    assert {c[2] for c in market.calls if c[0] == 'prices'} == {PREVIOUS, DAY, NEXT}
+    assert {c[2] for c in market.calls if c[0] == 'prices'} == {PREVIOUS, DAY}
     first['plan_orders'][0]['reference_quote']['close'] = 'bad'
     assert second['plan_orders'][0]['reference_quote']['close'] == '11.00'
     assert value == original
@@ -310,7 +310,8 @@ def test_quote_budget_is_shared_and_excess_rows_keep_order_identity(monkeypatch)
     value, market, cache = report(), SavedMarket(), {}
     view = build(value, market, quote_cache=cache)
     assert view['plan_orders'][0]['id'] == 'order-next'
-    assert '上限' in view['plan_orders'][0]['target_quote']['reason']
+    assert '尚未到' in view['plan_orders'][0]['target_quote']['reason']
+    assert all(call[2] != NEXT for call in market.calls if call[0] == 'prices')
     count = len(market.calls)
     build(value, market, quote_cache=cache)
     assert len(market.calls) == count
@@ -373,3 +374,16 @@ def test_terminal_order_uses_final_result_and_keeps_old_wait_only_as_history():
     assert build(value)['plan_orders'][0]['execution_reason'] == 'LIMIT_NOT_MET'
     order.update(status='WAITING_DATA', reason='PENDING')
     assert build(value)['plan_orders'][0]['execution_reason'] == 'WAITING_INPUTS'
+
+
+def test_frozen_and_execution_reasons_require_matching_order_identity():
+    sample = report()
+    row = sample['orders'][0]
+    row.update(order_index=0, status='NOT_FILLED', reason='LIMIT_NOT_MET', result={'reason_code':'LIMIT_NOT_MET'})
+    frozen = {**row, 'reason':'EXIT', 'status':'PENDING'}
+    plan = {**sample['plans'][0], 'orders':[frozen]}
+    audit = {'plans':[{'plan':plan,'plan_id':plan['plan_id'],'target_session':NEXT,'audit_state':'COMPLETE'}]}
+    projected = build(sample,audit=audit)['plan_orders'][0]
+    assert (projected['plan_reason'], projected['execution_reason']) == ('EXIT','LIMIT_NOT_MET')
+    frozen['quantity'] += 100
+    assert build(sample,audit=audit)['plan_orders'][0]['plan_reason'] is None

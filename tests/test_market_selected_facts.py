@@ -211,3 +211,39 @@ def test_updater_repairs_current_span_without_requiring_old_year_raw(root):
     assert service.prices("SH600000", "2024-03-04", "2024-03-04").ready
     with pytest.raises(CorruptData):
         service.read_snapshot(frozen["snapshot_id"])
+
+
+def test_workflow_calendar_rechecks_visibility_storage_and_raw_bytes(root, monkeypatch):
+    from china_stock_sim.application.workflow_calendar import WorkflowCalendar
+
+    service = MarketDataService(root)
+    repo = service.repository
+    cache = WorkflowCalendar()
+    first = "2024-03-01T20:00:00+08:00"
+    later = "2024-03-02T20:00:00+08:00"
+    fact = {"date": "2024-03-01", "is_trading_day": "1"}
+    put(repo, "calendar", [fact], fetched=first)
+    changed = put(repo, "calendar", [{**fact, "is_trading_day": "0"}], fetched=later)
+    calls = []
+    original = service.calendar
+
+    def observed(**kwargs):
+        calls.append(kwargs)
+        return original(**kwargs)
+
+    monkeypatch.setattr(service, "calendar", observed)
+    def values(when):
+        return [row["is_trading_day"] for row in cache.rows(service, datetime.fromisoformat(when))]
+
+    assert values(first) == ["1"]
+    assert values("2024-03-02T19:59:59+08:00") == ["1"]
+    assert len(calls) == 1
+    assert values(later) == ["0"]
+    assert values(first) == ["1"]
+    assert len(calls) == 3
+    put(repo, "calendar", [{**fact, "date": "2024-03-02"}], fetched=first)
+    assert values(first) == ["1", "1"]
+    assert values(later) == ["0", "1"]
+    damage(repo, changed)
+    assert values(later) == []
+    assert len(calls) == 6

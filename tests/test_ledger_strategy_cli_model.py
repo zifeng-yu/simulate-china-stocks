@@ -4,7 +4,7 @@ import json
 from copy import deepcopy
 
 import pytest
-from test_interface_accounts import contents
+from file_snapshots import file_bytes
 from test_ledger_trading import DAY, book, call, plan_payload, revision
 
 from china_stock_sim.cli import CAPABILITIES, main
@@ -240,25 +240,25 @@ def test_cli_account_creation_explicit_and_idempotent_without_starting_observati
 
 def test_cli_policy_and_decision_queries_are_read_only(book, monkeypatch, capsys):
     use_cli_book(book, monkeypatch)
-    before = contents(book.root)
+    before = file_bytes(book.root)
     code, result = cli(book, capsys, ['account-policy', '--account', 'LLM', '--session', DAY])
     assert code == 0
     assert result['account_policy']['policy']['strategy_id'] == 'LLM-Daily'
     assert result['account_selection']['account_id'] == 'LLM'
     code, result = cli(book, capsys, ['strategy-decision', '--account', 'LLM', '--session', DAY])
     assert code == 2 and result['state'] == 'NOT_FOUND' and result['decision'] is None
-    assert contents(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 def test_cli_policy_write_requires_explicit_effective_session(book, monkeypatch, capsys):
     use_cli_book(book, monkeypatch)
     path = book.root / 'policy-input.json'
     path.write_text(json.dumps({'strategy_parameters': {'max_candidates': 10}}))
-    before = contents(book.root)
+    before = file_bytes(book.root)
     code, result = cli(book, capsys, ['account-policy-set', '--account', 'LLM', '--input', str(path),
         '--operation-id', 'policy-write', '--expected-revision', str(revision(book))])
     assert code == 2 and 'effective_session' in result['reason']
-    assert contents(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 def test_cli_policy_write_and_read_keep_financial_revision_and_previous_policy(book, monkeypatch, capsys):
@@ -295,23 +295,23 @@ def test_cli_ledger_apply_prepares_decision_and_both_read_filters_find_same_reco
         '--account', account, '--input', str(path), '--operation-id', 'prepare-cli',
         '--expected-revision', str(revision(book, account))])
     assert code == 0 and result['decision_state'] == 'PREPARED'
-    before = contents(book.root)
+    before = file_bytes(book.root)
     code, by_id = cli(book, capsys, ['strategy-decision', '--account', account,
                                     '--decision-id', result['decision_id']])
     assert code == 0 and by_id['state'] == 'FOUND'
     code, by_day = cli(book, capsys, ['strategy-decision', '--account', account, '--session', DAY])
     assert code == 0 and by_day == by_id
-    assert contents(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 def test_cli_rejects_write_input_outside_project(book, monkeypatch, capsys, tmp_path):
     use_cli_book(book, monkeypatch)
     outside = tmp_path / 'outside.json'
     outside.write_text('{}')
-    before = contents(book.root)
+    before = file_bytes(book.root)
     code, result = cli(book, capsys, ['account-create', '--input', str(outside), '--operation-id', 'escape'])
     assert code == 2 and '本项目内' in result['reason']
-    assert contents(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 @pytest.mark.parametrize('arguments', [
@@ -331,3 +331,9 @@ def test_cli_capabilities_show_implemented_strategies_and_scheduler():
     assert CAPABILITIES['s1_s1lt_execution'] == 'IMPLEMENTED'
     assert CAPABILITIES['llm_strategy'] == 'IMPLEMENTED'
     assert CAPABILITIES['background_scheduler'] == 'IMPLEMENTED'
+
+
+def test_unrelated_registered_model_cannot_claim_from_an_above_two_policy(book,monkeypatch):
+    account=create_model_account(book,monkeypatch,maximum=3)
+    result=call(book,'claim_model_attempt',{'target_session':DAY},account=account)
+    assert result['state']=='INTEGRITY_ERROR' and not rows(book,account)

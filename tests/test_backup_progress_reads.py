@@ -3,7 +3,7 @@
 import os
 
 import pytest
-from test_backup_progress_cleanup import checkpoint
+from test_backup_progress_cleanup import checkpoint, replace_with_fifo_on_open
 from test_backup_verification_resume import archive
 from test_ledger_backup_objects import object_book
 
@@ -140,16 +140,7 @@ def test_lock_replaced_by_fifo_before_open_is_nonblocking_and_unavailable(object
     path = object_book.root / 'data/state/verification/backup-progress.lock'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch()
-    original = verification.os.open
-
-    def replace(candidate, flags, *args, **kwargs):
-        if candidate == path:
-            assert flags & os.O_NONBLOCK
-            path.unlink()
-            os.mkfifo(path)
-        return original(candidate, flags, *args, **kwargs)
-
-    monkeypatch.setattr(verification.os, 'open', replace)
+    replace_with_fifo_on_open(monkeypatch, path)
     monkeypatch.setattr(verification, '_archive_header', lambda *a: pytest.fail('unsafe lock accepted'))
     result = object_book.verify_backup_step(saved['backup_id'], budget_seconds=60)
     assert result['state'] == 'WAITING' and result['reason'] == 'BACKUP_PROGRESS_UNAVAILABLE'

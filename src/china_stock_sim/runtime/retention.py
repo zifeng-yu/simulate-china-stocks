@@ -10,7 +10,7 @@ import stat
 import tempfile
 import tomllib
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -73,12 +73,16 @@ class _Budget:
             raise ValueError('RETENTION_SCAN_LIMIT')
 
 
-def _file(root, relative, budget=None):
+def _identity(value):
+    return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+
+
+def _file(root, relative, budget=None, *, retained_guards=None):
     path = owned(root, relative)
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, 'rb') as stream:
         before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode):
+        if not stat.S_ISREG(before.st_mode) or (retained_guards is not None and before.st_nlink != 1):
             raise ValueError('RETENTION_UNSAFE_FILE')
         if budget:
             budget.consume(before.st_size)
@@ -86,10 +90,11 @@ def _file(root, relative, budget=None):
         while raw := stream.read(1024 * 1024):
             hasher.update(raw)
         after = os.fstat(stream.fileno())
-    def stamps(value):
-        return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
-    if stamps(before) != stamps(after) or stamps(after) != stamps(path.stat()):
+    last = owned(root, relative).stat(follow_symlinks=False)
+    if _identity(before) != _identity(after) or _identity(after) != _identity(last):
         raise ValueError('RETENTION_FILE_CHANGED')
+    if retained_guards is not None:
+        retained_guards[relative] = _identity(after)
     return {'path': relative, 'sha256': hasher.hexdigest(), 'size': before.st_size,
             'inode': before.st_ino, 'mtime_ns': before.st_mtime_ns}
 
@@ -284,6 +289,13 @@ def _plan(root, now, references, complete, resolutions, probe):
     for relative in _paths(root, 'logs/runtime', '.jsonl', budget):
         if not _LOG.fullmatch(relative):
             raise ValueError('RETENTION_LOG_PATH_INVALID')
+        # A log in a recent start-day directory is unconditionally retained.
+        # Its changing bytes cannot authorize deletion of any other file.
+        start_day = date.fromisoformat(Path(relative).parent.name)
+        if (now.date() - start_day).days < settings['raw_days']:
+            if relative in protected:
+                body['protected'].append({'path': relative, 'reasons': ['REFERENCED_EVIDENCE']})
+            continue
         row = _file(root, relative, budget)
         body['evidence'].append(row)
         fault, last = (('CORRUPT_OR_OVERSIZED', None) if row['size'] > 64 * 1024 * 1024 else
@@ -322,8 +334,9 @@ def plan_retention(root, *, now=None, protected_references=(), reference_invento
 
 
 @contextmanager
-def _lock(root):
-    path = owned(root, BASE + '/maintenance.lock')
+def _lock(root, *, protection=False):
+    name = 'protection.lock' if protection else 'maintenance.lock'
+    path = owned(root, BASE + '/' + name)
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -348,7 +361,74 @@ def _atomic(root, relative, value):
             os.unlink(temporary)
 
 
-def _apply_locked(root, expected_plan, arguments, *, prepared_plan=None):
+def _verify_planned_file(root, row, reason, deleted, *, retained_guards=None):
+    expected = {key: row[key] for key in ('path', 'sha256', 'size', 'inode', 'mtime_ns')}
+    try:
+        actual = _file(root, row['path'], retained_guards=retained_guards)
+    except FileNotFoundError:
+        actual = {'size': None}
+        change = 'MISSING'
+    except ValueError as exc:
+        if str(exc) in ('RETENTION_UNSAFE_FILE', 'RUNTIME_UNSAFE_PATH'):
+            actual = {'size': None}
+            change = 'IDENTITY_CHANGED'
+        elif str(exc) == 'RETENTION_FILE_CHANGED':
+            try:
+                actual = {'size': owned(root, row['path']).stat(follow_symlinks=False).st_size}
+            except (FileNotFoundError, ValueError):
+                actual = {'size': None}
+            change = 'CHANGED_WHILE_READING'
+        else:
+            raise
+    else:
+        if actual == expected:
+            return None
+        change = 'IDENTITY_CHANGED'
+    return {'state': 'REJECTED', 'reason': reason, 'changed': bool(deleted),
+            'deleted_count': len(deleted), 'evidence_path': row['path'],
+            'expected_size': expected['size'], 'observed_size': actual['size'],
+            'evidence_change': change}
+
+
+def _retained_files(row):
+    if row['kind'] not in {'RAW_LOG', 'STDIO_RAW'}:
+        return ()
+    archives = row.get('retained_archives')
+    if not isinstance(archives, list) or not archives:
+        raise ValueError('RETENTION_PENDING_PLAN_INVALID')
+    files = []
+    for archive in archives:
+        if row['kind'] == 'RAW_LOG':
+            if not _ARCHIVE.fullmatch(archive):
+                raise ValueError('RETENTION_PENDING_PLAN_INVALID')
+            manifest = archive.removesuffix('.tar.gz') + '.manifest.json'
+        else:
+            if archive != row['path'] + '.gz':
+                raise ValueError('RETENTION_PENDING_PLAN_INVALID')
+            manifest = archive + '.json'
+        files.extend((archive, manifest))
+    return files
+
+
+def _retained_change(root, files, guards, deleted):
+    for name in files:
+        stamp = guards[name]
+        try:
+            actual = owned(root, name).stat(follow_symlinks=False)
+            if stat.S_ISREG(actual.st_mode) and actual.st_nlink == 1 and _identity(actual) == stamp:
+                continue
+            size, change = actual.st_size, 'IDENTITY_CHANGED'
+        except FileNotFoundError:
+            size, change = None, 'MISSING'
+        except (ValueError, OSError):
+            size, change = None, 'IDENTITY_CHANGED'
+        return {'state': 'REJECTED', 'reason': 'RETENTION_EVIDENCE_CHANGED',
+                'changed': bool(deleted), 'deleted_count': len(deleted), 'evidence_path': name,
+                'expected_size': stamp[2], 'observed_size': size, 'evidence_change': change}
+    return None
+
+
+def _apply_locked(root, expected_plan, arguments, *, prepared_plan=None, protection_guard=None):
     receipt_path = BASE + '/receipts/' + expected_plan + '.json'
     if owned(root, receipt_path).exists():
         receipt = _json(root, receipt_path)
@@ -384,22 +464,37 @@ def _apply_locked(root, expected_plan, arguments, *, prepared_plan=None):
             or load_retention_settings(root) != plan['configuration']):
         return {'state': 'REJECTED', 'reason': 'PROTECTION_DECLARATION_CHANGED', 'changed': False}
     candidates = {row['path']: row for row in plan['candidates']}
+    retained = {name: _retained_files(row) for name, row in candidates.items() if name not in progress['deleted']}
+    required = {name for files in retained.values() for name in files}
+    if not required <= {row['path'] for row in plan['evidence']} - set(candidates):
+        raise ValueError('RETENTION_PENDING_PLAN_INVALID')
+    guards = {}
     for row in plan['evidence']:
         if row['path'] in progress['deleted']:
             continue
-        path = owned(root, row['path'])
-        if not path.exists() and row['path'] in candidates:
+        if row['path'] in candidates and not owned(root, row['path']).exists():
             # An interrupted unlink is covered by the durable, hash-bound deletion intent.
             continue
-        if _file(root, row['path']) != row:
-            return {'state': 'REJECTED', 'reason': 'RETENTION_EVIDENCE_CHANGED', 'changed': False}
+        mismatch = _verify_planned_file(root, row, 'RETENTION_EVIDENCE_CHANGED', progress['deleted'],
+                                        retained_guards=guards if row['path'] in required else None)
+        if mismatch:
+            return mismatch
     for name, row in candidates.items():
         if name in progress['deleted']:
             continue
         path = owned(root, name)
         if path.exists():
-            if _file(root, name) != {k: row[k] for k in ('path', 'sha256', 'size', 'inode', 'mtime_ns')}:
-                return {'state': 'REJECTED', 'reason': 'RETENTION_FILE_CHANGED', 'changed': False}
+            mismatch = _verify_planned_file(root, row, 'RETENTION_FILE_CHANGED', progress['deleted'])
+            if mismatch:
+                return mismatch
+            if protection_guard is not None and not protection_guard():
+                return {'state': 'REJECTED', 'reason': 'PROTECTION_INVENTORY_CHANGED',
+                        'changed': bool(progress['deleted']), 'deleted_count': len(progress['deleted'])}
+            # Bind the surviving archive and its manifest to the exact full hash read above.
+            # Older pending plans receive the same process-local guards on every resume.
+            mismatch = _retained_change(root, retained[name], guards, progress['deleted'])
+            if mismatch:
+                return mismatch
             path.unlink()
         progress['deleted'].append(name)
         _atomic(root, progress_path, progress)
@@ -448,7 +543,7 @@ def apply_retention(root, *, expected_plan, now=None, protected_references=(),
 
 
 def maintenance_due(root, *, now=None, protected_references=(), reference_inventory_complete=False,
-                    resolved_failures=()):
+                    resolved_failures=(), protection_guard=None):
     """Optional homepage hook; one completed check per Shanghai day, never scan the ledger."""
     if reference_inventory_complete is not True:
         return {'state': 'WAITING', 'reason': 'PROTECTION_INVENTORY_REQUIRED', 'changed': False}
@@ -464,7 +559,8 @@ def maintenance_due(root, *, now=None, protected_references=(), reference_invent
             plan = plan_retention(root, **arguments)
             if plan['state'] != 'READY':
                 return plan
-            result = (_apply_locked(root, plan['plan_id'], arguments, prepared_plan=plan) if plan['candidates'] else
+            result = (_apply_locked(root, plan['plan_id'], arguments, prepared_plan=plan,
+                                    protection_guard=protection_guard) if plan['candidates'] else
                       {'state': 'UNCHANGED', 'reason': 'NO_EXPIRED_UNPROTECTED_LOGS', 'changed': False})
             if result['state'] in {'COMPLETE', 'UNCHANGED'}:
                 _atomic(root, state_path, {'date': today, 'plan_id': plan['plan_id'], 'result': result})

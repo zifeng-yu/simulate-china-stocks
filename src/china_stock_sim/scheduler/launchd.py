@@ -36,7 +36,7 @@ def render(settings):
         'WorkingDirectory': str(root), 'RunAtLoad': True,
         'StartCalendarInterval': calendar_entries(minutes, daily_times=(daily,)),
         'EnvironmentVariables': {'TZ': 'Asia/Shanghai', 'PYTHONUNBUFFERED': '1'},
-        'ProcessType': 'Background', 'ThrottleInterval': 60,
+        'ProcessType': 'Standard', 'ThrottleInterval': 60,
         'StandardOutPath': str(local_path(root, 'logs/scheduler-launchd.stdout.log')),
         'StandardErrorPath': str(local_path(root, 'logs/scheduler-launchd.stderr.log'))}
     data = plistlib.dumps(plist, fmt=plistlib.FMT_XML, sort_keys=True)
@@ -67,7 +67,7 @@ def _command(arguments, runner):
 def runtime_fields(reply):
     """Return only process state and numeric fields, never launchd environment."""
     result = {'state': 'UNKNOWN', 'pid': None, 'last_exit_code': None}
-    if reply.returncode:
+    if reply.returncode or not isinstance(getattr(reply, 'stdout', None), str):
         return result
     state = re.search(r'^\s*state\s*=\s*([^\n]+)', reply.stdout, re.MULTILINE)
     if state:
@@ -81,17 +81,21 @@ def runtime_fields(reply):
 
 
 def status(settings, *, agent_directory=None, test_mode=False, runner=subprocess.run):
-    expected = render(settings)
+    return _job_status(settings, 'workflow', render(settings), agent_directory=agent_directory,
+                       test_mode=test_mode, runner=runner)
+
+
+def _job_status(settings, role, expected, *, agent_directory, test_mode, runner):
     path = _directory(settings, agent_directory, test_mode) / (expected['label'] + '.plist')
     present = path.is_file() and not path.is_symlink()
     matches = present and path.read_bytes() == expected['content'].encode()
     try:
-        validate_launcher(settings.root, 'workflow')
+        validate_launcher(settings.root, role)
         launcher_valid = True
     except ValueError:
         launcher_valid = False
     supported = platform.system() == 'Darwin' and shutil.which('launchctl') is not None
-    loaded, query_error = None, None
+    loaded, disabled, query_error = None, None, None
     runtime = {'state': 'UNKNOWN', 'pid': None, 'last_exit_code': None}
     if supported:
         try:
@@ -102,14 +106,23 @@ def status(settings, *, agent_directory=None, test_mode=False, runner=subprocess
             if reply.returncode not in {0, 3, 113}:
                 query_error = 'LAUNCHCTL_STATUS_FAILED'
                 loaded = None
+            if role == 'homepage':
+                flags = _command(['print-disabled', f'gui/{os.getuid()}'], runner)
+                if flags.returncode == 0:
+                    pattern = r'"' + re.escape(expected['label']) + r'"\s*=>\s*(true|false)'
+                    match = re.search(pattern, flags.stdout)
+                    disabled = bool(match and match[1] == 'true')
+                else:
+                    query_error = 'LAUNCHCTL_DISABLED_STATE_UNAVAILABLE'
         except (OSError, subprocess.SubprocessError):
             query_error = 'LAUNCHCTL_STATUS_UNAVAILABLE'
     state = ('UNSUPPORTED_PLATFORM' if not supported else 'STATUS_UNAVAILABLE' if query_error
-             else 'CONFIG_DRIFT' if present and (not matches or not launcher_valid) else 'INSTALLED' if loaded
-             else 'NOT_LOADED' if present else 'NOT_INSTALLED')
-    return {'state': state, 'supported': supported, 'enabled': settings.raw['schedule']['enabled'],
+             else 'CONFIG_DRIFT' if present and (not matches or not launcher_valid) else 'DISABLED' if disabled
+             else 'INSTALLED' if loaded else 'NOT_LOADED' if present else 'NOT_INSTALLED')
+    return {'state': state, 'supported': supported, 'enabled': expected['enabled'],
             'label': expected['label'], 'plist_path': str(path), 'installed': present,
-            'loaded': loaded, 'file_matches': matches, 'launcher_valid': launcher_valid, 'query_error': query_error,
+            'loaded': loaded, **({'disabled': disabled} if role == 'homepage' else {}),
+            'file_matches': matches, 'launcher_valid': launcher_valid, 'query_error': query_error,
             'expected_sha256': expected['sha256'], 'runtime': runtime}
 
 

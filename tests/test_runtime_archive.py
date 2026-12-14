@@ -30,7 +30,8 @@ def archive_root(identity_root, monkeypatch):
 
 def event(kind, invocation=INVOCATION, **extra):
     return {'schema_version': 1, 'event': kind, 'invocation_id': invocation,
-            'task': 'homepage', 'recorded_at': DAY + 'T23:59:00+08:00', **extra}
+            'task': 'homepage', 'recorded_at': DAY + 'T23:59:00+08:00',
+            'sequence': 1 if kind == 'START' else 2, **extra}
 
 
 def write_log(root, day=DAY, invocation=INVOCATION, *, closed=True, captured=None):
@@ -345,3 +346,171 @@ def test_verify_cannot_read_outside_archive_area_or_create_a_missing_root(identi
     root = identity_root / 'not-created'
     assert archive.verify_archive(root, '../private.tar.gz')['state'] == 'INTEGRITY_ERROR'
     assert not root.exists()
+
+
+def test_bytes_can_verify_when_archived_event_sequence_is_broken(archive_root):
+    path = archive_root / "logs/runtime" / DAY / (INVOCATION + ".jsonl")
+    data = [json.loads(line) for line in path.read_text().splitlines()]
+    data[-1]["sequence"] = 15
+    path.write_text("".join(json.dumps(v) + "\n" for v in data))
+    created = archive.archive_runtime(archive_root, date=DAY)
+    result = archive.verify_archive(archive_root, created["archive_path"])
+    assert result["byte_integrity"] == "VERIFIED" and result["state"] == "PARTIAL"
+    assert "EVENT_SEQUENCE_GAP" in result["semantic_issues"][0]["issues"]
+    from china_stock_sim.runtime.history import query_history
+    path.unlink()
+    history = query_history(archive_root, invocation_id=INVOCATION, archive=created["archive_path"],
+                            event_after=0)
+    assert history["records"][0]["state"] == "CORRUPT"
+    assert history["coverage"]["scope"] == "VERIFIED_ARCHIVE"
+
+
+@pytest.mark.parametrize('damage', [None, 'missing_exit', 'missing_written_parts', 'missing_version',
+                                    'missing_freeze_proof', 'missing_dispatch', 'missing_attempt',
+                                    'missing_receipt_time', 'false_dispatch', 'legacy'])
+def test_versioned_fields_survive_writer_live_history_and_archive(archive_root, monkeypatch, damage):
+    from china_stock_sim.runtime import history, recording
+
+    timestamp = DAY + 'T23:59:00+08:00'
+    monkeypatch.setattr(recording, '_now', lambda: timestamp)
+    declared = {'checkpoint_bytes': 1200000, 'checkpoint_root_bytes': 900,
+                'checkpoint_parts': 15, 'checkpoint_written_bytes': 4800,
+                'checkpoint_written_parts': 1, 'checkpoint_digest': 'c' * 64,
+                'required_unit_ms': 245000, 'extended_first_unit': True}
+
+    def work():
+        from china_stock_sim.market.repository import MarketRepository
+
+        (archive_root / 'market-test').mkdir()
+        repository = MarketRepository(archive_root / 'market-test')
+        actual = {'state': 'OK', 'job_id': 'old-probe', 'attempt_id': 'attempt1', 'attempts': 1,
+                  'identity': {'source': 'exchange', 'query': 'history'},
+                  'dispatched_at': timestamp, 'received_at': timestamp, 'finished_at': timestamp}
+        repository.save_state('requests', 'yield1', actual)
+        repository.save_state('requests', 'yield1', {**actual, 'state': 'PAUSED', 'pause_reason': 'BUDGET_PAUSED'})
+        repository.save_state('requests', 'yield1', {**actual, 'state': 'SUPERSEDED', 'resolved_at': timestamp,
+                                                     'resolved_job_id': 'new-probe'})
+        repository.save_state('requests', 'yield1', {**actual, 'state': 'PAUSED', 'pause_reason': 'INTERRUPTED',
+                                                     'interrupted_at': timestamp})
+        recording.emit_event('upload.transfer', tool='RSYNC', operation='TRANSFER',
+                             last_confirmed_step='STAGING', timeout_seconds=45,
+                             error_code='COMMAND_FAILED', tool_exit_code=255)
+        recording.record_backup_delivery_progress(
+            {'verification_phase': 'binding', 'verification_progress': declared},
+            run_id='round1', backup_id='capture1')
+        recording.stage('execution.freeze_commit', lambda: {
+            'state': 'APPLIED', 'plan_id': 'plan1', 'operation_id': 'op1',
+            'commit_id': 'commit1', 'confirmed_at': timestamp},
+            account_id='S1-LT', target_session=DAY)
+        return {'state': 'COMPLETE'}, 0
+
+    assert recording.run_observed(archive_root, 'workflow', work)[1] == 0
+    path, = [
+        p for p in (archive_root / 'logs/runtime' / DAY).glob('*.jsonl') if p.stem != INVOCATION]
+    rows = [json.loads(s) for s in path.read_text().splitlines()]
+    requests = [r for r in rows if r.get('kind') == 'data_request']
+    assert [r.get('dispatched') for r in requests] == [True, False, False, True]
+    assert all('dispatched_at' not in r and 'received_at' not in r for r in requests[1:3])
+    assert requests[0]['received_at'] == requests[-1]['received_at'] == timestamp
+    assert requests[0]['job_id'] == 'old-probe' and requests[2]['job_id'] == 'new-probe'
+    transfer = next(r for r in rows if r.get('kind') == 'upload.transfer')
+    progress = next(r for r in rows if r.get('kind') == 'backup.delivery_progress')
+    freeze = next(r for r in rows if r.get('stage') == 'execution.freeze_commit' and r['event'] == 'STAGE_END')
+    assert rows[0]['event_contract_version'] == 1
+    assert transfer['event_version'] == freeze['event_version'] == progress['event_version'] == 1
+    assert transfer['tool_exit_code'] == 255
+    assert progress['verification_progress'] == {**declared, 'phase': 'binding'}
+    assert freeze['result']['confirmed_at'] == timestamp
+    if damage == 'missing_exit':
+        transfer.pop('tool_exit_code')
+    elif damage == 'missing_written_parts':
+        progress['verification_progress'].pop('checkpoint_written_parts')
+    elif damage == 'missing_freeze_proof':
+        freeze['result'].pop('confirmed_at')
+    elif damage in ('missing_dispatch', 'missing_attempt', 'missing_receipt_time'):
+        requests[0].pop({'missing_dispatch': 'dispatched', 'missing_attempt': 'attempt_id',
+                         'missing_receipt_time': 'received_at'}[damage])
+    elif damage == 'false_dispatch':
+        requests[0]['dispatched'] = False
+    elif damage == 'missing_version':
+        transfer.pop('event_version')
+    elif damage == 'legacy':
+        rows[0].pop('event_contract_version')
+        for row in rows:
+            row.pop('event_version', None)
+        transfer.pop('tool_exit_code')
+    if damage:
+        path.write_bytes(b''.join(identity.encode(row) for row in rows))
+    expected = {'missing_exit': 'tool_exit_code_or_signal', 'missing_dispatch': 'dispatched',
+                'missing_attempt': 'attempt_id', 'missing_receipt_time': 'received_at',
+                'false_dispatch': 'consistent_dispatch_flag',
+                'missing_freeze_proof': 'result.confirmed_at',
+                'missing_written_parts': 'verification_progress.checkpoint_written_parts'}
+    incomplete = damage in (*expected, 'missing_version')
+    live = history.query_history(archive_root, date=DAY, invocation_id=path.stem, event_after=0)['records'][0]
+    created = archive.archive_runtime(archive_root, date=DAY)
+    verified = archive.verify_archive(archive_root, created['archive_path'])
+    assert verified['byte_integrity'] == 'VERIFIED'
+    assert verified['state'] == ('PARTIAL' if incomplete else 'READY'), verified.get('semantic_issues')
+    path.unlink()
+    copied = history.query_history(archive_root, archive=created['archive_path'],
+                                   invocation_id=path.stem, event_after=0)['records'][0]
+    for result in (live, copied):
+        assert result['state'] == 'FINISHED' and result['exit_code'] == 0
+        assert result['evidence_defect_count'] == int(incomplete), result['evidence_defects']
+        assert result['evidence_state'] == ('INCOMPLETE' if incomplete else 'RECORDED')
+        assert (result['unversioned_legacy_events'] > 0) == (damage == 'legacy')
+        if damage in expected:
+            assert expected[damage] in result['evidence_defects'][0]['missing']
+        if damage == 'missing_version':
+            assert result['evidence_defects'][0]['version'] is None
+        if damage != 'missing_written_parts':
+            item = next(e for e in result['events'] if e.get('kind') == 'backup.delivery_progress')
+            assert item['verification_progress'] == {**declared, 'phase': 'binding'}
+
+
+@pytest.mark.parametrize(('tool', 'code', 'detail', 'expected_reason', 'expected_check'), [
+    ('ssh', 255, 'Could not resolve hostname private.example', 'DNS_LOOKUP_FAILED', None),
+    ('ssh', 33, 'SCS_CHECK=ENTRY\nSCS_CHECK=STAGED_MEMBERS\nSCS_CHECK=private.example',
+     'REMOTE_VERIFICATION_FAILED', 'STAGED_MEMBERS'),
+    ('rsync', 23, 'SCS_CHECK=STAGED_MEMBERS\nprivate.example', 'RSYNC_PARTIAL_TRANSFER', None),
+])
+def test_optional_remote_check_and_safe_failure_survive_archive(
+        archive_root, monkeypatch, tool, code, detail, expected_reason, expected_check):
+    import subprocess
+    from types import SimpleNamespace
+
+    from china_stock_sim.runtime import history, recording
+
+    sync = pytest.importorskip('china_stock_sim.publishing.sync')
+    monkeypatch.setattr(recording, '_now', lambda: DAY + 'T23:59:00+08:00')
+    transport = sync.SSHTransport(SimpleNamespace(timeout_seconds=10),
+        runner=lambda argv, **_: subprocess.CompletedProcess(argv, code, '', detail))
+
+    def work():
+        with pytest.raises(sync.PublishingError):
+            transport._run([tool], operation='transfer')
+        return {'state': 'FAILED'}, 2
+
+    assert recording.run_observed(archive_root, 'upload', work)[1] == 2
+    path, = [p for p in (archive_root / 'logs/runtime' / DAY).glob('*.jsonl') if p.stem != INVOCATION]
+
+    def assert_fields(rows):
+        found, = [row for row in rows if row.get('kind') == 'upload.transfer']
+        assert found['error_code'] == 'COMMAND_FAILED' and found['tool_exit_code'] == code
+        assert found['tool'] == tool.upper() and found['operation'] == 'TRANSFER'
+        assert (found['reason'], found.get('remote_check')) == (expected_reason, expected_check)
+        assert 'private.example' not in repr(rows)
+
+    assert_fields([json.loads(line) for line in path.read_text().splitlines()])
+    live = history.query_history(archive_root, date=DAY, invocation_id=path.stem, event_after=0)['records'][0]
+    saved = archive.archive_runtime(archive_root, date=DAY)
+    verified = archive.verify_archive(archive_root, saved['archive_path'])
+    assert verified['byte_integrity'] == 'VERIFIED' and verified['state'] == 'READY'
+    path.unlink()
+    archived = history.query_history(archive_root, archive=saved['archive_path'],
+        invocation_id=path.stem, event_after=0)['records'][0]
+    for result in (live, archived):
+        assert result['evidence_state'] == 'RECORDED'
+        assert result['evidence_defect_count'] == 0 and result['exit_code'] == 2
+        assert_fields(result['events'])

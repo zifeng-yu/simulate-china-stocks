@@ -88,7 +88,7 @@ def _stock_code(value):
     return isinstance(value, str) and len(value) == 8 and value[:2] in {'SH', 'SZ', 'BJ'} and value[2:].isdigit()
 
 
-def _date(value):
+def iso_day(value):
     try:
         return value if isinstance(value, str) and date.fromisoformat(value).isoformat() == value else None
     except ValueError:
@@ -105,13 +105,13 @@ def holding_lots(report, statement, holdings):
             moves[row.get('lot_id')].append(row)
         fills = {row.get('order_id', row.get('id')): row for row in source['fills']}
         for lot in source['lots']:
-            code, acquired = lot.get('code'), _date(lot.get('acquired_date'))
+            code, acquired = lot.get('code'), iso_day(lot.get('acquired_date'))
             if not acquired or acquired > day:
                 if not acquired:
                     bad.add(code)
                 continue
             all_moves = moves.get(lot.get('lot_id', lot.get('id')), [])
-            if any(not _date(row.get('effective_date')) for row in all_moves):
+            if any(not iso_day(row.get('effective_date')) for row in all_moves):
                 bad.add(code)
                 continue
             own = [row for row in all_moves if row['effective_date'] <= day]

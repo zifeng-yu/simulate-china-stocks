@@ -136,3 +136,46 @@ def test_existing_nonpositive_sqlite_rowids_are_not_skipped(object_book, rowid):
         db.execute('INSERT INTO job_runs(rowid,id,account_id,data) VALUES(?,?,?,?)',
                    (rowid, 'legacy-row', 'S1', canonical({'proof': proof})))
     assert proof['path'] in {r['path'] for r in scan(object_book)['files']}
+
+
+def test_creation_only_row_cache_binds_db_cursor_content_and_journal(object_book, tmp_path):
+    import shutil
+    from time import monotonic
+    book = object_book
+    add_record(book, {'field': 'captured-only'})
+    capture = tmp_path / 'immutable.sqlite3'
+    shutil.copyfile(book.settings.database, capture)
+    binding = {'archive': 'daily-workflow-' + 'a' * 64, 'capture': 'c' * 64, 'rules': {}}
+    module = verification
+    progress = module.Progress(book.root, 'prefix-fixture', monotonic() + 60, binding)
+    progress.bind_capture_rows(capture)
+    with closing(readonly_connection(capture)) as db:
+        db.execute('BEGIN')
+        cold = module.ledger_closure(book.root, db, progress=progress)
+    with closing(readonly_connection(capture)) as db:
+        warm = module.ledger_closure(book.root, db, progress=progress)
+    assert cold == warm
+    assert progress.prefix_rows_reused == len(progress.data['closure']['rows']) > 0
+    assert progress.prefix_bytes_hashed == 0
+    module._CAPTURE_ROW_HASHES.clear()  # A separate process has no trusted row digests.
+    progress.bind_capture_rows(capture)
+    with closing(readonly_connection(capture)) as db:
+        assert cold == module.ledger_closure(book.root, db, progress=progress)
+    assert progress.prefix_rows_hashed > 0 and progress.prefix_bytes_hashed > 0
+    # Saved progress cannot launder an edit to a row or omit an existing row.
+    original = progress.data['closure']['rows'][0][2]
+    progress.data['closure']['rows'][0][2] = '0' * 64
+    with closing(readonly_connection(capture)) as db, pytest.raises(module.InvalidProgress):
+        module.ledger_closure(book.root, db, progress=progress)
+    progress.data['closure']['rows'][0][2] = original
+    with sqlite3.connect(capture) as db:
+        db.execute("UPDATE job_runs SET data='{}' WHERE id='proof'")
+    with closing(readonly_connection(capture)) as db:
+        assert progress.row_cache(db) is None
+        with pytest.raises(module.InvalidProgress):
+            module.ledger_closure(book.root, db, progress=progress)
+    with closing(readonly_connection(capture)) as db:
+        progress.bind_capture_rows(capture)
+        assert progress.row_cache(db) is not None
+        capture.with_name(capture.name + '-journal').touch()
+        assert progress.row_cache(db) is None

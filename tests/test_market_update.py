@@ -158,6 +158,26 @@ def collect(root, sources, clock, wanted=None, **options):
     return MarketUpdater(root, providers=sources, clock=clock, **options).run(wanted or request())
 
 
+def test_opt_in_index_history_checks_all_sessions_and_only_selected_benchmark(
+        market_root, sources, clock):
+    wanted = request(candidates=(), history_sessions=20, include_indices=True)
+    first = collect(market_root, sources, clock, wanted)
+    assert len(first["indices"]) == 3 and first["state"] == "COMPLETE"
+    history_start = first["sessions"][0]
+    sources["tencent"].omitted_prices.add(("SH000300", history_start))
+    second = collect(market_root, sources, clock, wanted, index_history_code="SH000300")
+    assert second["state"] == "PARTIAL" and len(second["indices"]) == 1
+    assert second["indices"][0]["issues"] == [
+        {"kind": "MISSING_BAR", "code": "SH000300", "date": history_start}]
+    sources["tencent"].omitted_prices.clear()
+    clock.advance(1)
+    third = collect(market_root, sources, clock, wanted, index_history_code="SH000300",
+                    refresh=True)
+    assert third["state"] == "COMPLETE"
+    assert len(MarketDataService(market_root).prices("SH000300", history_start, AS_OF,
+                                                    index=True).data) == 20
+
+
 def history_calls(sources):
     return [
         params
@@ -491,3 +511,74 @@ def test_long_window_is_segmented_and_budget_resume_never_repeats_completed_days
         len(fixture_sessions(params["start_date"], params["end_date"])) < 500 for params in calls
     )
     assert len(MarketRepository(market_root).select("bar", code="SH600000")) == 500
+
+
+@pytest.mark.parametrize("case", ["overnight", "past_gap", "next_gap", "explicit", "expired", "short_future",
+                                  "failed_adapter", "refresh", "repair", "index_loss", "new_business_day"])
+def test_calendar_missing_future_suffix_requires_a_recent_exact_source(market_root, case):
+    from china_stock_sim.market.storage import digest
+
+    clock = Clock()
+    clock.now = datetime.fromisoformat("2026-11-24T00:00:00+08:00")
+    calls = []
+    source = FakeSource("baostock", clock, calls)
+    providers = {"baostock": source, "tencent": FakeSource("tencent", clock, calls)}
+    source.omitted_calendar = {"2027-01-01", "2027-01-02"}
+    if case in {"past_gap", "next_gap"}:
+        source.omitted_calendar.add("2026-11-22" if case == "past_gap" else "2026-11-24")
+    if case == "short_future":
+        source.omitted_calendar.update(r["calendar_date"] for r in fixture_days("2026-11-27", "2026-12-31"))
+    repo = MarketRepository(market_root)
+    wanted = request("2026-11-23", history_sessions=3, candidates=(), include_indices=True)
+    for i in range(31 if case == "overnight" else 2):
+        if i:
+            clock.advance(8*3600+1 if case == "expired" else 900)
+            if case == "index_loss":
+                with repo.connection(write=True) as db:
+                    db.execute("delete from observations where kind='calendar' and session='2026-12-31'")
+            if case == "failed_adapter":
+                prior = next(r for r in repo.states("requests").values() if r["identity"]["query"] == "calendar")
+                ident = {**prior["identity"], "adapter": "different"}
+                repo.save_state("requests", digest(ident), {**prior, "identity": ident, "state": "FAILED"})
+            if case == "new_business_day":
+                clock.now = datetime.fromisoformat("2026-11-24T20:00:00+08:00")
+                wanted = request("2026-11-24", history_sessions=3, candidates=(), include_indices=True)
+        calls.clear()
+        result = collect(market_root, providers, clock, wanted, reuse_business_session=case!="explicit",
+                         refresh=bool(i and case=="refresh"), repair=bool(i and case=="repair"))
+        hit = bool(i and case == "overnight")
+        assert sum(q == "calendar" for _, q, _ in calls) == int(not hit)
+        assert ("calendar_tail_reuse" in result) == hit
+    rows = repo.select("calendar", start="2027-01-01", end="2027-01-02", cutoff=clock())
+    assert not rows
+    if case == "overnight":
+        with repo.connection() as db:
+            assert db.execute("select count(*) from observations where kind='calendar'").fetchone()[0] == 589
+
+
+def test_provider_charge_tracks_only_real_dispatches(market_root, sources, clock):
+    calls = sources['baostock'].calls
+    before = []
+    def charge():
+        before.append(len(calls))
+    wanted = request(holdings=('SZ000001',), history_sessions=1)
+    for _ in range(3):
+        collect(market_root, sources, clock, wanted, max_requests=3, before_provider_request=charge)
+    assert before == list(range(len(calls))) and len(calls) > 0
+
+
+def test_short_slice_tail_never_dispatches_or_counts_a_provider_failure(market_root, sources, clock, monkeypatch):
+    from china_stock_sim.market import update
+    with monkeypatch.context() as patch:
+        patch.setattr(update.time, "monotonic", lambda: 0.0 if not sources["baostock"].calls else 57.0)
+        first = collect(market_root, sources, clock, budget_seconds=60)
+    counts = first["request_counts"]
+    assert counts["dispatched"] == counts["succeeded"] == 1 and not counts["failed"]
+    assert counts["budget_paused"] > 0
+    from china_stock_sim.market.repository import MarketRepository
+    observed = MarketRepository(market_root).states('requests')
+    success, = [row for row in observed.values() if row['state'] == 'OK']
+    assert success['dispatched'] and success['dispatched_at'] <= success['received_at'] <= success['finished_at']
+    assert all('dispatched_at' not in row for row in observed.values() if row['state'] == 'PAUSED')
+    assert any(i.get("reason") == "SLICE_TOO_SHORT" for i in first["issues"])
+    assert collect(market_root, sources, clock)["state"] == "COMPLETE"

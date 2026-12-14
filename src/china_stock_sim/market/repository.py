@@ -4,7 +4,7 @@ import fcntl
 import hashlib
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime
@@ -16,7 +16,34 @@ from china_stock_sim.config import local_path
 from china_stock_sim.market.contracts import aware_time
 from china_stock_sim.market.storage import digest, read_json, write_json
 
-KINDS = {"bar", "index", "calendar", "security", "event", "event_batch", "coverage", "factor", "pool"}
+KINDS = {"bar", "index", "calendar", "security", "event", "event_batch", "coverage", "factor", "pool", "pool_selection",
+         "disclosure", "disclosure_coverage", "disclosure_document"}
+
+
+_MARKET_TABLES = (
+    (
+        "CREATE TABLE IF NOT EXISTS observations ( id TEXT PRIMARY KEY, kind TEXT NOT NULL, "
+        "record_key TEXT NOT NULL, code TEXT NOT NULL, session TEXT NOT NULL, available_at TEXT "
+        "NOT NULL, fetched_at TEXT NOT NULL, provider TEXT NOT NULL, raw_ref TEXT NOT NULL, "
+        "payload TEXT NOT NULL, checksum TEXT NOT NULL, UNIQUE(kind,record_key,id) )"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS observation_lookup ON "
+        "observations(kind,code,session,available_at)"
+    ),
+    (
+        "CREATE TABLE IF NOT EXISTS requests ( request_id TEXT PRIMARY KEY, detail TEXT NOT NULL )"
+    ),
+    (
+        "CREATE TABLE IF NOT EXISTS jobs ( job_id TEXT PRIMARY KEY, detail TEXT NOT NULL )"
+    ),
+)
+
+QUERY_INDEXES = {
+    "market_event_source": "ON observations(raw_ref) WHERE kind IN ('event','event_batch')",
+    "market_request_state": "ON requests(json_extract(detail,'$.state'))",
+    "market_job_state": "ON jobs(json_extract(detail,'$.state'))",
+}
 
 
 class CorruptData(ValueError):
@@ -109,27 +136,21 @@ class MarketRepository:
             schema = connection.execute("PRAGMA user_version").fetchone()[0]
             if schema not in ({0, 1} if write else {1}):
                 raise CorruptData("不支持的数据索引格式")
-            if write:
-                connection.executescript("""
-                    CREATE TABLE IF NOT EXISTS observations (
-                        id TEXT PRIMARY KEY, kind TEXT NOT NULL, record_key TEXT NOT NULL,
-                        code TEXT NOT NULL, session TEXT NOT NULL, available_at TEXT NOT NULL,
-                        fetched_at TEXT NOT NULL, provider TEXT NOT NULL, raw_ref TEXT NOT NULL,
-                        payload TEXT NOT NULL, checksum TEXT NOT NULL,
-                        UNIQUE(kind,record_key,id)
-                    );
-                    CREATE INDEX IF NOT EXISTS observation_lookup
-                        ON observations(kind,code,session,available_at);
-                    CREATE TABLE IF NOT EXISTS requests (
-                        request_id TEXT PRIMARY KEY, detail TEXT NOT NULL
-                    );
-                    CREATE TABLE IF NOT EXISTS jobs (
-                        job_id TEXT PRIMARY KEY, detail TEXT NOT NULL
-                    );
-                    PRAGMA user_version=1;
-                """)
-            elif connection.execute("PRAGMA user_version").fetchone()[0] != 1:
-                raise CorruptData("不支持的数据索引格式")
+            if write and schema == 0:
+                connection.execute("BEGIN IMMEDIATE")
+                # Another writer may have finished creating the store before this lock.
+                schema = connection.execute("PRAGMA user_version").fetchone()[0]
+                if schema == 0:
+                    if connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                        raise CorruptData("未标记的已有行情库需要显式维护")
+                    for statement in _MARKET_TABLES:
+                        connection.execute(statement)
+                    _install_query_indexes(connection)
+                    connection.execute("PRAGMA user_version=1")
+                elif schema != 1:
+                    raise CorruptData("不支持的数据索引格式")
+                # sqlite3.backup needs an idle destination, including a newly opened store.
+                connection.commit()
             yield connection
             if write:
                 connection.commit()
@@ -229,6 +250,41 @@ class MarketRepository:
             if (aware_time(raw["fetched_at"]) != aware_time(value["fetched_at"])
                     or raw["provider"] != value["provider"]):
                 raise CorruptData("数据取得时间或来源与原件不符")
+            if value["kind"] == "disclosure_document":
+                from china_stock_sim.common.evidence_objects import verify
+
+                try:
+                    if value["payload"]["pdf"] != raw["disclosure_blob"]:
+                        raise ValueError("公告正文引用不一致")
+                    origin = value["payload"].get("attachment_source")
+                    if origin != raw.get("disclosure_attachment"):
+                        raise ValueError("公告正文取得来源不一致")
+                    if origin and (origin["provider"] != value["provider"] or
+                                   ("match_ref" in origin and (
+                                       origin["match_ref"] not in raw["dependencies"] or
+                                       aware_time(origin["match_available_at"]) >
+                                       aware_time(value["available_at"])))):
+                        raise ValueError("备用正文来源或可用时点不一致")
+                    verify(self.root, raw["disclosure_blob"], max_bytes=6 * 1024 * 1024)
+                    historical = (value["payload"].get("financial_context") or {}).get("historical_only") or {}
+                    if historical.get("attestation_ref"):
+                        ref = historical["attestation_ref"]
+                        if ref not in raw["dependencies"]:
+                            raise ValueError("鉴证原件未绑定到公告正文")
+                        support = self._validated_raw(ref)
+                        fact = value["payload"]["financial_context"]["cost_reclassification"]
+                        if (support["code"] != value["code"] or support["date"] != value["session"]
+                                or support["assertion_sha256"] != digest(fact) or fact["years"] != historical["years"]
+                                or fact["issuer_code"] != value["code"][2:] or fact["signed_on"] > value["session"]
+                                or support["document_id"] == value["payload"]["document_id"]
+                                or support["coverage_ref"] != historical.get("coverage_ref")
+                                or support["dependencies"] != [support["coverage_ref"], support["source_page_ref"]]
+                                or max(aware_time(support[key]) for key in ("fetched_at", "coverage_available_at", "published_at"))
+                                > aware_time(value["available_at"])):
+                            raise ValueError("鉴证原件主体、日期或可用时间不符")
+                        verify(self.root, support["disclosure_blob"], max_bytes=6 * 1024 * 1024)
+                except (ValueError, KeyError, OSError) as exc:
+                    raise CorruptData("公告正文原件缺失或损坏") from exc
             if value["kind"] == "event":
                 self._validate_tax_sources(value, raw, verified)
         return value
@@ -313,30 +369,39 @@ class MarketRepository:
         with self.connection() as connection:
             if connection is None:
                 return []
-            rows = connection.execute("SELECT * FROM observations WHERE " + " AND ".join(clauses)
-                                      + " ORDER BY available_at DESC,rowid DESC", parameters).fetchall()
-        seen, result, verified = set(), [], {}
-        for row in rows:
-            if latest and row["record_key"] in seen:
-                continue
-            seen.add(row["record_key"])
-            result.append(self._decode(row, verify=verify, verified=verified))
+            where = " AND ".join(clauses)
+            if latest:
+                rows = self._latest_rows(connection, where, parameters)
+            else:
+                rows = connection.execute("SELECT * FROM observations WHERE " + where
+                                          + " ORDER BY available_at DESC,rowid DESC", parameters)
+            selected = rows.fetchall()
+        verified = {}
+        result = [self._decode(row, verify=verify, verified=verified) for row in selected]
         return sorted(result, key=lambda row: (row["code"], row["session"], row["id"]))
+
+    @staticmethod
+    def _latest_rows(connection, where, parameters):
+        # Rank only row identities. Fetch large payloads after the cutoff and
+        # rowid tie-break have selected the visible revision for each key.
+        # Unary + preserves the stored TEXT key and lets SQLite choose the
+        # selective code/date index instead of scanning a whole kind for ordering.
+        sql = ("SELECT * FROM observations WHERE rowid IN (SELECT rid FROM ("
+               "SELECT rowid AS rid, row_number() OVER (PARTITION BY +record_key "
+               "ORDER BY available_at DESC,rowid DESC) AS position FROM observations "
+               "WHERE " + where + ") WHERE position=1) "
+               "ORDER BY available_at DESC,rowid DESC")
+        return connection.execute(sql, parameters)
 
     def security_freshness(self, cutoff):
         """Verify latest visible security facts, retaining only the update summary."""
         upper = aware_time(cutoff).astimezone(ZoneInfo("UTC")).isoformat()
-        seen, references = set(), set()
+        references = set()
         latest = None
         with self.connection() as connection:
             if connection is not None:
-                rows = connection.execute(
-                    "SELECT * FROM observations WHERE kind='security' AND available_at<=? "
-                    "ORDER BY available_at DESC,rowid DESC", (upper,))
+                rows = self._latest_rows(connection, "kind='security' AND available_at<=?", (upper,))
                 for row in rows:
-                    if row["record_key"] in seen:
-                        continue
-                    seen.add(row["record_key"])
                     fact = self._decode(row, verify=False)
                     fetched = fact["fetched_at"][:10]
                     if latest is None or fetched > latest:
@@ -370,11 +435,26 @@ class MarketRepository:
 
             source = detail.get('identity', {})
             source = source if isinstance(source, dict) else {}
+            timing = {key: detail[key] for key in ('attempts', 'retry_failures', 'started_at',
+                      'finished_at', 'next_retry_at', 'server_retry_at', 'attempt_id', 'grant_ms',
+                      'remaining_ms', 'source_ms', 'dispatched_at', 'received_at', 'dispatched') if key in detail}
+            status = detail.get('state')
+            interrupted = status == 'PAUSED' and detail.get('pause_reason') == 'INTERRUPTED'
+            if status == 'SUPERSEDED' or status == 'PAUSED' and not interrupted:
+                # This transition may copy old state. It never dispatched another request.
+                for key in ('attempt_id', 'grant_ms', 'remaining_ms', 'source_ms', 'dispatched_at', 'received_at'):
+                    timing.pop(key, None)
+                started = timing.pop('started_at', None)
+                timing.update(dispatched=False, observed_at=detail.get('resolved_at') or started,
+                              previous_attempt_finished_at=timing.pop('finished_at', None))
+            elif timing.get('dispatched_at'):
+                timing['dispatched'] = True
+            if interrupted:
+                timing['observed_at'] = detail.get('interrupted_at')
             emit_event('data_request', request_id=identity, source=source.get('source'),
-                category=source.get('query'), status=detail.get('state'),
-                error_code=detail.get('category') or detail.get('pause_reason'),
-                **{key: detail[key] for key in ('attempts', 'retry_failures', 'started_at',
-                    'finished_at', 'next_retry_at', 'server_retry_at') if key in detail})
+                       category=source.get('query'), status=status,
+                       job_id=detail.get('resolved_job_id') if status == 'SUPERSEDED' else detail.get('job_id'),
+                       error_code=None if status == 'SUPERSEDED' else detail.get('pause_reason') or detail.get('category'), **timing)
 
     def request_state(self, identity):
         """Read one request inside the updater's already validated writer session."""
@@ -386,13 +466,17 @@ class MarketRepository:
                     return json.loads(row[0])
         return {}
 
-    def states(self, table: str) -> dict:
+    def states(self, table: str, *, statuses=()) -> dict:
         if table not in {"requests", "jobs"}:
             raise ValueError("未知任务表")
         with self.connection() as connection:
             if connection is None:
                 return {}
-            return {row[0]: json.loads(row[1]) for row in connection.execute(f"SELECT * FROM {table}")}
+            sql = f"SELECT * FROM {table}"
+            if statuses:
+                placeholders = ",".join("?" for _ in statuses)
+                sql += f" WHERE json_extract(detail,'$.state') IN ({placeholders}) ORDER BY rowid"
+            return {row[0]: json.loads(row[1]) for row in connection.execute(sql, statuses)}
 
     def freeze(self, content: dict, observation_ids: list[str]) -> dict:
         self.by_ids(observation_ids)
@@ -433,3 +517,29 @@ class MarketRepository:
                   "reason": reason, "at": timestamp()}
         write_json(destination.with_suffix(".reason.json"), record)
         return record
+
+
+def _install_query_indexes(db):
+    installed = []
+    for name, definition in QUERY_INDEXES.items():
+        sql = f"CREATE INDEX {name} {definition}"
+        existing = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()
+        if existing is None:
+            db.execute(sql)
+            installed.append(name)
+        elif existing[0] != sql:
+            raise CorruptData(f"行情查询索引定义不一致: {name}")
+    return installed
+
+
+def install_query_indexes(repository):
+    """Explicit, atomic maintenance of optional lookup indexes on existing facts."""
+    if not repository.path.is_file():
+        return {"state": "NOT_FOUND"}
+    with repository.writer(), closing(sqlite3.connect(repository.path.as_uri() + "?mode=rw",
+                                                    uri=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+            raise CorruptData("不支持的数据索引格式")
+        installed = _install_query_indexes(db)
+    return {"state": "APPLIED" if installed else "ALREADY_APPLIED", "installed": installed}

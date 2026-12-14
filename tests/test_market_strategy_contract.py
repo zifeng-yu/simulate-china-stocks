@@ -9,6 +9,7 @@ from inspect import Parameter, signature
 from types import SimpleNamespace
 
 import pytest
+from file_snapshots import file_bytes
 
 from china_stock_sim.market.base import MarketDataReader
 from china_stock_sim.market.cli import execute, register_commands
@@ -87,11 +88,6 @@ def consume_prices(reader: MarketDataReader, facts, size: int) -> DataResult:
     return reader.signal_prices(CODE, facts.end, size=size, knowledge_cutoff=facts.cutoff)
 
 
-def bytes_at(root):
-    return {str(path.relative_to(root)): path.read_bytes()
-            for path in root.rglob("*") if path.is_file()}
-
-
 def block_external_work(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("A read-only strategy input query attempted network/subprocess/collection")
@@ -109,7 +105,7 @@ def test_public_reader_custom_window_preserves_default_purposes_and_is_read_only
     assert params["size"].default == 121
     assert params["size"].kind == Parameter.KEYWORD_ONLY
     assert params["knowledge_cutoff"].kind == Parameter.KEYWORD_ONLY
-    before = bytes_at(facts.repository.root)
+    before = file_bytes(facts.repository.root)
     block_external_work(monkeypatch)
 
     custom = consume_prices(facts.reader, facts, 42)
@@ -123,7 +119,7 @@ def test_public_reader_custom_window_preserves_default_purposes_and_is_read_only
                    for row in result.data)
         assert set(facts.coverage_ids) <= set(result.observation_ids)
     assert default == rules
-    assert bytes_at(facts.repository.root) == before
+    assert file_bytes(facts.repository.root) == before
     assert not (facts.repository.root / "configs").exists()
     assert not list(facts.repository.root.rglob("ledger.sqlite3"))
 

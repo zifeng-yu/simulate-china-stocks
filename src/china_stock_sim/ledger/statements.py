@@ -15,7 +15,14 @@ from china_stock_sim.ledger.queries import (
     latest_statements,
     pending_cases,
 )
-from china_stock_sim.ledger.statement_inputs import _projection, proposal_comparison_scope
+from china_stock_sim.ledger.statement_inputs import (
+    _coverage_query,
+    _previous_events,
+    _projection,
+    observation_proposal_change_only,
+    proposal_comparison_scope,
+    proposal_coverage,
+)
 from china_stock_sim.market.calendar import TradingCalendar
 from china_stock_sim.market.contracts import aware_time, session_date
 
@@ -49,7 +56,7 @@ def _financial_value(value, field=None):
     return value
 
 
-def _statement_semantics(statement, proposal_scope=None):
+def _statement_semantics(statement, proposal_scope=None, *, previous=None):
     """Full daily economics plus consumed input meaning; audit timing stays historical."""
     ignored = {'id', 'statement_revision', 'account_revision', 'report_status',
         'knowledge_cutoff', 'snapshot_ids', 'data_evidence', 'processed_at',
@@ -59,9 +66,19 @@ def _statement_semantics(statement, proposal_scope=None):
         value[table] = [_economic_record(row) for row in statement.get(table, ())]
     queries = []
     for item in statement.get('data_evidence', ()):
+        result = item['result']
+        if previous is not None and item['method'] == 'events':
+            earlier = _previous_events(previous, item['kwargs']['code'])
+            def covered():
+                code, day = item['kwargs']['code'], statement['session']
+                old, new = (_coverage_query(row, code, day) for row in (previous, statement))
+                return bool(old and new and proposal_coverage(old['result'], new['result'], code, day))
+            if observation_proposal_change_only(earlier, result, statement['session'], proposal_scope,
+                                              coverage=covered):
+                result = earlier
         queries.append({'method': item['method'], 'kwargs': {
             key: child for key, child in item['kwargs'].items() if key != 'knowledge_cutoff'},
-            'result': _projection(item['method'], item['result'], statement['session'], proposal_scope)})
+            'result': _projection(item['method'], result, statement['session'], proposal_scope)})
     value['input_semantics'] = sorted(queries, key=canonical)
     return canonical(_financial_value(value))
 
@@ -399,7 +416,7 @@ class StatementsMixin:
             original = tx.get('daily_nav', current['id']) if current else None
             scope = proposal_comparison_scope(tx) if original is not None else None
             if (original is not None
-                    and _statement_semantics(original, scope) == _statement_semantics(statement, scope)):
+                    and _statement_semantics(original, scope) == _statement_semantics(statement, scope, previous=original)):
                 progressed = self._advance_statement_progress(tx, day, original, cutoff)
                 if not progressed:
                     return {'state': 'ALREADY_APPLIED', 'statement': original,

@@ -9,6 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from china_stock_sim.market.calendar import TradingCalendar
+from china_stock_sim.market.conflict_watch import update_conflict_watch
 from china_stock_sim.market.contracts import DataRequest, aware_time
 from china_stock_sim.market.event_collection_reuse import EventCollectionReuse
 from china_stock_sim.market.freshness import collection_floor, coverage_freshness_issues
@@ -18,7 +19,9 @@ from china_stock_sim.market.quality import normalize_bars, normalize_code, norma
 from china_stock_sim.market.repository import KINDS, CorruptData, MarketRepository, timestamp
 from china_stock_sim.market.service import MarketDataService
 from china_stock_sim.market.settings import load_market_settings
-from china_stock_sim.market.storage import digest, read_json
+from china_stock_sim.market.storage import digest, read_json, write_json
+from china_stock_sim.runtime.evening_timing import measured_call
+from china_stock_sim.runtime.recording import emit_event
 
 _SOURCE_FAILURE_THRESHOLD = 3
 _SOURCE_COOLDOWN_SECONDS = 60
@@ -195,7 +198,7 @@ def _put_event_coverage(repository, payload, source_responses, *, assembled_at, 
 class MarketUpdater:
     def __init__(self, root: Path, *, providers=None, download=True, refresh=False, repair=False,
                  max_requests=None, budget_seconds=None, clock=None, reuse_business_session=False,
-                 historical=False):
+                 historical=False, index_history_code=None, before_provider_request=None):
         settings = load_market_settings(root)
         self.root, self.config = settings.root, settings.config
         self.repository = MarketRepository(self.root)
@@ -204,12 +207,16 @@ class MarketUpdater:
         self.providers = providers if providers is not None else provider_registry(
             self.config["request_timeout_seconds"])
         self.benchmarks = settings.benchmarks
+        if index_history_code is not None and index_history_code not in self.benchmarks:
+            raise ValueError("补采历史的指数不在既有基准范围")
+        self.index_history_code = index_history_code
         self.download, self.refresh, self.repair = download, refresh, repair
         self.reuse_business_session = reuse_business_session
         self.historical = historical
         self.event_reuse = None
         if repair and not download:
             raise ValueError("缓存修复需要显式允许下载")
+        self.before_provider_request = before_provider_request
         self.maximum = max_requests if max_requests is not None else self.config["max_requests_per_run"]
         self.budget = budget_seconds if budget_seconds is not None else self.config["max_run_seconds"]
         if type(self.maximum) is not int or not 1 <= self.maximum <= 1000:
@@ -228,14 +235,26 @@ class MarketUpdater:
 
     def _resolve_blocked_requests(self, key, identity):
         """Valid new/cached evidence resolves blocked keys from older adapters."""
-        for old_key, old in self.repository.states("requests").items():
+        statuses = ("FAILED", "RUNNING", "PAUSED")
+        # During automatic collection the writer already enumerated these keys
+        # under this same lock. A different adapter key cannot be added by a peer.
+        index = getattr(self, "calendar_blockers", None)
+        if index is None:
+            prior = self.repository.states("requests", statuses=statuses).items()
+        else:
+            group = digest({field: identity[field] for field in ("source", "query", "params")})
+            prior = [(other, self.repository.request_state(other)) for other in index.get(group, ())
+                     if other != key]
+        for old_key, old in prior:
             old_identity = old.get("identity", {})
             if (old_key != key and old.get("state") in {"FAILED", "RUNNING", "PAUSED"}
                     and all(old_identity.get(field) == identity[field]
                             for field in ("source", "query", "params"))):
-                old.update(state="SUPERSEDED", superseded_by=key,
+                old.update(state="SUPERSEDED", superseded_by=key, resolved_job_id=self.job_id,
                            resolved_at=self.clock().isoformat())
                 self.repository.save_state("requests", old_key, old)
+                if index is not None:
+                    index[group].discard(old_key)
 
     def _request_identity(self, source, query, params):
         return {"source": source, "adapter": getattr(self.providers.get(source), "adapter_version", "1"),
@@ -280,7 +299,7 @@ class MarketUpdater:
         if source not in self.providers:
             self.job["issues"].append({"kind": "SOURCE_UNAVAILABLE", "source": source})
             self.repository.save_state("requests", key, {**previous, "identity": identity,
-                "state": "PAUSED", "pause_reason": "SOURCE_UNAVAILABLE",
+                "state": "PAUSED", "pause_reason": "SOURCE_UNAVAILABLE", "job_id": self.job_id,
                 "started_at": self.clock().isoformat(), "attempts": previous.get("attempts", 0),
                 "retry_failures": retry_failures})
             return None
@@ -291,16 +310,24 @@ class MarketUpdater:
             self.job["issues"].append({"kind": "SOURCE_COOLDOWN", **identity,
                                        "next_retry_at": retry_at.isoformat()})
             self.repository.save_state("requests", key, {**previous, "identity": identity,
-                "state": "PAUSED", "pause_reason": "SOURCE_COOLDOWN", "retryable": True,
+                "state": "PAUSED", "pause_reason": "SOURCE_COOLDOWN", "job_id": self.job_id, "retryable": True,
                 "next_retry_at": retry_at.isoformat(), "started_at": self.clock().isoformat(),
                 "attempts": previous.get("attempts", 0), "retry_failures": retry_failures})
             return None
-        if self.calls >= self.maximum or time.monotonic() - self.started >= self.budget:
-            self.job["issues"].append({"kind": "BUDGET_PAUSED", **identity})
+        remaining = self.budget - (time.monotonic() - self.started)
+        normal = self.config["request_timeout_seconds"]
+        unit = digest([source, identity["adapter"], query])
+        sample = self.durations.get(unit)
+        needed = min(normal, max(1.0, sample * 1.5 + 0.25) if sample else normal,
+                     max(1, self.budget - 1))
+        if self.calls >= self.maximum or remaining < needed:
+            reason = "BUDGET_PAUSED" if self.calls >= self.maximum or remaining <= 0 else "SLICE_TOO_SHORT"
+            self.job["request_counts"]["budget_paused"] += 1
+            self.job["issues"].append({"kind": "BUDGET_PAUSED", "reason": reason, "required_seconds": needed, **identity})
             # Pausing is persistent unfinished work, even if old facts exist.
             # It consumes no provider attempt and retains successful evidence.
             self.repository.save_state("requests", key, {**previous, "identity": identity,
-                "state": "PAUSED", "pause_reason": "BUDGET_PAUSED",
+                "state": "PAUSED", "pause_reason": reason, "job_id": self.job_id, "required_seconds": needed,
                 "started_at": self.clock().isoformat(), "attempts": previous.get("attempts", 0),
                 "retry_failures": retry_failures})
             return None
@@ -309,11 +336,16 @@ class MarketUpdater:
             self.job["issues"].append({"kind": "COOLDOWN", "next_retry_at": previous["next_retry_at"],
                                        **identity})
             return None
+        if self.before_provider_request is not None:
+            self.before_provider_request()
         self.calls += 1
-        state = {"identity": identity, "attempts": previous.get("attempts", 0) + 1,
+        state = {"identity": identity, "job_id": self.job_id, "attempts": previous.get("attempts", 0) + 1,
                  "retry_failures": retry_failures,
                  "state": "RUNNING", "started_at": self.clock().isoformat()}
+        state.update(attempt_id=digest([key, state["attempts"], self.job_id]), grant_ms=int(min(normal, remaining)*1000),
+                     remaining_ms=max(0, int(remaining*1000)))
         response = None
+        dispatched = False
         try:
             self.repository.save_state("requests", key, state)
             self._state()
@@ -321,7 +353,16 @@ class MarketUpdater:
             if hasattr(provider, "timeout"):
                 provider.timeout = max(0.1, min(self.config["request_timeout_seconds"],
                                                self.budget - (time.monotonic() - self.started)))
-            response = provider.fetch(query, params)
+            dispatch = time.monotonic()
+            dispatched = True
+            state["dispatched_at"] = self.clock().isoformat()
+            self.job["request_counts"]["dispatched"] += 1
+            try:
+                response = measured_call('source', provider.fetch, query, params)
+                state['received_at'] = self.clock().isoformat()
+            finally:
+                elapsed = max(0.001, time.monotonic() - dispatch)
+                state['source_ms'] = int(elapsed * 1000)
             reference = self.repository.save_raw(response)
             if min_fetched_at is not None and not (
                     min_fetched_at <= aware_time(response["fetched_at"]) <= self.clock()):
@@ -329,6 +370,8 @@ class MarketUpdater:
             result = consume(response)
             state.update(state="OK", retry_failures=0,
                          finished_at=self.clock().isoformat(), raw_reference=reference)
+            self.durations[unit] = min(normal, max(elapsed, (sample or 0) * 0.75))
+            self.job["request_counts"]["succeeded"] += 1
             self.seen[key] = result
             self.source_failures[source] = 0
             self.source_retry_at.pop(source, None)
@@ -337,7 +380,7 @@ class MarketUpdater:
             # source/query/params, without deleting the prior error or evidence.
             self._resolve_blocked_requests(key, identity)
         except KeyboardInterrupt:
-            state.update(state="PAUSED", pause_reason="INTERRUPTED",
+            state.update(state="PAUSED", pause_reason="INTERRUPTED", dispatched=dispatched,
                          interrupted_at=self.clock().isoformat())
             self.repository.save_state("requests", key, state)
             self._state()
@@ -346,7 +389,10 @@ class MarketUpdater:
             category = getattr(exc, "category", None) or ("NETWORK" if isinstance(exc, ProviderError) and exc.retryable else
                         "CONFIGURATION" if isinstance(exc, ProviderError) else
                         "UNPUBLISHED" if str(exc).startswith("UNPUBLISHED") else "FORMAT")
-            if category == "NETWORK":
+            if dispatched:
+                self.job["request_counts"]["failed"] += 1
+            state["finished_at"] = self.clock().isoformat()
+            if category in {"NETWORK", "TLS_REJECTED"}:
                 self.source_failures[source] = self.source_failures.get(source, 0) + 1
                 if self.source_failures[source] >= _SOURCE_FAILURE_THRESHOLD:
                     self.source_retry_at[source] = self.clock() + timedelta(
@@ -354,7 +400,7 @@ class MarketUpdater:
             else:
                 self.source_failures[source] = 0
                 self.source_retry_at.pop(source, None)
-            retryable = category in {"NETWORK", "UNPUBLISHED"}
+            retryable = category in {"NETWORK", "UNPUBLISHED", "LOCAL_TIMEOUT", "TLS_REJECTED"}
             state["retry_failures"] = retry_failures + 1 if retryable else 0
             delay = (self.config["retry_delays_seconds"][min(state["retry_failures"] - 1,
                        len(self.config["retry_delays_seconds"]) - 1)] if retryable else 3600)
@@ -366,11 +412,15 @@ class MarketUpdater:
                     seconds=exc.retry_after_seconds)).isoformat()
             if response:
                 state["rejected_raw_reference"] = self.repository.save_raw(response)
-            self.job["issues"].append({"kind": category, "reason": str(exc), **identity,
+            diagnostic = {k: getattr(exc, k) for k in ("transport_reason", "transport_phase")
+                          if getattr(exc, k, None)}
+            state.update(diagnostic)
+            self.job["issues"].append({"kind": category, "reason": str(exc), **identity, **diagnostic,
                 "next_retry_at": state["next_retry_at"],
                 **({"server_retry_at": state["server_retry_at"]}
                    if state.get("server_retry_at") else {})})
             self.seen[key] = None
+        state["dispatched"] = dispatched
         self.repository.save_state("requests", key, state)
         self._state()
         return self.seen[key]
@@ -405,11 +455,44 @@ class MarketUpdater:
         end = (date.fromisoformat(request.as_of) + timedelta(days=40)).isoformat()
         if self.historical and request.history_sessions == 1 and not request.include_indices:
             start = end = request.as_of
-        existing = self.service.calendar(knowledge_cutoff=self.clock(), start=start, end=end)
+        now = self.clock()
+        existing = self.service.calendar(knowledge_cutoff=now, start=start, end=end)
         rows = existing.data if existing.ready else []
-        coverage = TradingCalendar(rows).between(start, end)
+        calendar = TradingCalendar(rows)
+        coverage = calendar.between(start, end)
         if coverage.ready and not self.refresh:
-            return TradingCalendar(rows)
+            return calendar
+        params = {"start_date": start, "end_date": end}
+        last_known = max(calendar.days, default="")
+        if (self.reuse_business_session and self.download and not self.historical
+                and not self.refresh and not self.repair and calendar.days.get(request.as_of)
+                and calendar.window(request.as_of, request.history_sessions).ready
+                and sum(day > request.as_of for day in coverage.data) >= 5
+                and all(issue["date"] > last_known for issue in coverage.issues)):
+            identity = self._request_identity("baostock", "calendar", params)
+            previous = self.repository.request_state(digest(identity))
+            proof = rows[-1]["_provenance"]
+            fetched = aware_time(proof["fetched_at"])
+            scope_key = digest({k: identity[k] for k in ("source", "query", "params")})
+            if (self.calendar_blockers is not None and scope_key not in self.calendar_blockers
+                    and previous.get("state") == "OK" and previous.get("identity") == identity
+                    and previous.get("raw_reference") == proof["raw_ref"]
+                    and all(row["_provenance"]["raw_ref"] == proof["raw_ref"] for row in rows)
+                    and max(collection_floor(request.as_of), now - timedelta(hours=8)) <= fetched <= now):
+                # Verify that the suffix is absent in the actual response too.
+                try:
+                    raw = self.repository.read_validated_raw(proof["raw_ref"])
+                    raw_days = TradingCalendar([{"date": normalize_date(row["calendar_date"]),
+                        "is_trading_day": row["is_trading_day"]} for row in raw["rows"]])
+                    identical = (raw.get("provider") == identity["source"]
+                                 and raw.get("adapter_version") == identity["adapter"]
+                                 and raw_days.days == calendar.days)
+                except (OSError, KeyError, ValueError, TypeError):
+                    identical = False
+                if identical:
+                    self.job["calendar_tail_reuse"] = {"known_through": last_known,
+                        "requested_through": end, "source_fetched_at": proof["fetched_at"]}
+                    return calendar
         # Request one bounded calendar span; daily security data remain independently incremental.
         def consume(response):
             raw = response["rows"]
@@ -421,11 +504,11 @@ class MarketUpdater:
             # A source can publish only part of the requested future range; preserve what is known.
             self.repository.put("calendar", normalized, response, key_fields=["date"])
             return calendar
-        self._request("baostock", "calendar", {"start_date": start, "end_date": end}, consume)
+        self._request("baostock", "calendar", params, consume)
         facts = self.service.calendar(knowledge_cutoff=self.clock(), start=start, end=end)
         return TradingCalendar(facts.data if facts.ready else [])
 
-    def _securities(self, as_of):
+    def _securities(self):
         from china_stock_sim.market.universe import normalize_securities
 
         latest, references = self.repository.security_freshness(self.clock())
@@ -532,7 +615,7 @@ class MarketUpdater:
             return [{"code": code, **issue} for issue in stale]
         # A failed or interrupted refresh can invalidate otherwise eligible cached coverage.
         coverage_time = aware_time(coverage.data["_provenance"]["fetched_at"])
-        for previous in self.repository.states("requests").values():
+        for previous in self.repository.states("requests", statuses=("FAILED", "RUNNING", "PAUSED")).values():
             identity = previous.get("identity", {})
             params = identity.get("params", {})
             relevant = params.get("code") == code and (
@@ -565,38 +648,39 @@ class MarketUpdater:
                 self.job["issues"].extend(issues)
                 return False
         all_ok, evidence = True, []
+        def consume(response, batch_key, normalize, **extra):
+            # A real successful source response is required even if its economic values are identical.
+            # The new raw/check time remains in coverage; the previous unaltered interpretation is authoritative.
+            reuse = self.event_reuse
+            if reuse and reuse.equivalent_batch(code, batch_key, response, end):
+                self.job["unchanged_source_batches"] = self.job.get("unchanged_source_batches", 0) + 1
+                return response
+            records = normalize(response["rows"], code, response["fetched_at"],
+                                raw_reference=self.repository.save_raw(response))
+            normalized_at = self.clock()
+            members, observations = _put_normalized_events(self.repository, records, response, normalized_at)
+            batch = _put_normalized_event_batch(self.repository, {"code": code, "date": end,
+                "batch_key": batch_key, "members": members, "scope": "reported_distributions", **extra},
+                response, observations, normalized_at)
+            if reuse:
+                reuse.remember_batch(code, batch_key, response, batch)
+            return response
+
         for year in range(date.fromisoformat(start).year, date.fromisoformat(end).year + 1):
-            def consume(response, event_year=year):
+            def dividend(response, event_year=year):
                 required = {"code", "dividOperateDate", "dividCashPsBeforeTax"}
                 if not required.issubset(response["fields"]):
                     raise ValueError("分红源字段缺失")
-                records = normalize_baostock_events(response["rows"], code, response["fetched_at"],
-                                                    raw_reference=self.repository.save_raw(response))
-                normalized_at = self.clock()
-                members, observations = _put_normalized_events(
-                    self.repository, records, response, normalized_at)
-                _put_normalized_event_batch(self.repository, {"code": code, "date": end,
-                    "batch_key": f"baostock:{event_year}", "members": members,
-                    "scope": "reported_distributions", "year": event_year}, response,
-                    observations, normalized_at)
-                return response
+                return consume(response, f"baostock:{event_year}", normalize_baostock_events, year=event_year)
             response = self._request("baostock", "dividends", {"code": code, "year": year},
-                                     consume, reuse_today=not self.repair,
-                                     min_fetched_at=freshness_floor)
+                                     dividend, reuse_today=not self.repair, min_fetched_at=freshness_floor)
             if response is None:
                 all_ok = False
             else:
                 evidence.append(response)
+
         def future(response):
-            records = normalize_eastmoney_events(response["rows"], code, response["fetched_at"],
-                                                 raw_reference=self.repository.save_raw(response))
-            normalized_at = self.clock()
-            members, observations = _put_normalized_events(
-                self.repository, records, response, normalized_at)
-            _put_normalized_event_batch(self.repository, {"code": code, "date": end,
-                "batch_key": "eastmoney:all", "members": members,
-                "scope": "reported_distributions"}, response, observations, normalized_at)
-            return response
+            return consume(response, "eastmoney:all", normalize_eastmoney_events)
         announced = self._request("eastmoney", "events", {"code": code}, future,
                                   reuse_today=not self.repair,
                                   min_fetched_at=freshness_floor)
@@ -619,16 +703,24 @@ class MarketUpdater:
         validate_as_of(request.as_of, self.clock())
         self.calls, self.seen, self.started = 0, {}, time.monotonic()
         self.source_failures, self.source_retry_at = {}, {}
+        self.duration_path = self.repository.path.parent / "market-request-duration.json"
         self.job_id = digest({"request": asdict(request), "at": self.clock().isoformat(),
                               "pid": os.getpid(), "started": self.started})
-        self.job = {"job_id": self.job_id, "state": "RUNNING", "as_of": request.as_of,
+        self.job = {"job_id": self.job_id,
+                    "request_counts": dict(dispatched=0, succeeded=0, failed=0, budget_paused=0), "state": "RUNNING", "as_of": request.as_of,
                     "state_scope": "requested_fact_collection_not_trading_readiness",
                     "requested_codes": list(request.ordered_codes), "started_at": self.clock().isoformat(),
                     "pid": os.getpid(), "issues": [], "securities": [], "indices": [],
-                    "event_conflicts": [],
+                    "event_conflicts": [], "conflict_observations": [], "event_conflict_checked_codes": [],
                     "pending_event_ranges": [asdict(item) for item in request.pending_event_ranges]}
         with (self.repository.writer(), self.repository.validation_scope() as validation,
               self.service.repository.validation_scope(validation)):
+            try:
+                saved = read_json(self.duration_path) if self.duration_path.exists() else {}
+                self.durations = {k: v for k, v in saved.items()
+                                  if isinstance(k, str) and type(v) in (float, int) and 0 < v <= 7200}
+            except (OSError, AttributeError, ValueError):
+                self.durations = {}
             # Holding the exclusive writer lock proves no earlier market writer
             # is active. Preserve its evidence, but do not leave stale RUNNING flags.
             reuse_events = (self.reuse_business_session and self.download
@@ -636,7 +728,8 @@ class MarketUpdater:
             blocked_requests = {}
             self.event_reuse = None
             for table in ("jobs", "requests"):
-                for identity, old in self.repository.states(table).items():
+                statuses = ("FAILED", "RUNNING", "PAUSED") if reuse_events and table == "requests" else ("RUNNING",)
+                for identity, old in self.repository.states(table, statuses=statuses).items():
                     if old.get("state") == "RUNNING" and not (
                             table == "jobs" and identity == self.job_id):
                         old.update(state="PAUSED", pause_reason="INTERRUPTED_PREVIOUS_RUN",
@@ -650,6 +743,7 @@ class MarketUpdater:
                             continue
                         scope = {field: previous.get(field) for field in ("source", "query", "params")}
                         blocked_requests.setdefault(digest(scope), set()).add(identity)
+            self.calendar_blockers = blocked_requests if reuse_events else None
             if reuse_events:
                 try:
                     self.event_reuse = EventCollectionReuse(self, blocked_requests)
@@ -676,7 +770,7 @@ class MarketUpdater:
                 if request.price_codes and sessions and (not self.historical or any(
                         not self.service.security(code, knowledge_cutoff=self.clock()).ready
                         for code in request.pending_orders)):
-                    self._securities(request.as_of)
+                    self._securities()
                 for code in request.ordered_codes:
                     wants_prices = code in request.price_codes
                     has_prices = wants_prices and bool(sessions)
@@ -729,11 +823,22 @@ class MarketUpdater:
                                 and all(item["state"] == "READY"
                                         for item in security["pending_event_ranges"])):
                             reuse.remember(code, event_ranges)
-                        self.job["event_conflicts"].extend(
-                            {"code": code, "event_id": issue["event_id"],
-                             "details": issue["details"]}
-                            for issue in events.issues if issue.get("kind") == "EVENT_CONFLICT"
-                        )
+                        checked = (bool(event_ranges) and event_refresh_complete and events.state in {"READY", "CONFLICT"}
+                                   and security["event_coverage"] in {"READY", "NOT_REQUESTED"}
+                                   and all(item["state"] == "READY" for item in security["pending_event_ranges"]))
+                        if checked:
+                            self.job["event_conflict_checked_codes"].append(code)
+                        conflict_facts = events.data if isinstance(events.data, list) else []
+                        for conflict, changed_value in update_conflict_watch(
+                                self.repository.root, code, conflict_facts, self.job_id, self.clock().isoformat(),
+                                complete=checked):
+                            self.job["event_conflicts"].append({k: conflict[k] for k in ("code", "event_id", "details")})
+                            self.job["conflict_observations"].append(conflict)
+                            if changed_value:
+                                emit_event("market.event_conflict", job_id=self.job_id, operation_id=conflict["event_id"],
+                                           session=request.as_of, source_identity=digest(list(events.observation_ids)),
+                                           input_hash=conflict["value_fingerprint"], observed_at=self.clock().isoformat(),
+                                           reason="CONFLICTING_EVENT_EVIDENCE")
                     self.job["securities"].append(security)
                     self._state()
                 if request.include_indices:
@@ -742,17 +847,22 @@ class MarketUpdater:
                     index_sessions = ([previous_index_session.data, sessions[-1]]
                                       if previous_index_session and previous_index_session.ready
                                       else sessions[-1:])
-                    for code in self.benchmarks:
+                    benchmarks = self.benchmarks
+                    if self.index_history_code:
+                        benchmarks, index_sessions = (self.index_history_code,), sessions
+                    for code in benchmarks:
                         if not index_sessions:
                             self.job["indices"].append({"code": code, "prices": "WAITING_DATA",
                                                        "issues": calendar_issues})
                             continue
                         self._prices(code, index_sessions, index=True)
-                        result = self.service.index_quote(
-                            code,
-                            sessions[-1],
-                            knowledge_cutoff=self.clock(),
-                        )
+                        if self.index_history_code:
+                            result = self.service.prices(
+                                code, index_sessions[0], index_sessions[-1],
+                                knowledge_cutoff=self.clock(), index=True)
+                        else:
+                            result = self.service.index_quote(
+                                code, sessions[-1], knowledge_cutoff=self.clock())
                         self.job["indices"].append({"code": code, "prices": result.state,
                                                     "issues": list(result.issues)})
                 # Success describes the requested facts, not the separate trading application.
@@ -783,10 +893,16 @@ class MarketUpdater:
                     self.job["event_collection_reuse_hits"] = self.event_reuse.hits
                     self.event_reuse = None
                 self._state()
+                if self.durations and self.calls:
+                    try:
+                        write_json(self.duration_path, self.durations)
+                    except OSError:
+                        pass  # The next run falls back to the configured provider limit.
 
 
 def import_preparation(
-    root: Path, *, as_of: str | None = None, activate_pool=True, effective_from=None
+    root: Path, *, as_of: str | None = None, activate_pool=True, effective_from=None,
+    selection_only=False, publication_clock=timestamp
 ) -> dict:
     """Validate the consumed preparation facts before importing any observations.
 
@@ -898,6 +1014,15 @@ def import_preparation(
     elif ready:
         raise CorruptData("就绪行情缺少冻结候选池依据")
 
+    effective = normalize_date(effective_from or state["effective_as_of"])
+    if effective < state["effective_as_of"]:
+        raise ValueError("候选池生效日期不能早于准备截止日")
+    if selection_only:
+        if not pool or not selected or effective <= state["effective_as_of"]:
+            raise CorruptData("后继选股证据或生效日期无效")
+        with repository.writer():
+            return _publish_selection(repository, state, pool, sources, effective, publication_clock)
+
     prepared_bars = {}
     for code, item in ready.items():
         reference = f"data/normalized/preparation/{run_id}/{code}.json"
@@ -977,9 +1102,6 @@ def import_preparation(
     activate = activate_pool and pool is not None and state.get("price_ready") is True
     if activate and set(normalize_code(row["code"]) for row in pool["selected"]) != set(ready):
         raise CorruptData("不能启用含未就绪证券的候选池")
-    effective = normalize_date(effective_from or state["effective_as_of"])
-    if effective < state["effective_as_of"]:
-        raise ValueError("候选池生效日期不能早于准备截止日")
     count = 0
     with repository.writer():
         for kind, records, raw, key_fields in entries:
@@ -989,29 +1111,47 @@ def import_preparation(
                 repository.put(kind, records, raw, key_fields=key_fields)
             count += len(records)
         if activate:
-            dependencies = [
-                repository.save_raw(sources[key]) for key in sorted(pool["dependencies"])
-            ]
-            raw = {
-                "provider": "pool_selection",
-                "adapter_version": "1",
-                "fetched_at": pool["frozen_at"],
-                "pool": pool,
-                "source_run": run_id,
-                "dependencies": dependencies,
-            }
-            repository.put(
-                "pool",
-                [
-                    {
-                        "date": state["effective_as_of"],
-                        "code": "",
-                        "selected": pool["selected"],
-                        "excluded": pool["excluded"],
-                        "frozen_at": pool["frozen_at"],
-                        "effective_from": effective,
-                    }
-                ],
-                raw,
-            )
+            _publish_selection(repository, state, pool, sources, effective, publication_clock)
     return {"state": "IMPORTED", "records": count, "event_conflicts": event_conflicts}
+
+
+def _publish_selection(repository, state, pool, sources, effective, clock):
+    session = state["effective_as_of"]
+    existing = repository.select("pool", start=session, end=session, latest=False, verify=False)
+    for observation in existing:
+        facts = observation["payload"]
+        if facts.get("effective_from") != effective:
+            continue
+        if (facts.get("frozen_at") != pool["frozen_at"] or facts["selected"] != pool["selected"]
+                or facts.get("selection_sha256", digest(pool)) != digest(pool)):
+            raise CorruptData("同一生效日已有不同的冻结股票池")
+        repository.by_ids([observation["id"]])
+        return {"state": "POOL_PUBLISHED", "observation_id": observation["id"],
+                "available_at": observation["available_at"], "effective_from": effective}
+    # Source validation and large object writes precede the time of publication.
+    dependencies = [repository.save_raw(sources[key]) for key in sorted(pool["dependencies"])]
+    raw = {"provider": "pool_selection", "adapter_version": "2",
+           "fetched_at": pool["frozen_at"], "pool": pool, "source_run": state["run_id"],
+           "dependencies": dependencies}
+    selection = {"date": session, "code": "", "effective_from": effective,
+                 "selection_sha256": digest(pool), "frozen_at": pool["frozen_at"]}
+    staged = repository.put("pool_selection", [selection], raw)
+    sealed, = repository.by_ids(staged)
+    available = clock()
+    available = available.isoformat() if hasattr(available, "isoformat") else available
+    if aware_time(available) < aware_time(pool["frozen_at"]):
+        raise CorruptData("共享发布时钟早于选股冻结")
+    payload = {"date": session, "code": "", "selected": pool["selected"],
+               "excluded": pool["excluded"], "frozen_at": pool["frozen_at"],
+               "effective_from": effective, "available_at": available,
+               "selection_sha256": digest(pool)}
+    receipt = {**raw, "fetched_at": available, "selection_observation_id": sealed["id"]}
+    ids = repository.put("pool", [payload], receipt)
+    confirmed, = repository.by_ids(ids)
+    observed = clock()
+    observed = observed.isoformat() if hasattr(observed, "isoformat") else observed
+    emit_event("market.pool_publication", session=session, target_session=effective,
+               pool_observation_id=confirmed["id"], input_hash=digest(pool), pool_member_count=len(pool["selected"]),
+               published_at=confirmed["available_at"], confirmed_at=observed)
+    return {"state": "POOL_PUBLISHED", "observation_id": confirmed["id"],
+            "available_at": confirmed["available_at"], "effective_from": effective}

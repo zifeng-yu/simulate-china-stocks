@@ -7,11 +7,17 @@ import json
 import os
 import re
 from copy import deepcopy
+from datetime import datetime
 from html import escape
+from time import monotonic, time
 
 from china_stock_sim.common.accounts import select_account
 from china_stock_sim.ledger import LedgerService
-from china_stock_sim.market.storage import atomic_text
+from china_stock_sim.ledger.decision_evidence import report_document_scope, verification_scope
+from china_stock_sim.ledger.kernel import ledger_lock
+from china_stock_sim.ledger.report_inputs import ReportDeferred, report_inputs
+from china_stock_sim.market.storage import atomic_text, digest
+from china_stock_sim.reporting import account_cache as cache
 from china_stock_sim.reporting.audit import (
     account_filename,
     audit_account,
@@ -24,11 +30,12 @@ from china_stock_sim.reporting.presentation import (
     report_path,
     strategy_label,
 )
+from china_stock_sim.reporting.report_market import ReportMarket, display_evidence
 from china_stock_sim.reporting.trading_data import build_trading_view
 from china_stock_sim.reporting.trading_history import build_trading_history
 from china_stock_sim.reporting.trading_interaction import TRADING_SCRIPT
 from china_stock_sim.reporting.trading_presentation import when
-from china_stock_sim.reporting.trading_ui import render_account
+from china_stock_sim.reporting.trading_ui import render_account, target_label
 from china_stock_sim.runtime.recording import stage
 
 _LEDGER_THEME = '''
@@ -57,7 +64,7 @@ def apply_ledger_theme(html):
         end += len(marker)
     chrome = ('<header class="ledger-header" data-report-kind="LEDGER_REPORT"><div>'
         '<div class="brand">SIMULATE CHINA STOCKS</div><h1>交易看板</h1>'
-        '<p class="subtitle">每日账本 · 资金、持仓与交易记录</p></div>'
+        '<p class="subtitle">北京时间 <span id="trade-clock">待核</span><br>交易快照 <span id="trade-sample">待核</span></p></div>'
         '<nav class="actions" aria-label="看板导航"><a class="button primary" href="../index.html">运行首页 ↗</a>'
         '<a class="button" href="#account">切换账户</a></nav></header>'
         '<div class="account-toolbar"><div><h2>账户概览</h2>'
@@ -184,6 +191,12 @@ def public_history(history):
     return result
 
 
+def _write_if_changed(path, value):
+    if path.is_file() and _publication_hash(path) == hashlib.sha256(value.encode()).hexdigest():
+        return
+    atomic_text(path, value)
+
+
 def write_history_csv(settings, history):
     """Complete original fills, with explicit scope/snapshot; never export a truncated list."""
     if not history.get('complete'):
@@ -206,45 +219,114 @@ def write_history_csv(settings, history):
     body = '\ufeff' + stream.getvalue()
     suffix = hashlib.sha256(body.encode('utf-8')).hexdigest()[:16]
     name = account_filename(history['account_id']) + '-all-trades-' + suffix + '.csv'
-    atomic_text(report_path(settings, settings.report.parent / name), body)
+    _write_if_changed(report_path(settings, settings.report.parent / name), body)
     return name
 
 
-def write_ledger_report(settings, snapshot, *, ledger=None):
+def _account_report(settings, ledger, account, sources, version, deadline, evidence):
+    inputs = sources.accounts[account]
+    start, wall, bytes_before = monotonic(), time(), evidence['bytes_read']
+    reuse_metrics = {key: evidence.get(key, 0) for key in (
+        'report_proofs_recovered', 'inventory_projections_recovered', 'proof_rehash_bytes')}
+    cached, reason = cache.lookup(settings.root, account, inputs, version, deadline=deadline)
+    snapshots = audits = snapshot_bytes = audit_bytes = 0
+    if cached is not None:
+        report, audit, output, head = cached
+    else:
+        cache.warm_units(ledger, account, sources, deadline)
+        cache.budget(deadline)
+        snapshot_start = evidence['bytes_read']
+        report = stage('report.account_snapshot', lambda: ledger.report_snapshot(
+            account, mode='recent', include_trading_history=True), account_id=account)
+        snapshots = 1
+        snapshot_bytes = evidence['bytes_read'] - snapshot_start
+        if (report['account_revision'], report['report_revision']) != inputs.versions:
+            raise ReportDeferred('REPORT_INPUT_CHANGED')
+        audit_start = evidence['bytes_read']
+        audit = stage('report.audit', lambda: audit_account(settings.root, report, materialize=False),
+                      account_id=account)
+        audits = 1
+        audit_bytes = evidence['bytes_read'] - audit_start
+        # Stable public JSON also fixes the ordering of embedded JSON and human audit fields.
+        audit = json.loads(json.dumps(audit, ensure_ascii=True, sort_keys=True, allow_nan=False))
+        audit_id = hashlib.sha256(json.dumps(audit, ensure_ascii=True, allow_nan=False).encode()).hexdigest()[:24]
+        output = cache.audit_path(settings.root, account, audit_id)
+        stage('report.audit_exports', lambda: write_audit_report(settings.root, output, audit), account_id=account)
+        report = {**report, 'account': homepage_account(report['account']),
+                  'statements': homepage_statements(report['statements'])}
+        try:
+            head = cache.checkpoint(settings.root, account, inputs, version, report, audit, output)
+        except (ValueError, OSError):
+            head = None
+        report = cache.display_projection(report)
+    elapsed = monotonic() - start
+    metrics = {'reason': reason, 'full_snapshots': snapshots, 'full_audits': audits,
+               'cache_hits': int(cached is not None), 'evidence_bytes': evidence['bytes_read'] - bytes_before,
+               'snapshot_bytes': snapshot_bytes, 'audit_bytes': audit_bytes,
+               'source_sampled_at': head['sampled_at'] if head else report['snapshot_at'],
+               'active_ms': round(elapsed * 1000), 'sleep_ms': max(0, round((time()-wall-elapsed)*1000)),
+               'checkpoint_bytes': head['payload_bytes'] if head else 0}
+    metrics.update({key: evidence.get(key, 0) - before for key, before in reuse_metrics.items()})
+    stage('report.account_result', lambda: metrics, account_id=account)
+    return report, audit, output, head, metrics
+
+
+def _display_identity(settings, version):
+    return digest([version, settings.default_account, settings.raw['reporting']])
+
+
+def write_ledger_report(settings, snapshot, *, ledger=None, deadline=None, capture_id=None,
+                        planning=None, planning_guard=None):
     if snapshot['state'] == 'INITIALIZED_NOT_RUNNING':
         write_initial_report(settings, snapshot)
         return {'state': snapshot['state'], 'published': []}
     selection = select_account(snapshot['accounts'], settings.default_account)
     ledger = ledger or LedgerService(settings)
-    reports = stage('report.account_snapshots', lambda: [
-        ledger.report_snapshot(a['account_id'], mode='recent', include_trading_history=True)
-        for a in sorted(snapshot['accounts'], key=lambda row: row['account_id'])])
-    published = [{'account_id': r['account']['account_id'], 'report_revision': r['report_revision'],
-                  'account_revision': r['account_revision']} for r in reports]
-    for item in published:
-        current = ledger.revision_state(item['account_id'])
-        if any(current[k] != item[k] for k in ('report_revision', 'account_revision')):
-            raise RuntimeError('采样期间报表修订已变化')
+    with (cache.slice_progress(), report_document_scope(), verification_scope(settings.root, persist=True) as evidence,
+          display_evidence(ledger.market) as raw, report_inputs(ledger) as inputs):
+        if set(inputs.accounts) != {row['account_id'] for row in snapshot['accounts']}:
+            raise ReportDeferred('REPORT_INPUT_CHANGED')
+        return stage('report.assemble', lambda: _assemble(settings, selection, ledger, inputs, deadline, evidence, raw,
+                                                               capture_id, planning, planning_guard))
+
+
+def _assemble(settings, selection, ledger, inputs, deadline, evidence, raw, capture_id=None,
+              planning=None, planning_guard=None):
+    fragments = []
+    version, display_version = cache.code_identity()
     sections, options, embedded_reports, history_scripts = [], [], [], []
-    assets, aliases = [], []
-    quote_cache = {}
-    display_cutoff = max((r['snapshot_at'] for r in reports), default=ledger._now().isoformat())
-    for report in reports:
+    assets, aliases, published = [], [], []
+    heads, metrics, quote_cache, expected_assets = {}, {}, {}, {}
+    prepared = {}
+    for identity in inputs.accounts:
+        cache.budget(deadline)
+        inputs.check()
+        prepared[identity] = _account_report(settings, ledger, identity, inputs, version, deadline, evidence)
+    inputs.check()
+    display_cutoff = ledger._now().isoformat()
+    market = ReportMarket(ledger.market, display_cutoff)
+    for identity, scope in inputs.accounts.items():
+        cache.budget(deadline)
+        report, audit, audit_output, head, metrics[identity] = prepared.pop(identity)
+        heads[identity] = head
         account = report['account']
-        identity = account['account_id']
-        audit = stage('report.audit', lambda: audit_account(settings.root, report, materialize=False),
-                      account_id=identity)
-        file_name = account_filename(identity) + '-audit.json'
-        audit_hash = hashlib.sha256(json.dumps(audit, ensure_ascii=True, allow_nan=False).encode()).hexdigest()
-        audit_output = settings.root / 'reports/strategies' / audit_hash[:24] / file_name
-        stage('report.audit_exports', lambda: write_audit_report(settings.root, audit_output, audit),
-              account_id=identity)
-        assets.extend((audit_output, audit_output.with_suffix('.html')))
+        report['steps'] = scope.steps
+        report['snapshot_at'] = account['snapshot_at'] = display_cutoff
+        account['last_rendered_revision'] = scope.rendered
+        if isinstance(report.get('trading_history_projection'), dict):
+            report['trading_history_projection'] = {
+                **report['trading_history_projection'], 'snapshot_at': display_cutoff}
+        published.append({'account_id': identity, 'report_revision': report['report_revision'],
+                          'account_revision': report['account_revision']})
+        audit_html = audit_output.with_suffix('.html')
+        expected_assets[audit_output] = head['audit_json'] if head else _publication_hash(audit_output)
+        expected_assets[audit_html] = head['audit_html'] if head else _publication_hash(audit_html)
+        assets.extend((audit_output, audit_html))
         aliases.extend((path, path.parent.parent / path.name) for path in assets[-2:])
         audit_href = escape(os.path.relpath(audit_output, settings.report.parent), quote=True)
         audit_view_href = escape(os.path.relpath(audit_output.with_suffix('.html'), settings.report.parent), quote=True)
-        trading = build_trading_view(report, market=ledger.market,
-            knowledge_cutoff=display_cutoff, quote_cache=quote_cache)
+        trading = stage('report.market_display', lambda: build_trading_view(report, market=market,
+            knowledge_cutoff=display_cutoff, quote_cache=quote_cache, audit=audit), account_id=identity)
         embedded_reports.append(homepage_report({**{key: report[key] for key in (
             'account', 'account_revision', 'report_revision', 'snapshot_at', 'statements')},
             'audit': audit, 'orders': audit['orders'], 'fills': audit['fills'], 'trading': trading}))
@@ -254,8 +336,6 @@ def write_ledger_report(settings, snapshot, *, ledger=None):
             + json.dumps(public_history(history), ensure_ascii=False, allow_nan=False).replace('<', '\\u003c') + '</script>')
         history_csv_name = write_history_csv(settings, history)
         current = report['statements'][-1] if report['statements'] else {}
-        options.append(f'<option value="{escape(identity)}"' + (
-            ' selected' if identity == selection['account_id'] else '') + f'>{escape(identity)}</option>')
         stream = io.StringIO(newline='')
         identity_fields = ['strategy_id', 'strategy_version', 'provenance_mode', 'decision_id',
             'account_policy_id', 'account_policy_hash', 'strategy_implementation_hash', 'input_hash']
@@ -275,22 +355,60 @@ def write_ledger_report(settings, snapshot, *, ledger=None):
             statements.append({**row, 'strategy_label': strategy_label(historical)})
         csv_body = '\ufeff' + stream.getvalue()
         stem = f'{account_filename(identity)}-r{report["report_revision"]}'
-        csv_identity = hashlib.sha256(csv_body.encode()).hexdigest()[:24]
+        csv_digest = hashlib.sha256(csv_body.encode()).hexdigest()
+        csv_identity = csv_digest[:24]
         csv_name = 'generations/' + csv_identity + '/' + stem + '.csv'
         csv_path = settings.report.parent / csv_name
-        atomic_text(report_path(settings, csv_path), csv_body)
+        _write_if_changed(report_path(settings, csv_path), csv_body)
         aliases.append((csv_path, settings.report.parent / (stem + '.csv')))
-        assets.extend((csv_path, settings.report.parent / history_csv_name))
+        assets.append(csv_path)
+        expected_assets[csv_path] = csv_digest
+        if history_csv_name:
+            path = settings.report.parent / history_csv_name
+            assets.append(path)
+            expected_assets[path] = path.stem.rsplit('-', 1)[-1]
         indices = []
         if current:
             for code in settings.raw['reporting']['benchmark_codes']:
-                result = ledger.market.index_quote(code, current['session'])
+                result = market.index_quote(code, current['session'])
                 quote = result.data if isinstance(result.data, dict) else {}
                 indices.append({'code': code, 'date': current['session'], 'state': result.state,
                                 'close': quote.get('close'), 'change_percent': quote.get('change_percent')})
-        content = render_account(report, audit, trading, statements=statements, csv_name=csv_name,
+        account_planning = None
+        if planning and planning.get('target') and account.get('simulation_start_session') and account['simulation_start_session'] <= planning['target']:
+            deadline_at = datetime.fromisoformat(planning['target'] + 'T09:00:00+08:00')
+            account_planning = (planning if planning.get('account') == identity else
+                                {'target': planning['target'], 'state': ('MISSED_PENDING' if
+                                 datetime.fromisoformat(display_cutoff) >= deadline_at else 'PENDING')})
+        if (account_planning and account.get('strategy_id') == 'LLM-Daily'
+                and not any(row.get('target_session') == account_planning['target'] for row in audit.get('plans', ()))):
+            import sqlite3
+            from contextlib import closing
+
+            from china_stock_sim.ledger.model_planning_view import checked_model_planning
+            from china_stock_sim.ledger.store import readonly_connection
+
+            try:
+                with closing(readonly_connection(settings.database)) as db:
+                    db.execute('BEGIN')
+                    model = checked_model_planning(settings.root, db, identity, account_planning['target'], display_cutoff)
+            except (OSError, sqlite3.Error):
+                model = {'state': 'MODEL_EVIDENCE_UNKNOWN'}
+            if model and account_planning['state'] != 'MISSED_PENDING':
+                account_planning = {**account_planning, 'state': model['state'], 'model_planning': model}
+        target_note = (f'目标 {account_planning["target"]} · {target_label(audit, trading, account_planning)}'
+                       if account_planning else '目标待确认')
+        option_text = f'{identity} · 估值 {current.get("session") or "待核"} · {target_note}'
+        options.append(f'<option value="{escape(identity)}"' + (
+            ' selected' if identity == selection['account_id'] else '') + f'>{escape(option_text)}</option>')
+        arguments = dict(planning=account_planning, report=report, audit=audit, view=trading, statements=statements, csv_name=csv_name,
             audit_href=audit_href, audit_view_href=audit_view_href, indices=indices,
             history=history, history_csv_name=history_csv_name)
+        if capture_id:
+            content = f'<!--workflow-account-{len(fragments)}-->'
+            fragments.append(arguments)
+        else:
+            content = render_account(**arguments)
         sections.append(f'<section data-account="{escape(identity)}" data-history-id="{escape(history_id, quote=True)}"' + (
             '' if identity == selection['account_id'] else ' hidden') + '>' + content + '</section>')
     generated = ledger._now().isoformat()
@@ -298,26 +416,82 @@ def write_ledger_report(settings, snapshot, *, ledger=None):
     body += ''.join(options) + '</select></label>'
     if selection['fallback']:
         body += '<p class="notice">默认账户不可用，已按账户 ID 稳定排序选择 ' + escape(selection['account_id']) + '。</p>'
+    if planning and planning.get('target'):
+        from china_stock_sim.runtime.net_display import target_timing, timing_text
+
+        target = planning['target']
+        try:
+            previous = ledger.market.calendar_operation('previous_session', target, knowledge_cutoff=generated)
+            business_day = previous.data if previous.ready else None
+        except (AttributeError, OSError, ValueError, RuntimeError, TypeError):
+            business_day = None
+        metric = target_timing(settings.root, business_day, target, generated)
+        body += (f'<p class="notice">{escape(timing_text(metric))} · 目标 {escape(target)} 09:00 截止冻结'
+                 + f' · 本页采样 {escape(when(generated))}</p>')
+    if planning and planning.get('account'):
+        names = {"MODEL_FAILED": "模型规划失败，尚未冻结", "WAITING_SOURCE": "等待新公告或日期窗口",
+                 "RETRY_PENDING": "等待来源复核或下次重试", "FROZEN": "已冻结", "PENDING": "等待规划", "WAITING_EVIDENCE": "额度耗尽，等待可用本地证据",
+                 "MISSED_PENDING": "已过截止，待登记", "MISSED_CUTOFF": "截止缺单"}
+        gaps = "、".join(f"{row['date']} {row['market']}" for row in planning["gaps"])
+        detail = f"。待核 {gaps}" if gaps else ""
+        body += ('<p class="notice" data-plan-status="' + escape(planning["state"]) + '">'
+                 + escape(f'{planning["account"]} · {planning["target"]} · {names[planning["state"]]}'
+                          f'。截止 {planning["target"]} 09:00{detail}。采样 {when(generated)}') + '</p>')
     body += ''.join(sections)
     body += f'<footer>最后生成（北京时间）：<time id="updated" datetime="{escape(generated)}">{escape(when(generated))}</time><br><span id="age"></span> 页面只展示已保存账本，刷新不会发起采集或交易。</footer>'
     body += '<script type="application/json" id="report-data">' + json.dumps(embedded_reports, ensure_ascii=False).replace('<', '\\u003c') + '</script>'
     body += ''.join(history_scripts)
     body += '<script>' + TRADING_SCRIPT + '</script></main></body></html>'
-    result = {'state': 'LEDGER_REPORT', 'published': published}
+    result = {'state': 'LEDGER_REPORT', 'published': published, 'account_metrics': metrics}
     # The stable HTML is the switch. Its references already exist and will
     # continue to work for readers who loaded an earlier generation.
-    stage('report.switch', lambda: atomic_text(
-        report_path(settings, settings.report), apply_ledger_theme(body)))
-    for source, alias in aliases:
-        if alias.is_symlink():
-            raise ValueError('报表旧地址不能通过符号链接改名')
-        with source.open(encoding='utf-8', newline='') as stream:
-            atomic_text(report_path(settings, alias), stream.read())
-    manifest = {'published': published,
-                'files': {str(path.relative_to(settings.root)): _publication_hash(path)
-                          for path in (settings.report, *assets, *(alias for _, alias in aliases))}}
-    atomic_text(report_path(settings, settings.report.parent / '.publication.json'),
-                json.dumps(manifest, ensure_ascii=False, sort_keys=True) + '\n')
+    styled = apply_ledger_theme(body)
+    def switch():
+        cache.budget(deadline)
+        if cache.code_identity() != (version, display_version):
+            raise ReportDeferred('REPORT_INPUT_CHANGED')
+        with ledger_lock(settings.root):
+            inputs.check()
+            if any(head and not cache.proof_current(settings.root, inputs.accounts[account], head)
+                   for account, head in heads.items()):
+                raise ReportDeferred('REPORT_INPUT_CHANGED')
+            if raw is not None:
+                raw.check(market)
+            hashes = {p: _publication_hash(report_path(settings, p)) for p in assets}
+            if any(not hashes[p].startswith(expected) for p, expected in expected_assets.items()):
+                raise ReportDeferred('REPORT_ASSET_CHANGED')
+            inputs.check()
+            if planning_guard is not None and planning_guard() != planning:
+                raise ReportDeferred('REPORT_INPUT_CHANGED')
+            if capture_id:
+                from china_stock_sim.reporting.delivery import pin
+                pin(settings, capture_id, body, fragments, hashes, published)
+                inputs.check()
+                return
+            atomic_text(report_path(settings, settings.report), styled)
+            hashes[settings.report] = hashlib.sha256(styled.encode()).hexdigest()
+            for source, alias in aliases:
+                if alias.is_symlink():
+                    raise ValueError('报表旧地址不能通过符号链接改名')
+                destination = report_path(settings, alias)
+                if not destination.is_file() or _publication_hash(destination) != hashes[source]:
+                    with source.open(encoding='utf-8', newline='') as stream:
+                        atomic_text(destination, stream.read())
+                hashes[alias] = hashes[source]
+            manifest = {'published': published, 'planning': planning,
+                        'files': {str(path.relative_to(settings.root)): sha for path, sha in hashes.items()}}
+            path = report_path(settings, settings.report.parent / '.publication.json')
+            atomic_text(path, json.dumps(manifest, ensure_ascii=False, sort_keys=True) + '\n')
+            if all(heads.values()) and market.capture() is not None:
+                binding = {'manifest': _publication_hash(path), 'display': _display_identity(settings, display_version),
+                           'accounts': {account: [digest(head), inputs.accounts[account].delivery]
+                                        for account, head in heads.items()}, 'market': market.capture()}
+                try:
+                    cache.save_receipt(settings.root, 'release.json', binding)
+                except (OSError, ValueError):
+                    pass  # Delivery is complete. A missing checkpoint only prevents reuse.
+            inputs.check()
+    stage('report.switch', switch)
     return result
 
 
@@ -326,7 +500,7 @@ def _publication_hash(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def recover_ledger_report(settings, ledger):
+def recover_ledger_report(settings, ledger, *, planning=None):
     """Reuse a fully switched generation only while all captured revisions match."""
     from china_stock_sim.config import local_path
 
@@ -335,19 +509,40 @@ def recover_ledger_report(settings, ledger):
         if receipt.stat().st_size > 64 * 1024:
             return None
         manifest = json.loads(receipt.read_text())
-        published, files = manifest['published'], manifest['files']
-        if (not files or str(settings.report.relative_to(settings.root)) not in files
-                or {p['account_id'] for p in published} !=
-                {row['account_id'] for row in ledger.list_accounts()}):
+        if planning is not None and manifest.get('planning') != planning:
             return None
-        for item in published:
-            current = ledger.revision_state(item['account_id'])
-            if any(current[k] != item[k] for k in ('report_revision', 'account_revision')):
+        published, files = manifest['published'], manifest['files']
+        if not files or str(settings.report.relative_to(settings.root)) not in files:
+            return None
+        binding = cache.receipt(settings.root, 'release.json')
+        version, display_version = cache.code_identity()
+        if (binding['manifest'] != _publication_hash(receipt)
+                or binding['display'] != _display_identity(settings, display_version)):
+            return None
+        with (report_document_scope(), verification_scope(settings.root), display_evidence(ledger.market) as raw,
+              report_inputs(ledger) as inputs):
+            if (set(binding['accounts']) != set(inputs.accounts) or len(published) != len(inputs.accounts)
+                    or {p['account_id'] for p in published} != set(inputs.accounts)):
                 return None
-        for name, checksum in files.items():
-            path = report_path(settings, local_path(settings.root, name))
-            if _publication_hash(path) != checksum:
+            for item in published:
+                account = item['account_id']
+                scope = inputs.accounts[account]
+                head = cache.receipt(settings.root, cache.header_name(account))
+                if (scope.versions != (item['account_revision'], item['report_revision'])
+                        or [digest(head), scope.delivery] != binding['accounts'][account]
+                        or head['key'] != scope.key or head['version'] != version
+                        or not cache.proof_current(settings.root, scope, head)):
+                    return None
+            market = ReportMarket(ledger.market, inputs.now.isoformat())
+            if not market.matches(binding['market']):
                 return None
+            for name, checksum in files.items():
+                path = report_path(settings, local_path(settings.root, name))
+                if _publication_hash(path) != checksum:
+                    return None
+            if raw is not None:
+                raw.check(market)
+            inputs.check()
         return {'state': 'LEDGER_REPORT', 'published': published}
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, ReportDeferred):
         return None

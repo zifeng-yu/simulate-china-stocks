@@ -54,6 +54,28 @@ def test_result_and_exit_are_exact_with_start_end_even_for_no_work(runtime_root,
     assert 'PRIVATE_SECRET' not in json.dumps(rows)
 
 
+def test_backup_delivery_progress_keeps_only_numeric_diagnostics(runtime_root):
+    def verify():
+        result = {'verification_phase': 'strategy', 'verification_progress': {
+            'units_completed': 9000, 'units_this_call': 1, 'units_reused': 8999, 'units_invalidated': 2,
+            'prefix_rows_reused': 12, 'prefix_rows_hashed': 3, 'prefix_bytes_hashed': 12345, 'operation': 'capture_seal',
+            'checkpoint_ms': 123, 'resumed': True,
+            'unit_active_ms': {'binding': 456, 'private': 789},
+            'dependency_samples': [{'path': 'PRIVATE_SECRET'}]}}
+        recording.record_backup_delivery_progress(result, run_id='run1', backup_id='backup1')
+        return {'state': 'WAITING'}, 2
+
+    recording.run_observed(runtime_root, 'workflow', verify)
+    row = events(runtime_root)[1]
+    assert row['kind'] == 'backup.delivery_progress'
+    assert row['backup_id'] == 'backup1' and row['run_id'] == 'run1'
+    assert row['verification_progress'] == {
+        'phase': 'strategy', 'units_completed': 9000, 'units_this_call': 1,
+        'units_reused': 8999, 'units_invalidated': 2, 'prefix_rows_reused': 12, 'prefix_rows_hashed': 3,
+        'prefix_bytes_hashed': 12345, 'operation': 'capture_seal', 'checkpoint_ms': 123, 'resumed': True,
+        'unit_active_ms': {'binding': 456}}
+
+
 def test_nested_stages_requests_and_unicode_account_identity_are_safe(runtime_root):
     result = {'state': 'COMPLETE', 'decision': {'decision_id': 'decision:abc',
               'private_prompt': 'PRIVATE_SECRET'}, 'large_result': 'PRIVATE_SECRET' * 100_000}
@@ -334,3 +356,17 @@ def test_identity_capture_crossing_midnight_keeps_true_invocation_start_date(run
     assert path.parent.name == '2026-11-02'
     assert rows[0]['recorded_at'] == '2026-11-02T23:59:59+08:00'
     assert rows[-1]['recorded_at'] == '2026-11-03T00:00:01+08:00'
+
+
+def test_long_term_assembly_samples_only_the_selected_account(runtime_root):
+    import time
+    def work():
+        for account in ('S1', 'S1-LT'):
+            assert recording.stage('strategy.assemble', lambda: time.sleep(.22),
+                                   account_id=account) is None
+        return {'state': 'COMPLETE'}
+    recording.run_observed(runtime_root, 'workflow', work, options={'detailed_diagnostics': True})
+    profiles = [e for e in events(runtime_root) if e.get('kind') == 'strategy.input_profile']
+    assert len(profiles) == 1 and profiles[0]['account_id'] == 'S1-LT'
+    assert set(profiles[0]['samples']) == {'market', 'ledger', 'evidence', 'calculation'}
+    assert profiles[0]['samples']['calculation'] >= 1

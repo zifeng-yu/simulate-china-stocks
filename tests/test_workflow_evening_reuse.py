@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from time import monotonic
 
 import pytest
-from execution_fixtures import CODES, FIRST, advance, execution_book, set_quote
+from execution_fixtures import CODES, FIRST, advance, execution_book, set_pool, set_quote
 from test_execution_integration import freeze
 from test_market_update import FakeSource, clock, collect, market_root, request
 from test_project_completion_audit import completed_workflow
@@ -175,6 +175,7 @@ def test_same_input_three_account_outputs(strategy_world, tmp_path, monkeypatch)
     assert install(seed.market.repository)['state'] == 'APPLIED'
     now = datetime.fromisoformat(FIRST + 'T21:00:00+08:00')
     target = '2026-11-02'
+    set_pool(seed, FIRST, target, CODES)
     results = []
 
     for optimized in (False, True):

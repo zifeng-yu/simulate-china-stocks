@@ -190,16 +190,31 @@ def _page(rows, *, start=None, end=None, offset=0, limit=1000):
 
 
 class QueriesMixin:
+    def planning_recovery(self, account_id, target_session, *, decision_id=None):
+        """Read the attempt sequence and saved parent binding at one ledger revision."""
+        target = session_date(target_session)
+        def read(tx):
+            grant = tx.get('job_runs', 'llm-retry:'+target)
+            if grant:
+                from china_stock_sim.ledger.model_retry import verify_authorization
+                verify_authorization(self.root, grant)
+            return {"account_revision": tx.state["account_revision"], "retry_authorization": grant,
+                    "model_attempts": tx.list("model_attempts", target_session=target),
+                    "task_saved": bool(decision_id and tx.select("rebalance_tasks", fields=("id",),
+                                                                 equals={"decision_id": decision_id}))}
+        return self._read(account_id, read)
+
     def revision_state(self, account_id):
         """Small consistent revisions; never expand financial or audit documents."""
         return self._read(account_id, lambda tx: {
             'account_id': tx.account_id,
+            **({'pending_freeze': tx.state['pending_freeze']} if tx.state.get('pending_freeze') else {}),
             **{key: tx.state.get(key) for key in (
                 'account_revision', 'report_revision', 'last_rendered_revision',
                 'simulation_start_session', 'settled_through', 'valued_through',
                 'restate_from', 'restate_through', 'last_processed_at')},
             'report_pending': tx.state['report_revision'] > tx.state.get('last_rendered_revision', 0),
-        })
+        }, allow_pending=True)
 
     def workflow_due_guard(self, account_id):
         """Bind the narrow revision and database identity used by a recovery read."""
@@ -296,6 +311,23 @@ class QueriesMixin:
                 view["blocking_reasons"].append({"kind": "PRIOR_ACCOUNTING_INCOMPLETE"})
                 view["can_plan"] = False
         return view
+
+    def non_rebalance_snapshot(self, account_id, target_session, previous_session):
+        """Return only the prior final NAV and planning state when no parent task is active."""
+        target, previous = session_date(target_session), session_date(previous_session)
+        def read(tx):
+            if (tx.account['strategy_id'] not in {'S1', 'S1-LT'} or tx.state.get('restate_from')
+                    or any(t['status'] == 'ACTIVE' and target <= t['end_session']
+                           for t in rebalance_views(tx, self._now()))):
+                return None
+            statement = max(tx.list('daily_nav', session=previous),
+                            key=lambda row: row.get('statement_revision', 1), default=None)
+            if (not statement or statement['accounting_status'] != 'COMPLETE'
+                    or statement['valuation_status'] != 'FINAL' or type(statement.get('net_assets_fen')) is not int):
+                return None
+            return {'account': self._account_state_tx(tx, target),
+                    'statements': [statement], 'rebalance_tasks': []}
+        return self._read(account_id, read)
 
     def account_state(self, account_id, target_session, *, own_order_id=None):
         return self._read(account_id, lambda tx: self._account_state_tx(tx, target_session, own_order_id))
@@ -409,7 +441,12 @@ class QueriesMixin:
                     observation_ids=details['observations'])
                 if manifest.get('state') != 'READY':
                     raise LedgerError('INTEGRITY_ERROR', '冻结策略依赖来源原件无法完整核验')
+            from china_stock_sim.ledger.freeze_witness import require_receipt
+            proof = require_receipt(tx.db, account_id, plan['plan_id'], plan.get('header_hash'),
+                                    plan.get('freeze_operation_id'), plan.get('freeze_protocol'))
             return {'state': 'READY', 'audit_scope': 'FROZEN_RECEIPT', 'account_id': account_id,
+                **({'confirmed_at': proof['observed_at'], 'operation_id': proof['operation_id'],
+                    'commit_id': proof['commit_id']} if proof else {}),
                 'target_session': day, 'plan_id': plan['plan_id'], 'plan_hash': plan['plan_hash'],
                 'frozen_at': plan['frozen_at'], 'order_count': len(orders),
                 'decision_id': decision['decision_id'], 'decision_state': 'FROZEN'}
@@ -546,7 +583,10 @@ class QueriesMixin:
     def no_plan_status(self, account_id, target_session):
         """One durable no-plan receipt; no plans, policies or audit are expanded."""
         day = session_date(target_session)
-        return self._read(account_id, lambda tx: tx.get('job_runs', f'no-plan:{day}'))
+        def read(tx):
+            row = tx.get('job_runs', f'no-plan:{day}')
+            return None if row and row.get('kind') == 'SUPERSEDED_NO_PLAN' else row
+        return self._read(account_id, read)
 
     def daily_statement(self, account_id, session, *, statement_revision=None):
         day = session_date(session)
@@ -643,11 +683,33 @@ class QueriesMixin:
             except LedgerError as exc:
                 return {'state': 'AUDIT_UNAVAILABLE', 'id': row['id'], 'reason': str(exc)}
 
-        policies = tx.list('account_policies')
-        applicable = [r for r in policies if r['effective_session'] is None
-                      or r['effective_session'] <= target_session]
-        current = max(applicable, key=lambda r: (r['effective_session'] or '', r['policy_revision']),
-                      default=None)
+        policy_reader = self
+        if not hasattr(policy_reader, '_account_policy_tx'):
+            # A standalone query mixin can also read a ledger. Reuse the policy
+            # resolver on this same transaction, without opening another one.
+            from china_stock_sim.ledger.service import LedgerService
+            policy_reader = LedgerService(self.settings, market=self.market)
+
+        def target_policy(day):
+            try:
+                return policy_reader._account_policy_tx(tx, day)
+            except LedgerError as exc:
+                return {'state': 'AUDIT_UNAVAILABLE', 'target_session': day, 'reason': str(exc)}
+            except (KeyError, OSError, TypeError, ValueError):
+                return {'state': 'AUDIT_UNAVAILABLE', 'target_session': day,
+                        'reason': '目标日政策记录或所需原件无效'}
+
+        current = target_policy(target_session)
+        policies = [audit_projection(verified_policy, row) for row in tx.list('account_policies')]
+        if tx.account['strategy_id'] == 'LLM-Daily':
+            for grant in tx.list('job_runs', kind='LLM_RETRY_AUTHORIZATION'):
+                day = grant.get('target_session')
+                if not isinstance(day, str) or grant['id'] != 'llm-retry:' + day:
+                    policies.append({'state': 'AUDIT_UNAVAILABLE', 'id': grant['id'],
+                                     'reason': '续办授权目标与登记身份不符'})
+                    continue
+                policies.append(current if day == target_session else target_policy(day))
+            policies.sort(key=lambda row: ('policy_revision' not in row, row.get('policy_revision', 0)))
         latest = latest_statements(tx, summary=mode == 'recent')
         if mode == 'recent':
             latest = {day: {**tx.get('daily_nav', row['id']), **row}
@@ -663,9 +725,7 @@ class QueriesMixin:
             "cases": tx.list("corporate_action_cases"), "entitlements": tx.list("entitlements"),
             "tax_items": tx.list("tax_items"), "plans": plans, "report_scope": scope,
             "steps": selected("job_runs"), "model_attempts": selected("model_attempts"),
-            "account_policy": (audit_projection(verified_policy, current) if current else
-                               {'state': 'AUDIT_UNAVAILABLE', 'reason': '账户缺少适用政策'}),
-            "account_policies": [audit_projection(verified_policy, r) for r in policies],
+            "account_policy": current, "account_policies": policies,
             "strategy_decisions": [audit_projection(verify_decision_record, r)
                                    for r in selected('strategy_decisions')],
             "rebalance_tasks": rebalance_views(tx, now)}

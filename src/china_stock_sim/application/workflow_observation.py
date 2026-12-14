@@ -7,16 +7,25 @@ from inspect import signature
 def stage_outcome(phase, result):
     """Summarize nested public receipts; committing a provisional close is not FINAL."""
     if not isinstance(result, dict):
-        return {'state': 'COMPLETE'}
+        return {'state': 'WAITING_DATA' if phase == 'close' else 'COMPLETE'}
     if phase == 'close':
         statement = result.get('statement') or {}
         receipt = result.get('receipt') or {}
-        if receipt.get('state') == 'BUSY':
+        receipt_state = receipt.get('state')
+        if receipt_state == 'BUSY':
             return receipt
-        if receipt.get('state') in {'FAILED', 'ERROR', 'INTEGRITY_ERROR', 'INVALID_INPUT'}:
-            return {'state': 'FAILED', 'reason': 'CLOSE_RECEIPT_FAILED'}
-        return {'state': 'COMPLETE' if statement.get('accounting_status') == 'COMPLETE'
-                and statement.get('valuation_status') == 'FINAL' else 'WAITING_DATA',
+        if receipt_state not in {'APPLIED', 'ALREADY_APPLIED'}:
+            return {'state': receipt_state or 'WAITING_DATA', 'reason': 'CLOSE_RECEIPT_UNCONFIRMED',
+                    'receipt_state': receipt_state, 'operation_id': receipt.get('operation_id')}
+        written = receipt.get('statement') or {}
+        identity = ('account_id', 'session', 'statement_revision')
+        matches = all(written.get(key) is not None and written.get(key) == statement.get(key)
+                      for key in identity)
+        final = matches and all(row.get('accounting_status') == 'COMPLETE' and
+                                row.get('valuation_status') == 'FINAL' for row in (written, statement))
+        return {'state': 'COMPLETE' if final else 'WAITING_DATA',
+                'operation_id': receipt.get('operation_id'), 'commit_id': receipt.get('commit_id'),
+                'receipt_state': receipt_state, 'statement_revision': statement.get('statement_revision'),
                 'accounting_status': statement.get('accounting_status'),
                 'valuation_status': statement.get('valuation_status')}
     if phase in {'entitlements_before', 'entitlements_after'}:
@@ -56,3 +65,8 @@ def observed(phase):
                 account_id=values.get('account'))
         return call
     return decorate
+
+
+def delivery_evidence(settings, day, target, now, clock_reports=None):
+    from .workflow_delivery_evidence import delivery_evidence as read_evidence
+    return read_evidence(settings, day, target, now, clock_reports)

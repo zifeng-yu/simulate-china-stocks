@@ -7,7 +7,8 @@ from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
 
 import pytest
-from execution_fixtures import advance, execution_book, set_quote
+from execution_fixtures import CODES as MARKET_CODES
+from execution_fixtures import advance, execution_book, set_pool, set_quote
 from test_execution_matching import bundle
 from test_ledger_trading import Facts, call, plan_payload, revision
 from test_strategy_acceptance import strategy_world
@@ -30,11 +31,7 @@ CODES = [f'SH{600000 + i}' for i in range(10)]
 assert execution_book and strategy_world
 
 
-@pytest.fixture
-def legacy_book(settings, monkeypatch):
-    import socket
-
-    monkeypatch.setattr(socket.socket, 'connect', lambda *a, **k: pytest.fail('NL must stay offline'))
+def use_legacy_limits(settings, monkeypatch):
     current = deepcopy(STRATEGY_DEFINITIONS)
     for strategy, definition in current.items():
         old = deepcopy(definition)
@@ -42,6 +39,21 @@ def legacy_book(settings, monkeypatch):
         old['defaults']['max_daily_symbols'] = 5
         monkeypatch.setitem(STRATEGY_DEFINITIONS, strategy, old)
     settings.raw['execution'].pop('daily_symbol_limit_scope')
+
+    def upgrade():
+        for strategy, definition in current.items():
+            monkeypatch.setitem(STRATEGY_DEFINITIONS, strategy, deepcopy(definition))
+        settings.raw['execution']['daily_symbol_limit_scope'] = 'LLM_ONLY'
+
+    return upgrade
+
+
+@pytest.fixture
+def legacy_book(settings, monkeypatch):
+    import socket
+
+    monkeypatch.setattr(socket.socket, 'connect', lambda *a, **k: pytest.fail('NL must stay offline'))
+    upgrade = use_legacy_limits(settings, monkeypatch)
     now = [datetime.fromisoformat('2026-11-01T20:00:00+08:00')]
     facts = Facts()
     start = date(2026, 1, 1)
@@ -52,11 +64,6 @@ def legacy_book(settings, monkeypatch):
     service.initialize()
     for account in ('S1', 'S1-LT', 'LLM'):
         assert call(service, 'activate_simulation', {'target_session': DAY}, account=account)['state'] == 'APPLIED'
-
-    def upgrade():
-        for strategy, definition in current.items():
-            monkeypatch.setitem(STRATEGY_DEFINITIONS, strategy, deepcopy(definition))
-        service.settings.raw['execution']['daily_symbol_limit_scope'] = 'LLM_ONLY'
 
     service.test_upgrade = upgrade
     return service
@@ -342,20 +349,8 @@ def test_backup_restore_retains_own_transition_policy_and_parent_contract(legacy
 
 @pytest.fixture
 def legacy_strategy_world(settings, monkeypatch, request):
-    current = deepcopy(STRATEGY_DEFINITIONS)
-    for strategy, definition in current.items():
-        old = deepcopy(definition)
-        old['strategy_version'] = strategy + '-implementation-1'
-        old['defaults']['max_daily_symbols'] = 5
-        monkeypatch.setitem(STRATEGY_DEFINITIONS, strategy, old)
-    settings.raw['execution'].pop('daily_symbol_limit_scope')
+    upgrade = use_legacy_limits(settings, monkeypatch)
     world = request.getfixturevalue('strategy_world')
-
-    def upgrade():
-        for strategy, definition in current.items():
-            monkeypatch.setitem(STRATEGY_DEFINITIONS, strategy, deepcopy(definition))
-        settings.raw['execution']['daily_symbol_limit_scope'] = 'LLM_ONLY'
-
     return *world, upgrade
 
 
@@ -378,6 +373,7 @@ def test_real_strategy_inputs_and_registered_freeze_continue_original_parent_aft
     missed_code = old_plan['orders'][0]['code']
     set_quote(book, missed_code, old_day, '11.00', preclose='10.00')
     advance(book, old_day)
+    set_pool(book, old_day, future, MARKET_CODES)
     execution = ExecutionApplication(book.settings, market=book.market, ledger=book,
                                     clock=book._now, test_mode=True)
     settled = execution.settle('S1', old_plan['plan_id'], operation_id='NL-real-old-settle')

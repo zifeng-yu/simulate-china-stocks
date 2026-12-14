@@ -13,6 +13,7 @@ from test_strategy_acceptance import (
     response,
     strategy_world,
     synchronous_caller,
+    use_legacy_two_attempt_policy,
 )
 
 from china_stock_sim.ledger.decision_evidence import read_business_document
@@ -55,6 +56,7 @@ def test_model_network_failure_can_retry_same_input_with_distinct_persisted_clai
 @pytest.mark.parametrize('timeout', [False, True])
 def test_two_transport_failures_are_terminal_without_third_call_or_secret_error(strategy_world, timeout):
     book, make_app, _ = strategy_world
+    use_legacy_two_attempt_policy(book)
     count = []
 
     def failed(*args, **kwargs):
@@ -80,6 +82,7 @@ def test_two_transport_failures_are_terminal_without_third_call_or_secret_error(
 @pytest.mark.parametrize('elapsed', [70, 121])
 def test_interrupted_attempt_recovery_keeps_first_claim_deadline_and_fixed_input(strategy_world, elapsed):
     book, make_app, model = strategy_world
+    use_legacy_two_attempt_policy(book)
     original_clock = book.test_now[0]
 
     def interrupted(*args, **kwargs):

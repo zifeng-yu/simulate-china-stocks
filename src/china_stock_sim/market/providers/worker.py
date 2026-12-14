@@ -6,6 +6,12 @@ import sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from china_stock_sim.runtime.net_time import (
+    network_wait,
+    transport_worker,
+    worker_recording_enabled,
+)
+
 from .baostock import HISTORY_FIELDS, RESULT_PREFIX, ProviderError, validate_request
 
 _NETWORK_CODES = {f"1000200{number}" for number in range(1, 9)}
@@ -79,6 +85,22 @@ def execute(query: str, params: dict, sdk) -> dict:
     }
 
 
+class _NetworkSocket(socket.socket):
+    """BaoStock 0.9.4 uses precisely these operations; row and zlib work stay local."""
+
+    def connect(self, address):
+        with network_wait(phase="CONNECT"):
+            return super().connect(address)
+
+    def send(self, data, *args):
+        with network_wait(phase="SEND"):
+            return super().send(data, *args)
+
+    def recv(self, size, *args):
+        with network_wait(phase="RECEIVE"):
+            return super().recv(size, *args)
+
+
 def main() -> int:
     socket.setdefaulttimeout(10)
     try:
@@ -97,7 +119,21 @@ def main() -> int:
             import baostock as sdk
         except ImportError as exc:
             raise ProviderError("BaoStock SDK 未安装或无法导入，请先安装项目依赖") from exc
-        data = execute(request["query"], params, sdk)
+        if worker_recording_enabled():
+            # Override only the SDK transport module, in its dedicated single-request worker.
+            # The standard socket module and every other process keep their own socket factory.
+            from types import SimpleNamespace
+
+            from baostock.util import socketutil
+            sdk_network = socketutil.socket
+            socketutil.socket = SimpleNamespace(socket=_NetworkSocket, AF_INET=socket.AF_INET,
+                                                SOCK_STREAM=socket.SOCK_STREAM)
+            try:
+                data = execute(request["query"], params, sdk)
+            finally:
+                socketutil.socket = sdk_network
+        else:
+            data = execute(request["query"], params, sdk)
         response = {"ok": True, "data": data}
     except ProviderError as exc:
         response = {
@@ -127,4 +163,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with transport_worker():
+        raise SystemExit(main())

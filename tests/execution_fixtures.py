@@ -7,6 +7,7 @@ from decimal import Decimal
 import pytest
 from test_ledger_trading import call
 
+from china_stock_sim.application.execution import ExecutionApplication
 from china_stock_sim.domain import ExecutionIntent, StrategyProposal
 from china_stock_sim.ledger import LedgerService
 from china_stock_sim.market.events import normalize_baostock_events
@@ -66,6 +67,11 @@ def set_event_settlement_dates(book, event, *, payment_date, share_listing_date)
 
 def advance(book, day, at='20:00:00'):
     book.test_now[0] = datetime.fromisoformat(day + 'T' + at + '+08:00')
+
+
+def application(book):
+    return ExecutionApplication(book.settings, market=book.market, ledger=book,
+                                clock=lambda: book.test_now[0], test_mode=True)
 
 
 def proposal(book, *, target=FIRST, account='LLM', intents=None, no_order_reason=None):

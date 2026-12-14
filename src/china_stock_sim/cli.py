@@ -1,4 +1,4 @@
-"""数据、三策略、执行、账本、报告及显式整日流程与调度入口。"""
+"""数据、策略、执行、账本、报告及显式整日流程与调度入口。"""
 
 import argparse
 import json
@@ -26,6 +26,7 @@ CAPABILITIES = {
     "market_collection": "IMPLEMENTED",
     "s1_s1lt_execution": "IMPLEMENTED",
     "llm_strategy": "IMPLEMENTED",
+    "s4_disclosure_strategy": "IMPLEMENTED",
     "replaceable_model_client": "IMPLEMENTED",
     "order_matching_and_fees": "IMPLEMENTED",
     "plan_validation": "IMPLEMENTED",
@@ -58,11 +59,28 @@ def _publishing_cli():
 
 
 def publish_report(settings, snapshot):
+    from china_stock_sim.application.workflow_calendar import WorkflowCalendar
+    from china_stock_sim.application.workflow_strategy_four import report_planning_status
+    from china_stock_sim.common.strategy_four_runtime import options
     from china_stock_sim.ledger import LedgerService
     from china_stock_sim.reporting.ledger import write_ledger_report
+    from china_stock_sim.scheduler.planning import plan_schedule
+    from china_stock_sim.scheduler.state import WorkflowJournal
 
-    outcome = write_ledger_report(settings, snapshot)
     ledger = LedgerService(settings)
+    planning_options = {}
+    configured = options(settings)
+    if configured and any(a['account_id'] == configured[0] and a.get('simulation_start_session')
+                          for a in snapshot['accounts']):
+        calendar = WorkflowCalendar()
+        journal = WorkflowJournal(settings)
+        def current_planning():
+            now = ledger._now()
+            schedule = plan_schedule(now, calendar.rows(ledger.market, now), **{
+                key: settings.raw['schedule'][key] for key in ('daily_start', 'plan_cutoff', 'awake_check_minutes')})
+            return report_planning_status(settings, ledger, journal, schedule.get('planning_target'), now)
+        planning_options = {'planning': current_planning(), 'planning_guard': current_planning}
+    outcome = write_ledger_report(settings, snapshot, ledger=ledger, **planning_options)
     acknowledgments = []
     for published in outcome['published']:
         pending = ledger.pending_work(published['account_id'])
@@ -255,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
             emit(read_snapshot(settings))
         elif args.command == "model-check":
             ref = settings.raw["strategies"]["llm"]["model_ref"]
-            status = model_status(settings.root, ref)
+            status = {**model_status(settings.root, ref), "strategy_enabled": settings.raw["strategies"]["llm"]["enabled"]}
             if not status["configured"]:
                 emit(status)
                 return 2
@@ -277,11 +295,10 @@ def main(argv: list[str] | None = None) -> int:
                         "test_response_valid": valid,
                         "finish_reason": response.finish_reason,
                         "usage": response.usage,
-                        "strategy_enabled": False,
                     }
                 )
                 return 0 if valid else 2
-            emit({**status, "strategy_enabled": False})
+            emit(status)
         elif args.command == "report":
             # Do not create a database as a side effect of requesting a report.
             if not settings.database.is_file():

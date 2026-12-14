@@ -19,7 +19,7 @@ def execute_observed(handler, args, root):
             'dashboard-sync': 'upload'}.get(args.command)
     if task is None:
         return handler(args, root)
-    options = {name: getattr(args, name) for name in ('download', 'republish')
+    options = {name: getattr(args, name) for name in ('download', 'republish', 'detailed_diagnostics')
                if hasattr(args, name)}
     return run_observed(root, task, lambda: handler(args, root),
                         scheduled=getattr(args, 'scheduled', False), options=options,
@@ -31,8 +31,10 @@ def register_commands(commands):
     query = commands.add_parser('runtime-history', help='只读查询任务运行、性能与记录覆盖')
     query.add_argument('--date', help='北京时间日期YYYY-MM-DD；默认近期有界扫描')
     query.add_argument('--task', choices=['workflow', 'homepage', 'upload'])
-    for key in ('invocation-id', 'run-id', 'account-id', 'decision-id'):
+    for key in ('invocation-id', 'run-id', 'account-id', 'decision-id', 'target-session', 'backup-id', 'stage-id'):
         query.add_argument('--' + key)
+    query.add_argument('--event-after', type=int, help='按调用与事件序号翻页，从0开始')
+    query.add_argument('--archive', help='只读核验后查询指定归档中的调用')
     query.add_argument('--limit', type=int, default=20, help='返回条数，1至100')
     archive = commands.add_parser('runtime-archive', help='显式归档指定日期运行记录及身份原件')
     archive.add_argument('--date', required=True, help='北京时间日期YYYY-MM-DD')
@@ -69,7 +71,9 @@ def execute(args, root):
         if args.command == 'runtime-history':
             result = query_history(root, date=args.date, task=args.task,
                 invocation_id=args.invocation_id, run_id=args.run_id,
-                account_id=args.account_id, decision_id=args.decision_id, limit=args.limit)
+                account_id=args.account_id, decision_id=args.decision_id, limit=args.limit,
+                target_session=args.target_session, backup_id=args.backup_id, stage_id=args.stage_id,
+                event_after=args.event_after, archive=args.archive)
         elif args.command == 'runtime-archive':
             result = archive_runtime(root, date=args.date)
         elif args.command == 'runtime-archive-verify':

@@ -846,3 +846,56 @@ def test_provider_explicit_format_category_overrides_retryability(
     provider.failures["calendar"] = [failure]
     _, state = run(prepared_project, provider, clock)
     assert query_status(state, "calendar")["error_category"] == "FORMAT"
+
+
+def test_duplicate_dividend_probes_rotate_and_recover_without_refetching_other_inputs(
+    prepared_project, provider, clock, monkeypatch,
+):
+    provider.codes = ("SH600000", "SZ000001", "SH600009", "SZ000002")
+    upstream = provider.fetch
+    duplicate = True
+    events = []
+    def source(query, params):
+        response = upstream(query, params)
+        if duplicate and query == "dividends":
+            row = {"code": params["code"], "dividOperateDate": AS_OF}
+            response["rows"] = [row, dict(row)]
+        return response
+    monkeypatch.setattr(provider, "fetch", source)
+    monkeypatch.setattr("china_stock_sim.market.preparation.emit_event",
+                        lambda kind, **fields: events.append((kind, fields)))
+    def cycle():
+        before = len(provider.calls)
+        preparation, result = run(prepared_project, provider, clock, probe_duplicate_dividends=True)
+        return preparation, result, provider.calls[before:]
+    _, first, _ = cycle()
+    rejected = {k: v for k, v in first["requests"].items() if v["query"] == "dividends"}
+    assert len(rejected) == 4 and all(v["duplicate_dividend_failures"] == 1 for v in rejected.values())
+    assert not cycle()[2]
+    clock.advance(86400)
+    _, _, second = cycle()
+    assert Counter(query for query, _ in second) == {"dividends": 4}
+    clock.advance(86400)
+    prep, third, trial = cycle()
+    assert len(trial) == 2 and all(q == "dividends" for q, _ in trial)
+    _, _, rotated = cycle()
+    assert len(rotated) == 2
+    assert {p["code"] for _, p in trial + rotated} == set(provider.codes)
+    declines = [v for name, v in events if name == "market.dividend_rejection"]
+    assert all(v["reason"] == "DUPLICATE_DIVIDEND_ROWS" and len(v["source_identity"]) == 64 for v in declines)
+    assert {v["request_id"] for v in declines} == set(rejected)
+    assert max(v["rejected_count"] for v in declines) == 3
+    item = read_json(prep.state_dir / "attempts" / (declines[-1]["request_id"] + "-3.json"))
+    assert len(item["rejected_response"]["rows"]) == 2
+    assert item["outcome"]["last_failure_at"] == declines[-1]["observed_at"]
+    duplicate = False
+    clock.advance(86400)
+    _, state, resumed = cycle()
+    _, state, tail = cycle()
+    assert Counter(q for q, _ in resumed + tail) == {"dividends": 4}
+    assert state["state"] == "PREPARATION_COMPLETE"
+    assert all(state["requests"][k]["status"] == "OK" for k in rejected)
+    assert any(name == "market.dividend_probe" and v["reason"] == "SOURCE_RECOVERED"
+               and v["source_identity"] == state["requests"][v["request_id"]]["content_sha256"]
+               for name, v in events)
+    assert not cycle()[2]

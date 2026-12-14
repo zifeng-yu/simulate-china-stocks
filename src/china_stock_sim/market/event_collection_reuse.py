@@ -144,6 +144,61 @@ class EventCollectionReuse:
         except (OSError, SQLiteError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             return False
 
+    def _content(self, response):
+        # Both adapters validated their physical exchange response before this point. Only this
+        # Eastmoney display counter is ignored; any new source field, membership or value varies the key.
+        body = {key: value for key, value in response.items() if key not in {"fetched_at", "raw_pages"}}
+        if response["provider"] == "eastmoney_events":
+            body["rows"] = [{k: v for k, v in row.items() if k != "EX_DIVIDEND_DAYS"}
+                            for row in response["rows"]]
+        return digest(body)
+
+    def equivalent_batch(self, code, batch_key, response, end):
+        """A newly fetched response can corroborate an already proved normalization for this as-of."""
+        try:
+            path = self._path([code, batch_key])
+            if path.stat().st_size > 8192:
+                return False
+            envelope = read_json(path)
+            body = envelope["body"]
+            if (envelope["sha256"] != digest(body) or body["implementation"] != self.implementation
+                    or body["as_of"] != self.updater.job["as_of"] or body["fingerprint"] != self._content(response)):
+                return False
+            key = digest({"code": code, "batch_key": batch_key})
+            with self.repository.connection() as conn:
+                row = conn.execute("SELECT id FROM observations WHERE kind='event_batch' AND record_key=? "
+                                   "ORDER BY available_at DESC,rowid DESC LIMIT 1", (key,)).fetchone()
+            if not row or row[0] != body["batch"]:
+                return False
+            prior, = self.repository.by_ids([row[0]])
+            if (prior["provider"] != response["provider"] or prior["payload"]["code"] != code
+                    or prior["payload"]["batch_key"] != batch_key or prior["payload"]["date"] != end
+                    or aware_time(prior["available_at"]) > aware_time(response["fetched_at"])):
+                return False
+            original = self.repository.read_validated_raw(prior["raw_ref"])
+            if self._content(original) != body["fingerprint"]:
+                return False
+            members = self.repository.by_ids(prior["payload"]["members"])
+            # A byte-identical response is not semantically equivalent across
+            # the publication date: a fact previously dated in the future
+            # must be normalized using the newly observed fetch time.
+            if any("PUBLICATION_DATE_AFTER_FETCH" in m["payload"].get("conflicts", ())
+                   and m["payload"].get("published_date")
+                   and m["payload"]["published_date"] <= aware_time(response["fetched_at"]).date().isoformat()
+                   for m in members):
+                return False
+            return True
+        except (OSError, SQLiteError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            return False
+
+    def remember_batch(self, code, batch_key, response, identity):
+        try:
+            value = {"implementation": self.implementation, "as_of": self.updater.job["as_of"],
+                     "fingerprint": self._content(response), "batch": identity}
+            atomic_text(self._path([code, batch_key]), dumps({"body": value, "sha256": digest(value)}))
+        except (OSError, ValueError, TypeError):
+            pass
+
     def remember_coverage(self, identity, payload, responses):
         self.coverages[(payload['start'], payload['end'])] = {
             'id': identity, 'payload': payload,

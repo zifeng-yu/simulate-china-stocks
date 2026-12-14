@@ -1,7 +1,6 @@
 """Isolated financial proof, date and process-boundary checks for ER01–ER07."""
 
 import fcntl
-import hashlib
 import json
 import sqlite3
 import subprocess
@@ -10,7 +9,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
-from execution_fixtures import FIRST, advance, execution_book
+from execution_fixtures import CODES, FIRST, advance, execution_book, set_pool
+from file_snapshots import file_hashes
 from test_ledger_trading import call
 from test_strategy_acceptance import ControlledModel, response, strategy_world
 
@@ -23,11 +23,6 @@ from china_stock_sim.scheduler.state import WorkflowJournal
 assert execution_book and strategy_world
 D, N = FIRST, '2026-11-02'
 NOW = datetime.fromisoformat(D + 'T20:00:00+08:00')
-
-
-def tree(root):
-    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in root.rglob('*') if p.is_file()}
 
 
 def update(book, table, account, identity, change):
@@ -68,6 +63,7 @@ def journal(book, *, phase=None, live=False):
 def ready_book(strategy_world):
     book, make_app, _ = strategy_world
     advance(book, D)
+    set_pool(book, D, N, CODES)
     for config in book.settings.raw['strategies'].values():
         config['enabled'] = True
     for spec in book.settings.accounts:
@@ -93,7 +89,7 @@ def codes(output):
 
 def test_natural_publish_persists_proofs_and_new_process_reads_without_materializing(ready_book):
     book = ready_book
-    before = tree(book.root)
+    before = file_hashes(book.root)
     program = '''import json,sys
 from datetime import datetime
 from china_stock_sim.config import load_settings
@@ -112,7 +108,7 @@ print(json.dumps(build_status(load_settings(sys.argv[1]),now=datetime.fromisofor
     assert all(a['ready'] for a in value['accounts'])
     assert '合法空计划' in next(a['summary'] for a in value['accounts'] if a['account_id'] == 'LLM')
     assert datetime.fromisoformat(value['expires_at']) - NOW <= timedelta(seconds=90)
-    assert tree(book.root) == before
+    assert file_hashes(book.root) == before
 
 
 @pytest.mark.parametrize(('timestamp', 'day', 'target', 'daytime'), [
@@ -137,11 +133,19 @@ def test_calendar_lamp_cycles_and_lease_do_not_reuse_yesterday_green(timestamp, 
 
 
 def test_unknown_calendar_does_not_guess_weekend(settings):
-    before = tree(settings.root)
+    before = file_hashes(settings.root)
     assert status.build_status(settings, NOW)['state'] == 'UNKNOWN'
-    assert tree(settings.root) == before
+    assert file_hashes(settings.root) == before
     with pytest.raises(ValueError):
         calendar_window([{'date': D, 'is_trading_day': 1}], NOW)
+
+
+def test_daytime_probe_only_needs_the_calendar(ready_book, monkeypatch):
+    monkeypatch.setattr(probe, 'market_version', lambda *a, **kw: pytest.fail('unneeded market scan'))
+    monkeypatch.setattr(status, 'read_facts', lambda *a, **kw: pytest.fail('unneeded financial read'))
+    result = status.build_status(ready_book.settings, NOW.replace(hour=17))
+    assert result['label'] == '待晚间'
+    assert all('18:10' in row['summary'] for row in result['accounts'])
 
 
 @pytest.mark.parametrize(('field', 'value', 'expected'), [
@@ -198,12 +202,12 @@ def test_missing_proof_is_unknown_and_probe_does_not_rebuild_it(ready_book, monk
         body = json.loads(path.read_bytes())
         if body['verification'].get('kind') == 'frozen_plan_header':
             path.unlink()
-    before = tree(ready_book.root)
+    before = file_hashes(ready_book.root)
     monkeypatch.setattr(evidence, 'read_business_document', lambda *a, **k: pytest.fail('no full reads'))
     value = status.build_status(ready_book.settings, NOW)
     assert value['state'] == 'UNKNOWN'
     assert 'PLAN_PROOF_UNAVAILABLE' in codes(value)
-    assert tree(ready_book.root) == before
+    assert file_hashes(ready_book.root) == before
 
 
 def test_changed_original_dependency_invalidates_green_without_reading_it(ready_book):
@@ -291,6 +295,8 @@ def test_tail_requires_same_live_process_and_completed_plan_phases(ready_book, m
     monkeypatch.setattr(probe, 'probe_process', lambda pid: {'state': 'ALIVE', 'birth': 'isolated-birth'})
     facts = probe.journal_facts(ready_book.settings, D, N, NOW)
     assert facts['tail_safe'] is tail
+    combined = probe.journal_facts(ready_book.settings, D, N, NOW, extra_account='S4')
+    assert combined['primary_tail_safe'] is tail and not combined['tail_safe']
     monkeypatch.setattr(probe, 'probe_process', lambda pid: {'state': 'ALIVE', 'birth': 'reused-pid'})
     assert probe.journal_facts(ready_book.settings, D, N, NOW)['state'] == 'UNKNOWN'
 
@@ -337,7 +343,11 @@ def test_pre19_can_be_green_if_already_done_and_daytime_is_gray():
     at = datetime.fromisoformat(D + 'T18:30:00+08:00')
     assert evaluate(facts, at, window)['state'] == 'READY'
     facts['accounts'][0]['reasons'] = ['NEXT_PLAN_PENDING']
-    assert 'WAITING_BUSINESS_WINDOW' in codes(evaluate(facts, at, window))
+    rows = [{'date': d, 'is_trading_day': int(d in (D, N))} for d in (D, '2026-10-31', '2026-11-01', N)]
+    assert 'WAITING_BUSINESS_WINDOW' not in codes(evaluate(facts, at, calendar_window(rows, at)))
+    quiet = calendar_window(rows, at, schedule={'quiet_start': '18:00', 'quiet_end': '18:45'})
+    result = evaluate(facts, at, quiet)
+    assert any(r['code'] == 'WAITING_BUSINESS_WINDOW' and '18:45' in r['message'] for r in result['reasons'])
     value = evaluate(facts, at, {**window, 'daytime': True})
     assert value['state'] == 'UNKNOWN' and value['label'] == '待晚间'
 
@@ -362,10 +372,10 @@ def test_ledger_and_lock_symlinks_are_not_followed(ready_book, tmp_path):
     assert destination.read_text() == 'unchanged'
 
 
-def test_permission_and_probe_failure_do_not_expose_exception_text(settings, monkeypatch):
+def test_permission_and_probe_failure_do_not_expose_exception_text(ready_book, monkeypatch):
     monkeypatch.setattr(probe, 'market_version', lambda *a: (_ for _ in ()).throw(
         OSError('do-not-publish-this-credential')))
-    result = status.build_status(settings, NOW)
+    result = status.build_status(ready_book.settings, NOW)
     assert result['state'] == 'UNKNOWN'
     assert 'credential' not in json.dumps(result)
     assert result['diagnostic']['stack'] and all(set(frame) == {'file', 'line', 'function'}
@@ -408,7 +418,19 @@ def test_daytime_has_three_not_yet_checked_account_rows(ready_book):
     assert value['state'] == 'UNKNOWN' and value['label'] == '待晚间'
     assert (value['business_session'], value['target_session']) == ('2026-11-02', '2026-11-03')
     assert len(value['accounts']) == 3 and all(not a['ready'] for a in value['accounts'])
-    assert all(a['summary'] == '今晚尚未开始核验' for a in value['accounts'])
+    assert all(a['summary'] == '今日18:10起核查日终账务和下一交易日计划' for a in value['accounts'])
+
+
+def test_s4_collection_receipt_only_matches_same_target_and_account(ready_book):
+    log = journal(ready_book, live=True)
+    for identity, target, reason in [('S4', N, 'TARGET_BUDGET_EXHAUSTED'),
+                                     ('S4', D, 'DISCOVERY_COVERAGE_PENDING'),
+                                     ('S1', N, 'WAIT_FOR_WINDOW_CAPACITY_OR_SOURCE')]:
+        log.phase('isolated-readiness', 'strategy_four', now=NOW, state='WAITING',
+                  session=D, target_session=target, account_id=identity, result={'collection_reason': reason})
+    log.finish('isolated-readiness', now=NOW, state='COMPLETE', result={'state': 'COMPLETE'})
+    facts = probe.journal_facts(ready_book.settings, D, N, NOW, extra_account='S4')
+    assert facts['s4_collection_observation'] == {'reason': 'TARGET_BUDGET_EXHAUSTED', 'at': NOW.isoformat()}
 
 
 @pytest.mark.parametrize(('due', 'expected'), [(N, 'READY'), ('2026-11-05', 'READY'),
@@ -505,3 +527,111 @@ def test_fact_arriving_inside_successful_review_is_not_falsely_covered(ready_boo
     assert facts['reviews']['S1'] == start
     result = status.build_status(ready_book.settings, end)
     assert result['state'] == 'WAITING' and 'NEW_FACTS_PENDING_REVIEW' in codes(result)
+
+
+def test_failed_probe_emits_frames_readable_by_menu(monkeypatch, capsys, tmp_path):
+    from china_stock_sim.readiness import cli as readiness_cli
+    from china_stock_sim.readiness import status as readiness_status
+
+    failure = {'state': 'UNKNOWN', 'diagnostic': {'exception_type': 'ValueError',
+               'stack': [{'file': 'probe.py', 'line': 56, 'function': 'journal_facts'}]}}
+    monkeypatch.setattr(readiness_cli, 'load_settings', lambda _: object())
+    monkeypatch.setattr(readiness_status, 'build_status', lambda _: failure)
+    value, code = readiness_cli.execute(None, tmp_path)
+    assert value == failure and code == 2
+    assert capsys.readouterr().err.splitlines() == ['  File "probe.py", line 56, in journal_facts', 'ValueError']
+
+
+def test_concurrent_journal_replacement_is_identified_without_green(ready_book, monkeypatch):
+    def replaced(*args, **kwargs):
+        raise probe.JournalChanged()
+    monkeypatch.setattr(probe, 'journal_facts', replaced)
+    result = status.build_status(ready_book.settings, NOW)
+    assert result['state'] == 'UNKNOWN' and 'INPUT_CHANGED_DURING_PROBE' in codes(result)
+
+
+def test_new_workflow_phase_between_probe_reads_waits_for_consistent_sample(ready_book, monkeypatch):
+    log = journal(ready_book, live=True)
+    observed = probe.journal_facts
+    later = NOW + timedelta(seconds=1)
+    reads = 0
+
+    def record_between_reads(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            log.phase('isolated-readiness', 'backup', now=later, state='RUNNING', session=D, target_session=N)
+        return observed(*args, **kwargs)
+
+    monkeypatch.setattr(probe, 'journal_facts', record_between_reads)
+    result = status.build_status(ready_book.settings, NOW)
+    assert reads == 2 and result['state'] == 'UNKNOWN'
+    assert 'JOURNAL_AFTER_SAMPLE' in codes(result) and 'diagnostic' not in result
+
+
+@pytest.mark.parametrize("second", ["READY", "UNKNOWN"])
+def test_live_probe_resamples_once_with_a_new_cutoff_after_a_concurrent_write(monkeypatch, second):
+    observed = []
+    class Clock:
+        @staticmethod
+        def now(zone):
+            return NOW + timedelta(seconds=len(observed))
+    def sample(settings, now):
+        observed.append(now)
+        state = "UNKNOWN" if len(observed) == 1 else second
+        return {"state": state, "reasons": [{"code": "JOURNAL_AFTER_SAMPLE"}] if state == "UNKNOWN" else []}
+    monkeypatch.setattr(status, "datetime", Clock)
+    monkeypatch.setattr(status, "_sample", sample)
+    assert status.build_status(object())["state"] == second
+    assert observed == [NOW, NOW + timedelta(seconds=1)]
+
+
+def test_terminal_no_plan_conflicting_with_formal_plan_blocks_readiness(ready_book):
+    insert(ready_book, 'job_runs', 'conflicting-terminal', {'kind':'NO_PLAN','status':'MISSED_CUTOFF','target_session':N})
+    observed = status.build_status(ready_book.settings, NOW)
+    assert observed['state']=='BLOCKED' and 'FROZEN_AND_MISSED_CONFLICT' in codes(observed)
+
+
+def test_market_probe_indexed_watermarks_match_legacy_without_read_side_effects(settings):
+    path = settings.root / 'data/state/market.sqlite3'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    records = [('bar', '08:00'), ('disclosure', '10:00'), ('disclosure_coverage', '10:01'),
+               ('disclosure_document', '10:02'), ('future_new_kind', '13:00')]
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE TABLE observations(kind TEXT, code TEXT, session TEXT, available_at TEXT)')
+        db.execute('CREATE INDEX observation_lookup ON observations(kind,code,session,available_at)')
+        db.executemany("INSERT INTO observations VALUES(?, '', '', ?)",
+                       [(kind, D + 'T' + stamp + ':00+00:00') for kind, stamp in records])
+
+    def read(stamp):
+        now = datetime.fromisoformat(D + 'T' + stamp + ':00+00:00')
+        whole = probe.market_version(settings, now)
+        separate = probe.market_version(settings, now, separate_disclosures=True)
+        assert whole == {k: separate[k] for k in ('generation', 'latest_at')}
+        return separate
+
+    cutoffs = ['07:59', '08:00', '10:01', '12:00', '13:00']
+    reference = [read(stamp) for stamp in cutoffs]
+    assert reference[0]['latest_at'] is reference[0]['primary_latest_at'] is None
+    assert reference[2]['latest_at'] > reference[2]['primary_latest_at']
+    assert reference[-1]['latest_at'] == reference[-1]['primary_latest_at']
+    with sqlite3.connect(path) as db:
+        db.execute('CREATE INDEX statement_observation_availability ON observations(available_at)')
+    original = path.read_bytes()
+    assert [read(stamp) for stamp in cutoffs] == reference
+    assert path.read_bytes() == original
+
+
+def test_archive_object_transition_preserves_independent_financial_and_writer_guards(ready_book, monkeypatch):
+    book = ready_book
+    base = probe.journal_facts(book.settings, D, N, NOW)
+    base.update(state='WORKING', tail_safe=False)
+    for second_target, fingerprint, expected_state, expected_target in [
+        (D, base['fingerprint'], 'WORKING', D), (N, base['fingerprint'], 'WORKING', None),
+        (N, 'changed', 'UNKNOWN', None),
+    ]:
+        reads = iter([{**base, 'archive_target': D}, {**base, 'archive_target': second_target, 'fingerprint': fingerprint}])
+        monkeypatch.setattr(probe, 'journal_facts', lambda *args, **kwargs: next(reads))
+        result = status.build_status(book.settings, NOW)
+        assert result['state'] == expected_state
+        assert result.get('archive_target') == expected_target

@@ -26,12 +26,12 @@ def test_every_supported_cadence_has_unique_day_coverage_and_daily_priority():
         assert 1 <= 1440 - regular[-1] <= minutes
 
 
-def test_quarter_hour_upload_covers_both_slots_exactly_once():
-    entries = calendar_entries(15)
-    assert entries == [{'Minute': 0}, {'Minute': 15}, {'Minute': 30}, {'Minute': 45}]
+def test_half_hour_upload_covers_all_daily_slots_exactly_once():
+    entries = calendar_entries(30)
+    assert entries == [{'Minute': 0}, {'Minute': 30}]
     counts = expanded(entries)
-    assert len(counts) == 96 and counts[9 * 60] == counts[21 * 60] == 1
-    assert calendar_entries(15, daily_times=(time(9), time(21))) == entries
+    assert counts == Counter(range(0, 24 * 60, 30))
+    assert calendar_entries(30, daily_times=(time(9), time(21))) == entries
     assert calendar_entries(5, daily_times=(time(18, 10),)) == calendar_entries(5)
 
 

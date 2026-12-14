@@ -158,9 +158,7 @@ def test_readonly_and_waiting_never_run_progress_cleanup(object_book, monkeypatc
     assert path.is_file()
 
 
-def test_progress_replaced_by_fifo_does_not_block_cleanup_open(object_book, monkeypatch):
-    saved = archive(object_book)
-    path = checkpoint(object_book, saved, 'daily-retired')
+def replace_with_fifo_on_open(monkeypatch, path):
     original = verification.os.open
 
     def replace_before_open(candidate, flags, *args, **kwargs):
@@ -171,6 +169,12 @@ def test_progress_replaced_by_fifo_does_not_block_cleanup_open(object_book, monk
         return original(candidate, flags, *args, **kwargs)
 
     monkeypatch.setattr(verification.os, 'open', replace_before_open)
+
+
+def test_progress_replaced_by_fifo_does_not_block_cleanup_open(object_book, monkeypatch):
+    saved = archive(object_book)
+    path = checkpoint(object_book, saved, 'daily-retired')
+    replace_with_fifo_on_open(monkeypatch, path)
     result = verification._cleanup_progress(object_book.root, float('inf'))
     assert result['deleted'] == 0 and result['errors'] == 1
     assert path.is_fifo()

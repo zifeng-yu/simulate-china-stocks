@@ -8,6 +8,11 @@ from china_stock_sim.market.quality import normalize_code
 
 
 class WorkflowMixin:
+    def authorize_model_retry(self, account_id, payload, *, operation_id, expected_revision):
+        from china_stock_sim.ledger.model_retry import authorize
+
+        return authorize(self, account_id, payload, operation_id, expected_revision)
+
     def claim_model_attempt(self, account_id, payload, *, operation_id, expected_revision):
         payload = self._payload(payload)
         target = payload.get('target_session')
@@ -61,17 +66,24 @@ class WorkflowMixin:
             if tx.list('plans', target_session=target):
                 raise LedgerError('CONFLICT', '已有冻结计划，不可再调用模型')
             attempts = tx.list('model_attempts', target_session=target)
+            from china_stock_sim.ledger.account_policies import model_attempt_ceiling
             attempt_limit = policy['parameters'].get('max_attempts_per_target_session', 2)
-            if type(attempt_limit) is not int or not 1 <= attempt_limit <= 2:
+            if type(attempt_limit) is not int or not 1 <= attempt_limit <= model_attempt_ceiling(account_id, policy['strategy_id']):
                 raise LedgerError('INTEGRITY_ERROR', '持久政策的模型尝试上限无效')
             if len(attempts) >= attempt_limit:
                 raise LedgerError('CONFLICT', f'该账户目标日模型尝试次数已达{attempt_limit}次')
             if attempts and attempts[-1]['status'] not in {'FAILED', 'TIMEOUT', 'INVALID', 'INTERRUPTED'}:
                 raise LedgerError('CONFLICT', '已有进行中或成功响应，应先恢复处理，不重问模型')
+            from china_stock_sim.ledger.model_retry import authorized_prefix
+
+            grant = authorized_prefix(self.root, tx, target, attempts, policy_row, decision)
+            current_attempts = attempts[2:] if grant else attempts
+            if grant and decision.get('retry_authorization_document') != grant['authorization_document']:
+                raise LedgerError('CONFLICT', '新决策未绑定本次续办授权')
             if any(attempt.get('account_policy_hash') != policy_row['policy_hash']
                    or attempt.get('decision_id') != (decision['decision_id'] if decision else None)
                    or attempt.get('input_hash') != (decision['input_hash'] if decision else None)
-                   for attempt in attempts):
+                   for attempt in current_attempts):
                 raise LedgerError('CONFLICT', '同目标日模型尝试不能变更政策或决策输入')
             account = self._account_state_tx(tx, target)
             if not account['can_plan']:
@@ -90,14 +102,16 @@ class WorkflowMixin:
                    'request_hash': digest(payload.get('request', {})),
                    'request_document': document(self.root, 'model-requests', payload.get('request', {})),
                    'response_document': None}
+            if grant:
+                row['retry_authorization_document'] = grant['authorization_document']
             tx.append('model_attempts', attempt_id, row)
             return {'attempt_id': attempt_id, 'attempt_number': row['attempt_number'],
                     'attempt_state': 'CLAIMED', 'model_ref': model_ref, **identity,
                     'decision_id': row['decision_id'], 'input_hash': row['input_hash']}
         return self._mutate(account_id, operation_id, {'action': 'claim_model_attempt', **payload},
-                            expected_revision, target, apply, financial=False)
+                            expected_revision, target, apply, financial=False, before_commit_target=target)
 
-    def finish_model_attempt(self, account_id, payload, *, operation_id, expected_revision):
+    def finish_model_attempt(self, account_id, payload, *, operation_id, expected_revision, validation_error_ref=None):
         payload = self._payload(payload)
         target = payload.get('target_session')
 
@@ -131,6 +145,21 @@ class WorkflowMixin:
             else:
                 response = document(self.root, 'model-responses', payload.get('response', {}))
                 row['response_hash'] = digest(payload.get('response', {}))
+            if validation_error_ref and payload['status'] == 'INVALID':
+                # An optional diagnostic has no part in the business replay identity or retry eligibility.
+                import re
+
+                from china_stock_sim.ledger.decision_evidence import read_business_document
+                try:
+                    ref = validation_error_ref
+                    if (re.fullmatch('[0-9a-f]{64}', ref['content_hash'])
+                            and ref['path'] == f"data/plans/strategy-model-errors/{ref['content_hash']}.json"):
+                        error, _ = read_business_document(self.root, ref)
+                        if (error.get('attempt_id') == row['attempt_id'] and
+                                error.get('decision_id') == row.get('decision_id')):
+                            row['validation_error_document'] = {'path': ref['path'], 'content_hash': ref['content_hash']}
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
             row.update(status=payload['status'], response_document=response, finished_at=tx.now,
                        completion_hash=completion_hash, reason=payload.get('reason'))
             tx.save('model_attempts', row['attempt_id'], row)

@@ -236,3 +236,34 @@ def test_damaged_capture_can_be_replaced_without_losing_diagnostics(execution_bo
     assert corrupt.read_bytes() == b'isolated corruption'
     failed = app.journal.get_task('backup-finish:' + first['backup_id'])
     assert failed['result']['reason'] == 'CAPTURED_BACKUP_UNAVAILABLE'
+
+
+def test_completed_capture_queue_rechecks_failure_marker_and_manifest(execution_book, monkeypatch):
+    book = execution_book
+    identity = 'daily-workflow-' + 'a' * 64
+    folder = book.root / 'data/backups/ledger' / identity
+    folder.mkdir(parents=True)
+    manifest = folder / 'manifest.json'
+    manifest.write_text('{"state":"COMPLETE"}')
+    (folder / 'capture.json').write_text(json.dumps({
+        'backup_id': identity, 'configuration': [], 'created_at': '2026-11-27T22:00:00+08:00'}))
+    original = Path.read_text
+    reads = []
+    def counted(path, *args, **kwargs):
+        if path == manifest:
+            reads.append(path)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_text', counted)
+    assert book.pending_workflow_backups() == book.pending_workflow_backups() == []
+    assert len(reads) == 1
+    flag = folder / 'failure.json'
+    flag.write_text('{}')
+    assert book.pending_workflow_backups()[0]['previous_failure'] is True
+    flag.unlink()
+    assert not book.pending_workflow_backups()
+    revised = folder / 'replacement.json'
+    revised.write_text('{"state":"REOPENED"}')
+    revised.replace(manifest)
+    assert book.pending_workflow_backups()[0]['backup_id'] == identity
+    manifest.unlink()
+    assert book.pending_workflow_backups()[0]['backup_id'] == identity

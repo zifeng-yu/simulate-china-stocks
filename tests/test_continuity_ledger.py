@@ -295,3 +295,196 @@ def test_missing_plan_uses_only_target_receipt_and_header(execution_book, monkey
     assert result['state'] == 'ALREADY_APPLIED'
     assert result['no_plan']['target_session'] == '2026-11-02'
     assert book.settings.database.read_bytes() == before
+
+
+def test_later_record_date_of_observed_proposal_keeps_original_daily_statement(ledger):
+    prepare(ledger, terms_ready=True, unknown_fields=['payment_date', 'record_date'],
+            evidence=[{'event_id': 'source-id', 'terms': {'record_date': None, 'cash_per_share': '0.1'}}])
+    other = event(event_id='unrelated-observation', source_plan='older provider wording', inferred_fields=[])
+    ledger.market.event_rows.append(other)
+    original = deepcopy(close(ledger)['statement'])
+    original_counts = counts(ledger)
+    other.update(source_plan='new wording, same financial terms', inferred_fields=['capital_per_share'])
+    event_row = ledger.market.event_rows[0]
+    event_row.update(record_date=NEXT, unknown_fields=['payment_date'])
+    event_row['evidence'][0]['terms']['record_date'] = NEXT
+    from china_stock_sim.ledger import LedgerService
+    review_book = LedgerService(ledger.settings, market=ledger.market, clock=ledger._now, test_mode=True)
+    review = review_book.statement_input_changes('LLM', DAY)
+    assert review['state'] == 'READY' and not review['changes']
+    repeat = close(ledger, op='check-new-disclosure')
+    assert repeat['state'] == 'ALREADY_APPLIED'
+    assert repeat['statement'] == original
+    assert counts(ledger)['daily_nav'] == original_counts['daily_nav']
+    assert counts(ledger)['state']['account_revision'] == original_counts['state']['account_revision']
+
+    # A real economic change in the same disclosure still enters the restatement workflow.
+    event_row['cash_per_share'] = '0.2'
+    changed = review_book.statement_input_changes('LLM', DAY)
+    assert changed['state'] == 'CHANGED' and changed['affected_from'] == DAY
+
+
+@pytest.mark.parametrize('fault', [
+    'record_due', 'already_known_record', 'missing_new_record', 'wrong_id', 'implemented', 'cancelled',
+    'active_case', 'historical_entitlement', 'past_ex_date', 'cash', 'bonus', 'capital', 'tax', 'conflict',
+    'withdrawn_member', 'second_changed_event', 'new_issue', 'changed_source_terms', 'bad_record_date',
+    'changed_unknown_fields', 'duplicate_ids', 'changed_source_identity',
+])
+def test_future_record_date_never_hides_financial_or_ambiguous_changes(ledger, fault):
+    from china_stock_sim.ledger.statement_inputs import (
+        future_proposal_date_only,
+        proposal_comparison_scope,
+    )
+
+    previous = event(terms_ready=True, unknown_fields=['record_date', 'payment_date'], tax_conflicts=[],
+                     evidence=[{'event_id': 'source-id', 'terms': {'record_date': None, 'cash_per_share': '0.1'}}])
+    current = deepcopy(previous)
+    current.update(record_date=NEXT, unknown_fields=['payment_date'])
+    current['evidence'][0]['terms']['record_date'] = NEXT
+    old = {'state': 'READY', 'data': [previous], 'issues': []}
+    new = {'state': 'READY', 'data': [current], 'issues': []}
+    if fault == 'active_case':
+        seed(ledger, lambda tx: (tx.append('corporate_action_cases', 'past-case', {
+            'code': CODE, 'case_id': 'past-case', 'status': 'MERGED'}) or {'state': 'APPLIED'}))
+    elif fault == 'historical_entitlement':
+        seed(ledger, lambda tx: (tx.append('entitlements', 'old-obligation', {
+            'code': CODE, 'case_id': 'past-case', 'status': 'SETTLED'}) or {'state': 'APPLIED'}))
+    scope = ledger._read('LLM', proposal_comparison_scope)
+    if fault == 'record_due':
+        current['record_date'] = DAY
+    elif fault == 'already_known_record':
+        previous['record_date'] = DAY
+    elif fault == 'missing_new_record':
+        current['record_date'] = None
+    elif fault == 'bad_record_date':
+        current['record_date'] = 'not-a-date'
+    elif fault == 'wrong_id':
+        current['event_id'] = 'different-identity'
+    elif fault == 'implemented':
+        current['status'] = 'IMPLEMENTED'
+    elif fault == 'cancelled':
+        current['status'] = 'CANCELLED'
+    elif fault == 'past_ex_date':
+        previous['ex_date'] = current['ex_date'] = DAY
+    elif fault == 'cash':
+        current['cash_per_share'] = '0.2'
+    elif fault == 'bonus':
+        current['bonus_per_share'] = '0.2'
+    elif fault == 'capital':
+        current['capital_per_share'] = '0.2'
+    elif fault == 'tax':
+        current['tax_facts'] = {'value': '1'}
+    elif fault == 'conflict':
+        current['conflicts'] = ['CONFLICT_CASH_PER_SHARE']
+    elif fault == 'withdrawn_member':
+        old['data'].append({**previous, 'event_id': 'other'})
+    elif fault == 'second_changed_event':
+        old['data'].append({**previous, 'event_id': 'other'})
+        new['data'].append({**previous, 'event_id': 'other', 'cash_per_share': '0.25'})
+    elif fault == 'duplicate_ids':
+        new['data'].append(deepcopy(current))
+    elif fault == 'new_issue':
+        new['issues'].append({'kind': 'SOURCE_CONFLICT'})
+    elif fault == 'changed_source_terms':
+        current['evidence'][0]['terms']['cash_per_share'] = '0.2'
+    elif fault == 'changed_source_identity':
+        current['evidence'][0]['event_id'] = 'new-source'
+    elif fault == 'changed_unknown_fields':
+        current['unknown_fields'] = []
+    assert not future_proposal_date_only(old, new, DAY, scope)
+
+
+def pending_terms_samples():
+    old = event(cash_per_share=None, bonus_per_share=None, capital_per_share=None,
+                terms_ready=False, tax_conflicts=[], tax_facts={'capital_source': {'state': 'UNKNOWN'}},
+                unknown_fields=['bonus_per_share', 'capital_per_share', 'cash_per_share', 'record_date'])
+    terms = {key: old[key] for key in ('bonus_per_share', 'capital_per_share', 'cash_per_share', 'record_date')}
+    old['evidence'] = [{'provider': 'fixture', 'event_id': 'original', 'terms': terms}]
+    new = deepcopy(old)
+    new.update(cash_per_share='1.043', bonus_per_share='0', capital_per_share='0', terms_ready=True,
+               unknown_fields=['record_date'])
+    new['evidence'][0]['terms'].update({key: new[key] for key in terms})
+    return [{'state': 'READY', 'issues': [], 'data': [row]} for row in (old, new)]
+
+
+@pytest.mark.parametrize('fault', [
+    None, 'future_record', 'record_today', 'receivable', 'tax_change', 'coverage', 'conflict',
+    'implementation', 'cancelled', 'missing_evidence', 'different_source', 'different_proposal',
+    'different_known_amount', 'NaN', 'Infinity', '', 'nonnumeric', '-0.2',
+])
+def test_unimplemented_terms_completion_has_no_accounting_effect_only_with_full_evidence(fault):
+    from china_stock_sim.ledger.statement_inputs import observation_proposal_change_only
+    old, new = pending_terms_samples()
+    p, q = old['data'][0], new['data'][0]
+    if fault in ('record_today', 'future_record'):
+        q['record_date'] = DAY if fault == 'record_today' else NEXT
+    elif fault == 'tax_change':
+        q['tax_facts'] = {'capital_source': {'state': 'READY'}}
+    elif fault == 'conflict':
+        q['conflicts'] = ['CONFLICT_CASH_PER_SHARE']
+    elif fault in ('implementation', 'cancelled'):
+        q['status'] = 'IMPLEMENTED' if fault == 'implementation' else 'CANCELLED'
+    elif fault == 'missing_evidence':
+        p.pop('evidence')
+    elif fault == 'different_source':
+        q['evidence'][0]['provider'] = 'someone-else'
+    elif fault == 'different_proposal':
+        q['proposal_date'] = DAY
+    elif fault == 'different_known_amount':
+        p['bonus_per_share'] = '0.5'
+    elif fault in ('NaN', 'Infinity', '', 'nonnumeric', '-0.2'):
+        q['cash_per_share'] = fault
+    before = deepcopy((old, new))
+    scope = (DAY, {CODE} if fault == 'receivable' else set(), ((CODE, DAY),))
+    assert observation_proposal_change_only(old, new, DAY, scope, coverage=lambda: fault != 'coverage') == (fault is None)
+    assert (old, new) == before
+
+
+@pytest.mark.parametrize('change', [None, 'earlier_end', 'scope', 'code', 'risk', 'missing', 'issue'])
+def test_statement_reuse_requires_actual_equivalent_coverage(change):
+    from china_stock_sim.ledger.statement_inputs import proposal_coverage
+    old = {'state': 'READY', 'issues': [], 'data': {'code': CODE, 'start': DAY, 'end': NEXT,
+           'complete': True, 'scope': 'cash', 'purpose': 'events', 'complex_action_absence_proved': False}}
+    new = deepcopy(old)
+    if change == 'earlier_end':
+        new['data']['end'] = '2000-01-01'
+    elif change == 'scope':
+        new['data']['scope'] = 'another'
+    elif change == 'code':
+        new['data']['code'] = 'other'
+    elif change == 'risk':
+        new['data']['complex_action_absence_proved'] = True
+    elif change == 'missing':
+        new['data'] = None
+    elif change == 'issue':
+        new['issues'] = [{'kind': 'waiting'}]
+    assert proposal_coverage(old, new, CODE, DAY) == (change is None)
+
+
+def test_public_financial_review_preserves_original_and_tracks_both_proposal_sources(ledger, monkeypatch):
+    from china_stock_sim.ledger import LedgerService, statement_inputs
+    from china_stock_sim.ledger.kernel import digest
+    old, new = pending_terms_samples()
+    prepare(ledger)
+    ledger.market.event_rows = old['data']
+    def coverage(code, start, end, **kwargs):
+        return DataResult('READY', {'code': code, 'start': start, 'end': end, 'purpose': 'events',
+            'scope': 'cash', 'complete': True, 'complex_action_absence_proved': False})
+    ledger.market.event_coverage = coverage
+    original = close(ledger)['statement']
+    previous = counts(ledger)
+    ledger.market.event_rows = new['data']
+    observed = []
+    monkeypatch.setattr(statement_inputs, 'emit_event', lambda kind, **data: observed.append((kind, data)))
+    review_book = LedgerService(ledger.settings, market=ledger.market, clock=ledger._now, test_mode=True)
+    reviewed = review_book.statement_input_changes('LLM', DAY)
+    assert reviewed['state'] == 'READY' and reviewed['changes'] == []
+    receipt = next(fields for kind, fields in observed if kind == 'workflow.proposal_review')
+    assert receipt['previous_evidence_sha256'] == digest(statement_inputs._previous_events(original, CODE))
+    assert receipt['current_evidence_sha256'] == digest(ledger.market.events(CODE).as_dict())
+    assert close(ledger, op='updated-terms')['statement'] == original
+    assert counts(ledger)['daily_nav'] == previous['daily_nav']
+    # Preserve the event observation while an actual price change still requires restatement.
+    ledger.market.price_rows[DAY] = '12.3'
+    changed = review_book.statement_input_changes('LLM', DAY)
+    assert changed['state'] == 'CHANGED' and any(v['method'] == 'prices' for v in changed['changes'])

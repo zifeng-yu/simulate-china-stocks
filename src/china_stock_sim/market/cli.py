@@ -14,12 +14,40 @@ from china_stock_sim.market.service import MarketDataService
 from china_stock_sim.market.settings import data_doctor
 
 COMMANDS = {"prepare-data", "data-status", "data-doctor", "data-sync", "data-query",
-            "data-install-statement-review",
+            "data-install-statement-review", "data-install-query-indexes",
             "data-calendar", "data-freeze", "data-snapshot", "data-revisions",
-            "data-rebuild-events"}
+            "data-rebuild-events", "data-disclosure-sync", "data-disclosure-query",
+            "data-disclosure-prewarm"}
 
 
 def register_commands(commands):
+    disclosures = commands.add_parser("data-disclosure-sync", help="显式采集沪深主板公告，默认只读")
+    disclosures.add_argument("--as-of", required=True)
+    disclosures.add_argument("--target", required=True)
+    for field in ("holdings", "orders", "actions"):
+        disclosures.add_argument("--" + field, default="")
+    disclosures.add_argument("--holding-since")
+    disclosures.add_argument("--budget-seconds", type=int, default=300)
+    disclosures.add_argument("--download", action="store_true")
+    disclosures.add_argument("--include-market", action="store_true",
+                             help="显式复用行情及权益更新，默认只写公告")
+    disclosures.add_argument("--recover-historical-gaps", action="store_true",
+                             help="显式恢复本目标日已用完常规两批后剩余的至多两个历史目录")
+    disclosures.add_argument("--pending-event-ranges", type=Path)
+    prewarm = commands.add_parser("data-disclosure-prewarm", help="有界补齐已结束日期的沪深公告目录")
+    prewarm.add_argument("--start", required=True)
+    prewarm.add_argument("--end", required=True)
+    prewarm.add_argument("--market", choices=["SH", "SZ"])
+    prewarm.add_argument("--budget-seconds", type=int, default=210)
+    prewarm.add_argument("--download", action="store_true")
+    discover = commands.add_parser("data-disclosure-query", help="按知识截止有界只读查询公告")
+    scope = discover.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--market", choices=["SH", "SZ"])
+    scope.add_argument("--code")
+    discover.add_argument("--start", required=True)
+    discover.add_argument("--end", required=True)
+    discover.add_argument("--known-at")
+    discover.add_argument("--limit", type=int, default=100)
     prepare = commands.add_parser("prepare-data", help="首次或月末候选池准备；默认仅检查缓存")
     prepare.add_argument("--as-of", required=True)
     prepare.add_argument("--download", action="store_true")
@@ -29,6 +57,7 @@ def register_commands(commands):
     prepare.add_argument("--budget-seconds", type=int)
     commands.add_parser("data-doctor", help="离线检查数据环境，不检查账户或模型")
     commands.add_parser("data-status", help="只读查看数据任务与准备状态")
+    commands.add_parser("data-install-query-indexes", help="显式安装行情原件与待办查询索引")
     commands.add_parser("data-install-statement-review", help="显式安装账单输入变更索引，不采集")
     sync = commands.add_parser("data-sync", help="显式采集与增量补缺；默认只评估不联网")
     sync.add_argument("--as-of", required=True)
@@ -104,6 +133,28 @@ def pending_event_ranges(path: Path | None) -> tuple[PendingEventRange, ...]:
 
 def execute(args, root: Path) -> tuple[dict, int]:
     service = MarketDataService(root)
+    if args.command == "data-disclosure-prewarm":
+        from china_stock_sim.market.disclosure_collect import DisclosureCollector
+
+        result = DisclosureCollector(root).prewarm(
+            start=args.start, end=args.end, market=args.market, download=args.download,
+            budget_seconds=args.budget_seconds)
+        return result, 0 if result["state"] in {"COMPLETE", "UNCHANGED", "READ_ONLY"} else 2
+    if args.command == "data-disclosure-sync":
+        from china_stock_sim.market.disclosure_collect import DisclosureCollector
+
+        result = DisclosureCollector(root).run(
+            as_of=args.as_of, target=args.target, holdings=codes(args.holdings),
+            orders=codes(args.orders), actions=codes(args.actions), holding_since=args.holding_since,
+            download=args.download, download_market=args.include_market,
+            pending_ranges=pending_event_ranges(args.pending_event_ranges),
+            budget_seconds=args.budget_seconds, recover_historical_gaps=args.recover_historical_gaps)
+        return result, 0 if result["state"] in {"COMPLETE", "UNCHANGED", "READ_ONLY", "SKIPPED"} else 2
+    if args.command == "data-disclosure-query":
+        result = service.disclosures(start=args.start, end=args.end, code=args.code,
+                                     market=args.market, knowledge_cutoff=args.known_at,
+                                     limit=args.limit)
+        return result.as_dict(), 0 if result.ready else 2
     if args.command == "data-rebuild-events":
         from china_stock_sim.market.event_rebuild import rebuild_event_classification
 
@@ -116,6 +167,11 @@ def execute(args, root: Path) -> tuple[dict, int]:
     if args.command == "data-status":
         return {"preparation": data_status(root), "jobs": MarketRepository(root).states("jobs"),
                 "status_scope": "saved_progress_not_readiness"}, 0
+    if args.command == "data-install-query-indexes":
+        from china_stock_sim.market.repository import install_query_indexes
+
+        result = install_query_indexes(service.repository)
+        return result, 0 if result["state"] in {"APPLIED", "ALREADY_APPLIED"} else 2
     if args.command == "data-install-statement-review":
         from china_stock_sim.market.statement_changes import install
 

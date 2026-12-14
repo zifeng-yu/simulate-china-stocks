@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from execution_fixtures import advance, execution_book, set_pool
+from file_snapshots import file_bytes
 from test_ledger_trading import call
 from test_market_pending_event_ranges import EventSource
 from test_market_update import Clock, fixture_days
@@ -63,10 +64,6 @@ def world(settings, monkeypatch):
     return adapter, market, accounts, clock, calls, sources
 
 
-def files(root):
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
-
-
 def seed_calendar(adapter, *, end='2027-02-01'):
     rows = [{'date': row['calendar_date'], 'is_trading_day': row['is_trading_day']}
             for row in fixture_days('2025-01-01', end)]
@@ -103,12 +100,12 @@ def fake_prepare(adapter, monkeypatch, *, count=2, complete=True):
 
 def test_inspect_and_calendar_cache_checks_never_create_files_or_call_updater(world):
     adapter, market, _, _, calls, _ = world
-    before = files(adapter.root)
+    before = file_bytes(adapter.root)
     assert adapter.ensure_calendar(DAY)['state'] == 'WAITING_CALENDAR'
     result = adapter.inspect(DAY, [], include_indices=False)
     assert result['state'] == 'WAITING_DATA' and not result['completion']
     assert result['collection_checked'] is False
-    assert files(adapter.root) == before and not calls and not market.updates
+    assert file_bytes(adapter.root) == before and not calls and not market.updates
 
 
 def test_calendar_bootstrap_resolves_weekend_and_before_1810_without_future_prices(world):
@@ -298,11 +295,11 @@ def test_newer_known_pool_prevents_historical_month_from_regressing_latest(world
     clock.now = datetime.fromisoformat('2026-12-02T20:00:00+08:00')
     seed_pool(adapter, '2026-11-30', '2026-12-01', CODES[2:])
     monkeypatch.setattr(workflow_data, 'prepare_pool', lambda *a, **k: pytest.fail('pool regression'))
-    before = files(adapter.root)
+    before = file_bytes(adapter.root)
     result = adapter.refresh_month_end(DAY, download=True)
     assert result['state'] == 'UNCHANGED' and result['completion'] and not result['changed']
     assert result['reasons'][0]['kind'] == 'NEWER_POOL_PRESENT'
-    assert not market.updates and files(adapter.root) == before
+    assert not market.updates and file_bytes(adapter.root) == before
 
 
 def test_regular_day_keeps_existing_pool_and_does_not_prepare(world, monkeypatch):
@@ -330,10 +327,10 @@ def test_corrupt_active_pool_is_not_replaced_or_automatically_repaired(world, mo
 @pytest.mark.parametrize('day', ['2026-10-31', '2026-11-02'])
 def test_collection_rejects_unfinished_or_future_days_before_any_write(world, day):
     adapter, market, _, _, calls, _ = world
-    before = files(adapter.root)
+    before = file_bytes(adapter.root)
     with pytest.raises(ValueError):
         adapter.collect(day, download=True)
-    assert not calls and not market.updates and files(adapter.root) == before
+    assert not calls and not market.updates and file_bytes(adapter.root) == before
 
 
 def test_old_entitlement_scope_refreshes_years_without_extending_price_window(world):
@@ -383,10 +380,10 @@ def test_less_than_minimum_remaining_budget_never_starts_collection(world, monke
         seed_calendar(adapter)
         seed_pool(adapter)
     monkeypatch.setattr(workflow_data, 'prepare_pool', lambda *a, **k: pytest.fail('no time'))
-    before = files(adapter.root)
+    before = file_bytes(adapter.root)
     result = getattr(adapter, method)(DAY, download=True, budget_seconds=4.99)
     assert result['state'] == 'BUDGET_PAUSED' and not result['changed']
-    assert not calls and not market.updates and files(adapter.root) == before
+    assert not calls and not market.updates and file_bytes(adapter.root) == before
 
 
 def test_fractional_remaining_budget_is_floored_before_public_data_api(world, monkeypatch):
@@ -468,4 +465,69 @@ def test_completed_month_task_cannot_hide_next_pool_or_changed_account_window(
     assert app._data_budget() == 7 and type(app._data_budget()) is int
 
 
+@pytest.fixture
+def scheduled_collection(world):
+    from time import monotonic
 
+    from china_stock_sim.application.workflow import WorkflowApplication
+
+    adapter, market, accounts, clock, _, _ = world
+    seed_calendar(adapter)
+    seed_pool(adapter)
+    adapter.settings.raw['market']['enabled'] = True
+    app = WorkflowApplication(adapter.settings, data=adapter, market=market, ledger=accounts,
+                              clock=clock, test_mode=True)
+    app.scheduled = True
+    app.deadline = monotonic() + 120
+    return app
+
+
+@pytest.mark.parametrize('mutate', [None, 'policy', 'pool'])
+def test_automatic_scope_matches_actual_request_after_revision_check(world, scheduled_collection, monkeypatch, mutate):
+    adapter, market, accounts, *_ = world
+    app = scheduled_collection
+    revision = [0]
+    monkeypatch.setattr(accounts, 'revision_state', lambda _: {'account_revision': revision[0]}, raising=False)
+    scopes = []
+    original = adapter.build_request
+    def build(*args, **kwargs):
+        value = original(*args, **kwargs)
+        scopes.append(value['request'])
+        if len(scopes) == 1:
+            if mutate == 'policy':
+                revision[0] += 1
+                accounts.windows['A', NEXT] = 200
+            if mutate == 'pool':
+                seed_pool(adapter, day='2026-10-29', target=DAY, codes=CODES[1:2])
+        return value
+    monkeypatch.setattr(adapter, 'build_request', build)
+    monkeypatch.setattr(app, '_step', lambda key, fn: fn())
+    app._collect(DAY, ['A'], NEXT, False)
+    assert len(scopes) == (2 if mutate else 1) and len(market.updates) == 1
+    assert market.updates[0][0] == scopes[-1]
+    if mutate == 'policy':
+        assert scopes[-1].history_sessions == 200
+    if mutate == 'pool':
+        assert scopes[-1].candidates == CODES[1:2]
+
+
+def test_archive_continuation_reuses_only_matching_completed_collection(world, scheduled_collection, monkeypatch):
+    adapter, _, accounts, clock, _, _ = world
+    app = scheduled_collection
+    monkeypatch.setattr(accounts, 'revision_state', lambda _: {'account_revision': 3}, raising=False)
+    app.run_id = 'archive-input-check'
+    app.journal.start(app.run_id, now=clock())
+    calls = []
+    def collect(scope, **kw):
+        calls.append(scope['request'])
+        return {'state': 'COMPLETE', 'completion': True}
+    proof = {'validator': 'example'}
+    monkeypatch.setattr(adapter, 'collect_scope', collect)
+    monkeypatch.setattr(app, '_collection_guard', lambda: proof)
+    monkeypatch.setattr(app, '_archive_inputs_current', lambda saved, *_: saved == proof)
+    assert app._collect(DAY, ['A'], NEXT, True)['completion']
+    app.archive_candidate = True
+    assert app._collect(DAY, ['A'], NEXT, True)['reason'] == 'ARCHIVE_INPUTS_CURRENT'
+    accounts.windows['A', NEXT] = 200
+    assert app._collect(DAY, ['A'], NEXT, True)['completion']
+    assert len(calls) == 2 and calls[-1].history_sessions == 200

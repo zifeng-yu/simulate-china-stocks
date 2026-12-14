@@ -387,8 +387,8 @@ def test_archive_keeps_new_launcher_bytes_modes_and_accepts_original_legacy_mani
               'recorded_at': day + 'T09:00:00+08:00'}
     log = root / 'logs/runtime' / day / (invocation + '.jsonl')
     log.parent.mkdir(parents=True)
-    log.write_bytes(identity.encode({**common, 'event': 'START', 'identity': captured})
-                    + identity.encode({**common, 'event': 'END', 'exit_code': 0}))
+    log.write_bytes(identity.encode({**common, 'event': 'START', 'sequence': 1, 'identity': captured})
+                    + identity.encode({**common, 'event': 'END', 'sequence': 2, 'exit_code': 0}))
     monkeypatch.setattr(archive, '_now', lambda: datetime.fromisoformat('2026-11-02T15:00:00+08:00'))
     result = archive.archive_runtime(root, date=day)
     assert result['state'] == 'COMPLETE'

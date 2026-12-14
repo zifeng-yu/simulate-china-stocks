@@ -15,7 +15,8 @@ NOW = '2026-11-02T10:00:00+08:00'
 @pytest.mark.parametrize('phase,result,state', [
     ('close', {'receipt': {'state': 'APPLIED'}, 'statement': {
         'accounting_status': 'COMPLETE', 'valuation_status': 'PROVISIONAL'}}, 'WAITING_DATA'),
-    ('close', {'statement': {'accounting_status': 'COMPLETE', 'valuation_status': 'FINAL'}}, 'COMPLETE'),
+    ('close', None, 'WAITING_DATA'),
+    ('close', {'statement': {'accounting_status': 'COMPLETE', 'valuation_status': 'FINAL'}}, 'WAITING_DATA'),
     ('entitlements_before', {'actions': [{'result': {'state': 'FAILED'}}]}, 'FAILED'),
     ('entitlements_after', {'registrations': [], 'registration_wait': 'UNRESOLVED'}, 'WAITING_DATA'),
     ('entitlements_after', {'actions': [{'result': {'state': 'WAITING_DATA'}}]}, 'WAITING_DATA'),
@@ -29,6 +30,7 @@ def observed_app(settings, now=NOW):
     app = object.__new__(WorkflowApplication)
     app.settings, app.run_id = settings, 'observed'
     app.observing = True
+    app._round_scopes = set()
     app.scheduled = False
     app.journal = WorkflowJournal(settings)
     app.clock = lambda: now
@@ -268,3 +270,71 @@ def test_plan_phase_step_and_actual_call_share_one_fresh_schedule_across_eod(set
     assert calls == [fresh] and keys == ['plan:2026-11-03:S1']
     assert [(p['session'], p['target_session']) for p in phases(app)] == [
         ('2026-11-02', '2026-11-03'), ('2026-11-02', '2026-11-03')]
+
+
+@pytest.mark.parametrize('case,owned', [
+    ('confirmed', True), ('rechecked', True), ('before_calendar', False),
+    ('missing_calendar', False), ('calendar_failed', False), ('changed_calendar', False),
+    ('changed_phase_target', False), ('historical_verification', False),
+    ('historical_seal', False), ('previous_round', False),
+])
+def test_failed_round_retains_only_its_own_unambiguous_calendar(settings, monkeypatch, case, owned):
+    from argparse import Namespace
+    from datetime import datetime
+
+    from china_stock_sim.application import workflow_cli
+
+    day, target = '2026-12-03', '2026-12-04'
+    now = [datetime.fromisoformat(day + 'T21:18:31+08:00')]
+    rows = [{'date': s, 'is_trading_day': '1'} for s in (day, target, '2026-12-05')]
+
+    class InputError(ValueError):
+        code = 'INVALID_INPUT'
+
+    def fail():
+        raise InputError()
+
+    def calendar(**kwargs):
+        return SimpleNamespace(ready=bool(rows), data=rows)
+
+    settings.raw['market']['enabled'] = settings.raw['schedule']['enabled'] = True
+    app = WorkflowApplication(settings, clock=lambda: now[0], market=SimpleNamespace(calendar=calendar), test_mode=True)
+    monkeypatch.setattr(workflow_cli, 'WorkflowApplication', lambda settings: app)
+    monkeypatch.setattr(workflow_cli, 'load_settings', lambda root: settings)
+    cli_args = Namespace(command='workflow-run', download=False, scheduled=True)
+
+    def business(_):
+        if case in {'before_calendar', 'previous_round'}:
+            fail()
+        if case == 'missing_calendar':
+            rows.clear()
+        app._schedule()
+        if case == 'changed_calendar':
+            now[0] = datetime.fromisoformat(target + 'T21:18:31+08:00')
+            app._schedule()
+        if case == 'calendar_failed':
+            monkeypatch.setattr(app.market, 'calendar', lambda **kwargs: fail())
+            app._schedule()
+        if case == 'rechecked':
+            app._schedule()
+        if case == 'historical_verification':
+            monkeypatch.setattr(app.ledger, 'verify_backup_step', lambda *args, **kwargs: fail())
+            app._verify_backup('prior-target-capture', prerequisite=True)
+        if case == 'historical_seal':
+            # The known corrupt capture is a historical queue item with no proven owner in this round.
+            app._finish_captured_backup({'backup_id': 'prior-target-capture',
+                                         'reason': 'CAPTURED_BACKUP_UNAVAILABLE'}, day)
+        app._observe('data', fail, session=day,
+                     target_session='2026-12-05' if case == 'changed_phase_target' else None)
+
+    if case == 'previous_round':
+        monkeypatch.setattr(app, '_run', lambda download: (app._schedule(), fail()))
+        previous, status = workflow_cli.execute(cli_args, settings.root)
+        assert status == 2 and previous['target_session'] == target
+    monkeypatch.setattr(app, '_run', business)
+    result, status = workflow_cli.execute(cli_args, settings.root)
+    assert (result['state'], result['reason'], status) == ('FAILED', 'INVALID_INPUT', 2)
+    assert (result.get('session'), result.get('target_session')) == ((day, target) if owned else (None, None))
+    # A failed observation cannot become the necessary terminal run for a delivery.
+    stored = app.journal.read_current()['runs'][result['run_id']]['result']
+    assert stored.get('target_session') is None and stored['run_outcome'] == 'WAITING'

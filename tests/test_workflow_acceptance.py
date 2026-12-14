@@ -206,12 +206,14 @@ def test_workflow_one_account_failure_does_not_block_other_account(execution_boo
     independent = book.report_snapshot('S1')
     assert 'isolated private source detail' not in app.journal.path.read_text()
     monkeypatch.setattr(app.days, 'before_execution', original)
-    blocked = app.run()
-    assert any(row.get('reason') == 'RETRY_COOLDOWN' for row in blocked['steps'])
-    assert book.daily_statement('LLM', FIRST) is None
-    book.test_now[0] += timedelta(minutes=16)
-    assert app.run()['state'] == 'COMPLETE'
-    assert book.daily_statement('LLM', FIRST)['accounting_status'] == 'COMPLETE'
+    recovered_at = book.test_now[0]
+    recovered = app.run()
+    assert recovered['state'] == 'COMPLETE', recovered
+    assert book.test_now[0] == recovered_at
+    settled = book.daily_statement('LLM', FIRST)
+    assert settled['accounting_status'] == 'COMPLETE' and settled['valuation_status'] == 'FINAL'
+    assert not any(row.get('step') == 'settle:' + FIRST + ':LLM' and row.get('reason') == 'RETRY_COOLDOWN'
+                   for row in recovered['steps'])
     assert book.report_snapshot('S1')['account_revision'] == independent['account_revision']
     assert book.fills('LLM')['total'] == book.fills('S1')['total'] == 0
 

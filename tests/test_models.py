@@ -377,3 +377,39 @@ def test_redirects_cannot_forward_credentials():
         NoRedirect().redirect_request(None, None, 302, "redirect", {}, "https://other.invalid")
         is None
     )
+
+
+def test_http_net_time_wraps_only_actual_open_and_read(model_settings, monkeypatch):
+    from contextlib import contextmanager
+
+    sequence = []
+
+    @contextmanager
+    def network(family):
+        assert family == 'model'
+        sequence.append('begin')
+        try:
+            yield
+        finally:
+            sequence.append('end')
+
+    class Answer(MockResponse):
+        def read(self, limit):
+            sequence.append('read')
+            return super().read(limit)
+
+    class Opener:
+        def open(self, request, *, timeout):
+            assert sequence == ['build', 'begin']
+            sequence.append('open')
+            return Answer(response_body())
+
+    def build(*handlers):
+        sequence.append('build')
+        return Opener()
+
+    monkeypatch.setattr(openai_compatible, 'build_opener', build)
+    monkeypatch.setattr(openai_compatible, 'network_wait', network)
+    answer = OpenAICompatibleClient(model_settings).complete([ChatMessage('user', '模拟')])
+    assert answer.finish_reason == 'stop'
+    assert sequence == ['build', 'begin', 'open', 'read', 'end']

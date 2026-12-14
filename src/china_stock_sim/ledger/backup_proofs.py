@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 
 from china_stock_sim.ledger.backup_links import identity as link_identity
 from china_stock_sim.ledger.backup_links import owned_regular
-from china_stock_sim.ledger.kernel import digest
+from china_stock_sim.ledger.kernel import EvidenceChanged, digest
 
 KIND = 'backup_archive_layout_v2'
 FORMAT = 'backup_segments_v1'
@@ -115,8 +115,14 @@ def _item(value):
         raise ValueError('备份证明依赖字段无效')
     # Backup validation consumes only the physical closure; no large document
     # bodies or semantic details belong in this representation.
-    return {'path': path, 'sha256': checksum, 'file_identity': list(stamp),
-            'kind': 'backup_archive_file'}
+    result = {'path': path, 'sha256': checksum, 'file_identity': list(stamp),
+              'kind': 'backup_archive_file'}
+    if 'mode' in value:
+        mode = value['mode']
+        if type(mode) is not int or not 0 <= mode <= 0o7777:
+            raise ValueError('备份证明文件模式无效')
+        result['mode'] = mode
+    return result
 
 
 def _root(proof):
@@ -192,6 +198,67 @@ def current(root, proof, *, metric=None):
         return len(seen) == proof['dependency_count']
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return False
+
+
+def refresh_current(root, proof, *, verify_bytes, save_root, expired, metric):
+    """Recheck physical bytes only for ctime-only changes to sealed evidence.
+
+    A cursor changes scan order only. READY always checks every segment. On a
+    short slice the already rechecked member guards are committed root-last.
+    """
+    segments = list(_root(proof))
+    start = proof.get('recheck_segment', 0)
+    previous = proof.get('rechecked_members', 0)
+    if type(start) is not int or not 0 <= start < len(segments) or type(previous) is not int or previous < 0:
+        return False
+    seen = set()
+    changed = 0
+    prefix = 'data/backups/ledger/' + proof['archive_id'] + '/evidence/'
+    for offset in range(len(segments)):
+        index = (start + offset) % len(segments)
+        files = _read_segment(root, proof, segments[index], metric=metric)
+        dirty = paused = False
+        for item in files:
+            path = item['path']
+            if path in seen:
+                return False
+            seen.add(path)
+            before = item['file_identity']
+            guard = link_identity(owned_regular(root, path))
+            stamp = guard['stamp']
+            if item.get('mode', guard['mode']) != guard['mode']:
+                return False
+            if stamp != before:
+                if stamp[:4] != before[:4] or not path.startswith(prefix):
+                    return False
+                if changed and expired():
+                    paused = True
+                    break
+                verify_bytes(item, stamp, path[len(prefix):])
+                item['file_identity'] = stamp
+                item['mode'] = guard['mode']
+                dirty = True
+                changed += 1
+            metric('backup_proof_dependencies_checked')
+        if dirty:
+            segments[index] = _publish_segment(root, proof, index, files, metric)
+        if paused or (changed and expired() and offset + 1 < len(segments)):
+            cursor = index if paused else (index + 1) % len(segments)
+            replacement = {**proof, 'segments': segments, 'recheck_segment': cursor,
+                           'rechecked_members': previous + changed}
+            if not save_root(replacement):
+                return False
+            return {'waiting': True, 'units_this_call': changed,
+                    'units_completed': replacement['rechecked_members']}
+    if len(seen) != proof['dependency_count']:
+        return False
+    if changed or 'recheck_segment' in proof:
+        updated = {**proof, 'segments': segments}
+        updated.pop('recheck_segment', None)
+        updated.pop('rechecked_members', None)
+        if not save_root(updated) or not current(root, updated, metric=metric):
+            return False
+    return True
 
 
 def _publish_segment(root, proof, index, dependencies, metric):
@@ -335,6 +402,151 @@ whole candidate; backup directories and ordinary flat receipts are never swept.
             metric('backup_proof_cleanup_holds')
 
 
+def rules_current(proof):
+    from china_stock_sim.common.validator_sources import sealed_rules
+    from china_stock_sim.ledger import validator_release
+
+    previous = (proof.get('details') or {}).get('sealed_rules')
+    if previous is None:
+        if proof.get('validator') == validator_release.PRIOR_VALIDATOR:
+            previous = validator_release.REVIEWED_SEALED_RULES
+        else:
+            # The current full validator identity includes every sealed phase
+            # digest. A flat receipt written by precisely this release may be
+            # used when the caller also checks its scope, key and dependencies.
+            from china_stock_sim.ledger.decision_evidence import verification_identity
+            return proof.get('validator') == verification_identity()
+    return previous == sealed_rules()
+
+
+def _locator(root, content_hash):
+    if not isinstance(content_hash, str) or not _HASH.fullmatch(content_hash):
+        raise ValueError('备份清单摘要无效')
+    return owned_regular(root, 'data/state/verification/backup-lookup/' + content_hash + '.key')
+
+
+def _located_key(root, content_hash):
+    try:
+        key = _read(_locator(root, content_hash), 64).decode('ascii')
+        return key if _HASH.fullmatch(key) else None
+    except (OSError, ValueError):
+        return None
+
+
+def index_verified_proof(root, proof):
+    """A disposable hint. Only a successful verification writer publishes it."""
+    key = proof['identity']
+    try:
+        if _located_key(root, proof['content_hash']) != key:
+            _write(_locator(root, proof['content_hash']), key.encode('ascii'))
+    except (OSError, ValueError):
+        pass  # Lookup failure cannot invalidate a durable verification root.
+
+
+def transferable(root, archive_id, content_hash, rules):
+    """Read bounded roots; authenticate the source namespace before examining members."""
+    from china_stock_sim.ledger import validator_release
+
+    # Try the exact reviewed legacy issuer directly, even beyond the bounded
+    # optional inventory. Its envelope digest must also be explicitly reviewed.
+    legacy = [digest({'root': str(Path(root).resolve()), 'kind': KIND,
+                      'content_hash': content_hash, 'validator': issuer})
+              for issuer in (validator_release.PRIOR_VALIDATOR, *validator_release.REVIEWED_LEGACY_SEALS.values())]
+    from itertools import chain
+    visited = set()
+    for key in chain((_located_key(root, content_hash),), legacy, candidate_keys(root)):
+        if not key or key in visited:
+            continue
+        visited.add(key)
+        try:
+            path = owned_regular(root, 'data/state/verification/' + key + '.json')
+            envelope = json.loads(_read(path, MAX_ROOT_BYTES))
+            proof = envelope['verification']
+            if (proof.get('archive_id') != archive_id or proof.get('content_hash') != content_hash
+                    or key != proof['identity'] or key != digest({'root': str(Path(root).resolve()),
+                        'kind': KIND, 'content_hash': content_hash, 'validator': proof['validator']})
+                    or envelope['sha256'] != digest(proof)):
+                continue
+            _root(proof)
+            previous = (proof.get('details') or {}).get('sealed_rules')
+            if previous is None and (proof['validator'] == validator_release.PRIOR_VALIDATOR
+                    or validator_release.REVIEWED_LEGACY_SEALS.get(envelope['sha256']) == proof['validator']):
+                previous = validator_release.REVIEWED_SEALED_RULES
+            if not isinstance(previous, dict) or previous.keys() != rules.keys():
+                continue
+            reuse = {phase for phase in rules if previous[phase] == rules[phase]}
+            if reuse:
+                yield proof, reuse
+        except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError):
+            continue
+
+
+class ArchiveMemberInvalid(ValueError):
+    """Stable archive bytes contradict the authenticated manifest."""
+
+
+def verified_members(root, proof, progress, manifest):
+    """Validate the prior physical closure, rehashing only changed identities."""
+    from china_stock_sim.ledger.maintenance import _verified_backup_file, backup_member_layout
+
+    prefix = 'data/backups/ledger/' + proof['archive_id'] + '/'
+    evidence_prefix = prefix + 'evidence/'
+    declared = {evidence_prefix + row['path']: row for row in manifest['evidence']['files']}
+    prior = {}
+    for segment in _root(proof):
+        for item in _read_segment(root, proof, segment):
+            path = item['path']
+            if path in prior:
+                raise ValueError('备份证明成员重复')
+            prior[path] = item
+    required = set(declared) | {prefix + 'ledger.sqlite3', prefix + 'manifest.json'}
+    required.update(prefix + 'configuration/' + row['path'] for row in manifest['configuration']['files'])
+    if len(prior) != proof['dependency_count'] or not required <= prior.keys():
+        raise ValueError('备份证明成员集合不完整')
+
+    members = {}
+    saved = progress.data.setdefault('seal_byte_checks', {}) if progress is not None else {}
+    for path, item in prior.items():
+        try:
+            guard = link_identity(owned_regular(root, path))
+        except (FileNotFoundError, ValueError) as exc:
+            if path in required:
+                raise ArchiveMemberInvalid(path) from exc
+            raise
+        mode_changed = item.get('mode', guard['mode']) != guard['mode']
+        if mode_changed or guard['stamp'] != item['file_identity']:
+            if saved.get(path) != [item['sha256'], guard['stamp']]:
+                if progress is not None:
+                    progress.before('members')
+                info = _verified_backup_file(root, path)
+                if info['file_identity'] != guard['stamp']:
+                    raise EvidenceChanged(path)
+                if info['sha256'] != item['sha256']:
+                    if path in declared:
+                        try:
+                            layout = backup_member_layout(root / evidence_prefix, declared[path])
+                        except EvidenceChanged:
+                            raise
+                        except ValueError as exc:
+                            raise ArchiveMemberInvalid(path) from exc
+                        for dep in layout['storage_dependencies']:
+                            full = evidence_prefix + dep['path']
+                            members[full] = {**dep, 'path': full}
+                    elif path != prefix + 'manifest.json':
+                        raise ArchiveMemberInvalid(path)
+                    item['sha256'] = info['sha256']
+                saved[path] = [item['sha256'], guard['stamp']]
+                if progress is not None:
+                    progress.completed()
+            item['file_identity'] = guard['stamp']
+            item['mode'] = guard['mode']
+        existing = members.get(path)
+        if existing and existing['sha256'] != item['sha256']:
+            raise ArchiveMemberInvalid(path)
+        members[path] = item
+    return members
+
+
 def remember(root, header, files, *, save_root, metric=None):
     """Publish segments and finally the root, with bounded transient memory.
 
@@ -352,11 +564,22 @@ guards but never creates cache files or retains a large in-memory proof.
             elif proof['archive_id'] != archive:
                 raise ValueError('备份证明依赖混入另一归档')
             try:
-                if link_identity(owned_regular(root, item['path']))['stamp'] != item['file_identity']:
-                    raise ValueError('changed')
+                guard = link_identity(owned_regular(root, item['path']))
+                stamp = guard['stamp']
+                item['mode'] = guard['mode']
+            except (BlockingIOError, InterruptedError, TimeoutError):
+                raise
             except (ValueError, OSError):
-                # This is a changed dependency, not a disposable cache failure.
-                raise DependencyChanged('备份文件在核验后发生变化') from None
+                raise DependencyChanged('备份证明依赖不可用') from None
+            if stamp != item['file_identity']:
+                from china_stock_sim.ledger.maintenance import _verified_backup_file
+                try:
+                    _verified_backup_file(root, item['path'], item['sha256'])
+                except EvidenceChanged:
+                    raise
+                except ValueError:
+                    raise DependencyChanged('备份证明依赖在核验后发生变化，摘要不符') from None
+                raise EvidenceChanged(item['path'])
             if item['path'] in seen:
                 raise ValueError('备份证明成员重复')
             seen.add(item['path'])
@@ -386,9 +609,10 @@ guards but never creates cache files or retains a large in-memory proof.
             if metric:
                 metric('backup_proof_write_failures')
             return None
+        index_verified_proof(root, proof)
         cleanup_superseded(root, proof, metric=metric)
         return proof
-    except DependencyChanged:
+    except (DependencyChanged, EvidenceChanged):
         raise
     except ProofLimit:
         if metric:

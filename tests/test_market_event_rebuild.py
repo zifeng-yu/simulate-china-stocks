@@ -6,6 +6,7 @@ import socket
 import subprocess
 
 import pytest
+from file_snapshots import file_bytes
 
 from china_stock_sim.market.cli import main
 from china_stock_sim.market.event_rebuild import REVISION, rebuild_event_classification
@@ -61,11 +62,6 @@ def database_rows(repository):
         return [tuple(row) for row in connection.execute("SELECT * FROM observations ORDER BY id")]
 
 
-def files(root):
-    return {str(path.relative_to(root)): path.read_bytes()
-            for path in root.rglob("*") if path.is_file()}
-
-
 @pytest.fixture
 def repository(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
@@ -80,12 +76,12 @@ def test_preview_is_read_only_and_missing_repository_stays_missing(repository):
         repair(repository)
     assert not repository.root.exists()
     seed(repository)
-    before = files(repository.root)
+    before = file_bytes(repository.root)
     plan = repair(repository)
     assert (plan["state"], plan["affected_batches"], plan["affected_events"]) == (
         "REBUILD_REQUIRED", 1, 1)
     assert set(plan["changes"][0]["changes"][0]["fields"]) == {"kind", "status"}
-    assert files(repository.root) == before
+    assert file_bytes(repository.root) == before
 
 
 def test_atomic_repair_preserves_sources_history_snapshot_and_unchanged_members(repository):
@@ -120,10 +116,10 @@ def test_atomic_repair_preserves_sources_history_snapshot_and_unchanged_members(
     assert new["payload"]["ex_date"] is None
     assert latest["available_at"] == new["available_at"]
     assert repository.states("jobs") == repository.states("requests") == {}
-    after_files = files(repository.root)
+    after_files = file_bytes(repository.root)
     assert repair(repository, apply=True, expected_plan=plan["plan_id"])["state"] == "UNCHANGED"
     assert repair(repository)["state"] == "UNCHANGED"
-    assert files(repository.root) == after_files
+    assert file_bytes(repository.root) == after_files
 
 
 def test_rejected_plan_leaves_daily_scope_but_remains_in_source_history(repository):
@@ -166,10 +162,10 @@ def test_true_amount_conflict_and_non_classification_fields_are_preserved(reposi
 def test_unsupported_or_incomplete_batch_rejected_without_writes(repository, raw_changes,
                                                                batch_changes):
     seed(repository, raw_changes=raw_changes, batch_changes=batch_changes)
-    before = files(repository.root)
+    before = file_bytes(repository.root)
     with pytest.raises((CorruptData, ValueError)):
         repair(repository)
-    assert files(repository.root) == before
+    assert file_bytes(repository.root) == before
 
 
 def test_corrupt_raw_blocks_whole_scope_before_any_publication(repository):
@@ -248,9 +244,9 @@ def test_readers_see_all_old_batches_until_atomic_commit(repository, monkeypatch
 
 def test_consistent_empty_batch_is_noop(repository):
     seed(repository, rows=[])
-    before = files(repository.root)
+    before = file_bytes(repository.root)
     assert repair(repository)["state"] == "UNCHANGED"
-    assert files(repository.root) == before
+    assert file_bytes(repository.root) == before
 
 
 def test_cross_code_member_is_rejected(repository):

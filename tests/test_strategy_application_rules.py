@@ -5,7 +5,7 @@ import os
 from datetime import datetime
 
 import pytest
-from execution_fixtures import CODES, FIRST, PREVIOUS, advance, execution_book, set_quote
+from execution_fixtures import CODES, FIRST, PREVIOUS, advance, execution_book, set_pool, set_quote
 from test_ledger_trading import call, revision
 from test_strategy_acceptance import strategy_world, synchronous_caller
 
@@ -188,10 +188,11 @@ def test_waiting_input_changed_implementation_is_persisted_terminal(strategy_wor
     assert book.settings.database.read_bytes() == before
 
 
-def test_empty_initial_evaluation_persists_without_empty_parent_and_does_not_repeat(strategy_world):
+def test_empty_initial_evaluation_persists_without_empty_parent_and_does_not_repeat(strategy_world, monkeypatch):
     book, make_app, _ = strategy_world
     # November 2 follows a month end. The next target is an ordinary session.
     advance(book, FIRST)
+    set_pool(book, FIRST, '2026-11-02', CODES)
     assert book.create_account({'account_id': 'POOR', 'strategy_id': 'S1',
         'initial_cash_fen': 100}, operation_id='poor-account')['state'] == 'APPLIED'
     assert call(book, 'activate_simulation', {'target_session': '2026-11-02'},
@@ -205,6 +206,15 @@ def test_empty_initial_evaluation_persists_without_empty_parent_and_does_not_rep
     advance(book, '2026-11-02')
     assert call(book, 'close_session', {'session': '2026-11-02',
         'knowledge_cutoff': book._now().isoformat()}, account='POOR')['state'] == 'APPLIED'
+    from china_stock_sim.application.strategy_inputs import assemble_inputs
+    def unrelated(*args, **kwargs):
+        raise AssertionError('非调仓日组装了无关历史或全户报告')
+    with monkeypatch.context() as scoped:
+        scoped.setattr(book, 'report_snapshot', unrelated)
+        scoped.setattr(book.market, 'pool', unrelated)
+        narrow = assemble_inputs(book.settings, book.market, book, 'POOR', '2026-11-03', book._now())
+        assert narrow['state'] == 'READY'
+        assert narrow['input_bundle']['required_history_sessions'] == 0
     result = make_app().publish('POOR', '2026-11-03')
     assert result['state'] == 'FROZEN', result
     next_plan = book.get_plan('POOR', target_session='2026-11-03')
@@ -301,6 +311,10 @@ def test_children_use_actual_settlement_and_keep_month_end_parent(strategy_world
     assert book.fills('DAILYONE')['total'] == int(filled)
     assert call(book, 'close_session', {'session': FIRST,
         'knowledge_cutoff': book._now().isoformat()}, account='DAILYONE')['state'] == 'APPLIED'
+    waiting = make_app().publish('DAILYONE', '2026-11-02')
+    assert waiting['state'] == 'WAITING_INPUT' and waiting['reasons'][0]['kind'] == 'SUCCESSOR_POOL_NOT_VISIBLE'
+    assert book.get_plan('DAILYONE', target_session='2026-11-02') is None
+    set_pool(book, FIRST, '2026-11-02', CODES)
     second = make_app().publish('DAILYONE', '2026-11-02')
     assert second['state'] == 'FROZEN', second
     child = book.get_plan('DAILYONE', target_session='2026-11-02')
@@ -314,3 +328,46 @@ def test_children_use_actual_settlement_and_keep_month_end_parent(strategy_world
     decision = book.get_strategy_decision('DAILYONE', target_session='2026-11-02')
     core, _ = read_business_document(book.root, decision['decision_core'])
     assert core['calculation']['trigger'] == 'MONTH_END_COALESCED'
+
+
+def test_month_end_sales_only_parent_uses_day_close_without_new_pool(strategy_world, monkeypatch):
+    from china_stock_sim.application.strategy_inputs import assemble_inputs, context_from_bundle
+    from china_stock_sim.strategies.rules import plan
+
+    book, make_app, _ = strategy_world
+    app = make_app()
+    assert app.publish('S1', FIRST)['state'] == 'FROZEN'
+    frozen = book.get_plan('S1', target_session=FIRST)
+    advance(book, FIRST)
+    execution = ExecutionApplication(book.settings, market=book.market, ledger=book,
+                                    clock=lambda: book.test_now[0], test_mode=True)
+    assert execution.settle('S1', frozen['plan_id'], operation_id='fill-original')['completion_status'] == 'COMPLETE'
+    assert call(book, 'close_session', {'session': FIRST, 'knowledge_cutoff': book._now().isoformat()},
+                account='S1')['state'] == 'APPLIED'
+    target = '2026-11-02'
+    snapshot = book.report_snapshot('S1', target, mode='recent')
+    position = snapshot['account']['positions'][0]
+    policy = book.get_account_policy('S1', target)
+    # Construct an active sell remainder on actual settled cash, actual lots and D prices.
+    sale = {'side': 'SELL', 'code': position['code'], 'kind': 'EXIT', 'rank': None,
+            'quantity': position['total_shares'], 'target_shares': 0, 'target_value_fen': 0}
+    task = {'task_id': 'fixture-sell-remainder', 'status': 'ACTIVE', 'sessions': [target],
+            'end_session': target, 'targets': [sale], 'remaining_targets': [sale], 'ranking': [],
+            'parameters': policy['policy']['parameters'], 'policy_hash': policy['policy_hash'],
+            'strategy_implementation_hash': policy['definition']['implementation_hash']}
+    monkeypatch.setattr(book, 'report_snapshot', lambda *a, **kw: {**snapshot, 'rebalance_tasks': [task]})
+    historical_pool = book.market.pool
+    def old_pool_only(as_of, **kwargs):
+        assert as_of == FIRST, 'independent sell or historical replay read the new pool'
+        return historical_pool(as_of, **kwargs)
+    monkeypatch.setattr(book.market, 'pool', old_pool_only)
+    assembled = assemble_inputs(book.settings, book.market, book, 'S1', target, book._now())
+    assert assembled['state'] == 'READY'
+    bundle = assembled['input_bundle']
+    assert bundle['required_history_sessions'] == 1
+    decision = plan(context_from_bundle(bundle))
+    assert [(row['side'], row['code'], row['quantity']) for row in decision.ordered_intents] == [
+        ('SELL', sale['code'], sale['quantity'])]
+    assert not any(q['method'] == 'pool' for q in bundle['data_evidence'])
+    # Frozen recovery of the earlier day does not request today's pool either.
+    assert make_app().recover('S1', FIRST)['state'] == 'FROZEN'

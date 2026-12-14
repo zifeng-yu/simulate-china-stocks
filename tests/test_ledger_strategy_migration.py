@@ -438,3 +438,69 @@ def test_legacy_attempt_and_plan_remain_recoverable_before_and_after_schema2_mig
     with closing(sqlite3.connect(after / 'data/state/ledger.sqlite3')) as db:
         assert json.loads(db.execute("SELECT data FROM model_attempts WHERE id='old-attempt'").fetchone()[0]) == old_attempt
         assert db.execute('SELECT COUNT(*) FROM strategy_decisions').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('representation', ['header', 'legacy', 'proof_unavailable', 'changed_wrapper', 'changed_cas'])
+def test_archive_binding_reuses_only_current_authenticated_frozen_body(execution_book, monkeypatch, representation):
+    from test_execution_decision_audit import freeze, strategy_request
+
+    from china_stock_sim.ledger import backup_verification as verification
+    from china_stock_sim.ledger import decision_evidence, plan_storage
+    from china_stock_sim.ledger.document_objects import archive_document
+    from china_stock_sim.ledger.kernel import EvidenceChanged
+
+    book = execution_book
+    request, _ = strategy_request(book, empty=True)
+    plan = freeze(book, request)
+    ref = plan['document']
+    archive = archive_document(book.root, ref)
+    wrapper = book.root / ref['path']
+    cas = book.root / archive['object_ref']['_evidence_ref']['path']
+    with closing(sqlite3.connect(book.settings.database)) as db:
+        db.row_factory = sqlite3.Row
+        if representation == 'legacy':
+            db.execute('UPDATE plans SET data=? WHERE account_id=? AND id=?', (canonical(plan), 'LLM', plan['plan_id']))
+            db.commit()
+        decision_id = db.execute("SELECT id FROM strategy_decisions WHERE account_id='LLM'").fetchone()[0]
+        selected = 'binding:' + verification.digest(['binding', 'strategy_decisions', 'LLM', decision_id])
+        original = verification.read_business_document
+        header_guard = plan_storage.verified_header_cached
+        uncached = verification.cached_validation
+        guard_results, direct_reads = [], []
+
+        def check_guard(root, row):
+            if representation in {'changed_wrapper', 'changed_cas'}:
+                # A replacement after resolve_plan cannot borrow the previous body's proof.
+                path = wrapper if representation == 'changed_wrapper' else cas
+                raw = path.read_bytes()
+                replacement = path.with_name(path.name + '.changed')
+                replacement.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+                replacement.replace(path)
+            checked = header_guard(root, row)
+            guard_results.append(checked)
+            return checked and representation != 'proof_unavailable'
+
+        def observe_read(root, requested):
+            import sys
+            if sys._getframe(1).f_code.co_name == 'validate_decision' and requested == ref:
+                direct_reads.append(ref)
+            return original(root, requested)
+
+        monkeypatch.setattr(plan_storage, 'verified_header_cached', check_guard)
+        monkeypatch.setattr(verification, 'read_business_document', observe_read)
+        monkeypatch.setattr(verification, 'cached_validation',
+                            lambda root, kind, key: False if kind == 'strategy_index_binding' else uncached(root, kind, key))
+
+        def run():
+            with decision_evidence.verification_scope(book.root), decision_evidence.archive_unit_files(book.root) as guards:
+                assert verification.strategy_integrity(book.root, db, unit=lambda key, fn: fn() if key == selected else True) == []
+                assert ref['path'] in guards and str(cas.relative_to(book.root)) in guards
+
+        if representation.startswith('changed_'):
+            with pytest.raises((ValueError, EvidenceChanged)):
+                run()
+            assert guard_results == [False]
+        else:
+            run()
+            assert guard_results == ([] if representation == 'legacy' else [True])
+        assert len(direct_reads) == (0 if representation == 'header' else 1)

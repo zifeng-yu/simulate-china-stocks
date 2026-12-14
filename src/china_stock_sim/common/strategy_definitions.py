@@ -78,7 +78,7 @@ STRATEGY_DEFINITIONS = {
     'LLM-Daily': {'strategy_version': 'LLM-Daily-implementation-2', 'uses_model': True,
         'defaults': {'model_ref': 'daily_planner', 'max_candidates': 20, 'max_holdings': 5,
                      'max_target_weight': '0.20', 'max_total_target_weight': '0.80',
-                     'max_attempts_per_target_session': 2, 'timeout_seconds': 120,
+                     'max_attempts_per_target_session': 10, 'timeout_seconds': 120,
                      'allow_tools': False, 'max_daily_symbols': 5}},
 }
 
@@ -170,7 +170,7 @@ def normalize_parameters(definition, changes=None):
         integer('max_holdings', 1, 100)
         if ratio('max_target_weight') > ratio('max_total_target_weight'):
             raise ValueError('单只权重不得超过总权重')
-        integer('max_attempts_per_target_session', 1, 2)
+        integer('max_attempts_per_target_session', 1, 10)
         integer('timeout_seconds', 1, 120)
         if p['allow_tools'] is not False:
             raise ValueError('模型策略不能自主调用工具')

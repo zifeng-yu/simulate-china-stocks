@@ -106,7 +106,8 @@ def verify(root, day, baseline=None):
                     result["original_observation_ids_retained"] = original <= current
                 result["future_price_count"] = db.execute(
                     "select count(*) from observations where kind in ('bar','index') and session>?", (day,)).fetchone()[0]
-        result["database_hashes"][name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        with path.open("rb") as stream:
+            result["database_hashes"][name] = hashlib.file_digest(stream, "sha256").hexdigest()
     if baseline and "ledger" in result["database_hashes"]:
         result["ledger_unchanged"] = result["database_hashes"]["ledger"] == baseline["databases"]["ledger"]["sha256"]
     result["fact_coverage_state"] = "COMPLETE" if (

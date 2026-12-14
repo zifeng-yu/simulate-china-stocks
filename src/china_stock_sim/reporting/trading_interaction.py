@@ -2,12 +2,12 @@
 
 PUBLIC_SECTIONS = frozenset({
     'financial-history', 'cash', 'corporate-actions', 'runtime', 'benchmarks',
-    'history-no-plan', 'trade-history', 'buy-lots',
+    'history-no-plan', 'trade-history', 'buy-lots', 'strategy-four-signals',
 })
 
 TRADING_SCRIPT = r"""(()=>{
 const key='simulate-china-stocks-trading-ui';
-const publicSections=new Set(['financial-history','cash','corporate-actions','runtime','benchmarks','history-no-plan','trade-history','buy-lots']);
+const publicSections=new Set(['financial-history','cash','corporate-actions','runtime','benchmarks','history-no-plan','trade-history','buy-lots','strategy-four-signals']);
 let saved={};try{const raw=sessionStorage.getItem(key);if(raw&&raw.length<=20000){const value=JSON.parse(raw);if(value&&typeof value==='object'&&!Array.isArray(value))saved=value;}}catch(_){}
 const entries=value=>value&&typeof value==='object'&&!Array.isArray(value)?Object.entries(value):[];
 const days=new Map(entries(saved.days));const opened=new Map(entries(saved.opened));const history=new Map(entries(saved.history));
@@ -94,8 +94,10 @@ for(const section of sections){
  const selector=section.querySelector('[data-trade-selector]');
  if(selector){
   if(validValue(selector,days.get(identity)))selector.value=days.get(identity);
-  const updateDay=()=>{section.querySelectorAll('[data-trade-day]').forEach(day=>{day.hidden=day.dataset.tradeDay!==selector.value;});days.set(identity,selector.value);persist();};
-  selector.addEventListener('change',updateDay);updateDay();
+  const back=section.querySelector('[data-return-target]'),context=section.querySelector('[data-day-context]');
+  const updateDay=()=>{section.querySelectorAll('[data-trade-day]').forEach(day=>{day.hidden=day.dataset.tradeDay!==selector.value;});if(back&&context){const old=back.dataset.returnTarget!==selector.value;back.hidden=!old;context.textContent=old?'正在回看 '+selector.value:'当前目标 '+selector.value;}};
+  selector.addEventListener('change',()=>{if(back&&selector.value===back.dataset.returnTarget)days.delete(identity);else days.set(identity,selector.value);updateDay();persist();});
+  if(back?.dataset.returnTarget)back.addEventListener('click',()=>{selector.value=back.dataset.returnTarget;days.delete(identity);updateDay();persist();});updateDay();
  }
  const occurrences=new Map();
  section.querySelectorAll('details[data-public-section]').forEach(detail=>{
@@ -122,10 +124,15 @@ if(account){
  };
  account.addEventListener('change',updateAccount);updateAccount();
 }
+const chinaTime=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 const updateTimes=()=>{
  const age=document.getElementById('age');const updated=document.getElementById('updated');
+ const clock=document.getElementById('trade-clock'),sample=document.getElementById('trade-sample');
+ if(clock)clock.textContent=chinaTime.format(Date.now());
+ if(sample&&updated){const at=Date.parse(updated.dateTime);sample.textContent=Number.isFinite(at)?chinaTime.format(at):'待核';}
  if(age&&updated){const time=Date.parse(updated.dateTime);const minutes=Math.floor((Date.now()-time)/60000);age.textContent=!Number.isFinite(time)?'页面生成时间待核':minutes<0?'本机时钟早于页面生成时间，请核对时钟。':`距页面生成 ${minutes} 分钟；页面每60秒刷新，行情按已采集时点展示。`;}
- const fresh=document.getElementById('cloud-freshness');if(fresh){const due=Date.parse(fresh.dataset.nextDue);fresh.textContent=Number.isFinite(due)?(Date.now()>due?'等待本机更新':'已同步'):'同步期限未知';}
+ const fresh=document.getElementById('cloud-freshness');if(fresh){const due=Date.parse(fresh.dataset.nextDue);fresh.textContent=Number.isFinite(due)?(Date.now()>=due?'等待本机更新':'已同步'):'同步期限未知';}
 };
-updateTimes();setInterval(updateTimes,60000);setTimeout(()=>location.reload(),60000);
+const updatePage=()=>{updateTimes();document.querySelectorAll('[data-plan-cutoff][data-waiting="true"]').forEach(row=>{const note=row.querySelector('[data-cutoff-note]');if(note&&row.dataset.planCutoff)note.textContent=Date.now()>=Date.parse(row.dataset.planCutoff)?'原快照未确认冻结，截止状态待核':'';});};
+globalThis.addEventListener?.('pageshow',updatePage);document.addEventListener?.('visibilitychange',updatePage);updatePage();setInterval(updatePage,1000);setTimeout(()=>location.reload(),60000);
 })();"""

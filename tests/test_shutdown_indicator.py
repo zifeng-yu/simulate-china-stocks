@@ -261,6 +261,8 @@ def native(tmp_path_factory):
         "-swift-version",
         "5",
         "-parse-as-library",
+        "-module-cache-path",
+        str(folder / "module-cache"),
         "-D",
         "INDICATOR_SELFTEST",
         "-framework",
@@ -427,3 +429,123 @@ def test_native_diagnostics_are_bounded_and_unchanged_state_only_replaces_latest
         for name in ("events.jsonl", "events.previous.jsonl")
     )
     assert json.loads((directory / "latest.json").read_text())["latest_only"] is True
+
+
+def test_native_strategy_four_requires_separate_safe_account(native, tmp_path):
+    value = payload(state="WAITING")
+    value["primary_state"] = "READY"
+    for account in value["accounts"]:
+        account["ready"] = True
+    value["strategy_four"] = {
+        "account_id": "PAPER-S4",
+        "ready": False,
+        "summary": "等待策略四冻结计划",
+        "reasons": [],
+    }
+    assert validate(native, tmp_path, value)[1]["state"] == "WAITING"
+    value["state"] = "READY"
+    assert validate(native, tmp_path, value)[1]["issue"] == "INCOMPLETE_READY"
+    value["strategy_four"]["ready"] = True
+    assert validate(native, tmp_path, value)[1]["state"] == "READY"
+    value["strategy_four"]["account_id"] = "S1"
+    assert validate(native, tmp_path, value)[1]["issue"] == "INVALID_ACCOUNTS"
+
+
+def test_uninstall_waits_for_launchd_to_release_owned_label(project):
+    runner = Runner()
+    indicator.build(project, runner=runner)
+    indicator.install(project, **options(project, runner))
+    pending = []
+    def delayed(command, **kwargs):
+        if command[:2] == ['/bin/launchctl', 'bootout']:
+            outcome = runner(command, **kwargs)
+            pending.append(True)
+            return outcome
+        if pending and command[:2] == ['/bin/launchctl', 'print']:
+            pending.pop()
+            runner.loaded = True
+            reply = runner(command, **kwargs)
+            runner.loaded = False
+            return reply
+        return runner(command, **kwargs)
+    assert indicator.uninstall(project, **options(project, delayed))['state'] == 'UNINSTALLED'
+
+
+@pytest.mark.parametrize(('identities','fourth','daytime','allow'), [
+    (['S1','S1-LT','LLM','S4'], None, False, False),
+    (['S1','S1-LT','LLM','S4'], 'wrong', False, False),
+    (['S1','S1-LT','LLM','S4'], 'S4', True, False),
+    (['S1','S1-LT','LLM','S4'], 'S4', False, True),
+    (['S1','S1-LT','LLM'], None, False, True),
+])
+def test_installed_scope_is_checked_independently(native, tmp_path, identities, fourth, daytime, allow):
+    body = payload()
+    if fourth:
+        body.update(primary_state='READY', strategy_four=dict(account_id=fourth, ready=True,
+                    summary='done', reasons=[]))
+    context = {k: body[k] for k in ('sampled_at','expires_at','business_session','target_session')}
+    context.update(daytime=daytime, expected_accounts=identities, delivery={'generation': 17})
+    for name, obj in [('status',body), ('context',context)]:
+        (tmp_path/name).write_text(json.dumps(obj))
+    proc = subprocess.run([str(native),'--validate-scope',str(tmp_path/'status'),str(tmp_path/'context'),
+                          str(NOW.timestamp())], capture_output=True, text=True, timeout=10)
+    assert (proc.returncode == 0) is allow
+
+
+@pytest.mark.parametrize('archived,expected', [
+    ('2026-11-03', '历史归档复验中'), ('2026-11-05', '本期恢复点复验中'),
+    ('2026-11-06', '业务处理中'), ('2026-11-00', '业务处理中'), (None, '业务处理中'),
+])
+def test_native_shows_exact_backup_scope_without_granting_shutdown(native, tmp_path, archived, expected):
+    value = payload()
+    value.update(state='WORKING', primary_state='WORKING', archive_target=archived,
+                 strategy_four={**value['accounts'][0], 'account_id': 'S4'})
+    code, display = validate(native, tmp_path, value)
+    assert code == 0
+    assert display == {'state': 'WORKING', 'label': '业务处理中', 'menu_title': expected, 'trading_ready': True}
+    value['strategy_four']['ready'] = False
+    assert validate(native, tmp_path, value)[1]['trading_ready'] is False
+
+
+@pytest.mark.parametrize('state, message', [('WAITING', '本期交付待办'), ('UNKNOWN', '本期交付待核')])
+def test_native_financially_ready_does_not_offer_shutdown_before_current_delivery(native, tmp_path, state, message):
+    value = payload()
+    value['primary_state'] = 'READY'
+    value['financial_ready'] = True
+    value['strategy_four'] = dict(value['accounts'][0], account_id='S4')
+    value['state'] = state
+    value['reasons'] = [{'code': 'NECESSARY_END_PENDING', 'message': '等待必要业务正常结束'}]
+    code, actual = validate(native, tmp_path, value)
+    assert code == 0, actual
+    assert actual['menu_title'] == message
+    assert actual['trading_ready'] is True
+
+
+@pytest.mark.parametrize('defect', [None, 'missing_end', 'different_generation', 'old_revision', 'not_closed'])
+def test_native_process_checks_second_delivery_read_before_green(native, tmp_path, defect):
+    now = datetime.now(SHANGHAI)
+    value = payload(now)
+    value.update(business_session=(now-timedelta(days=1)).date().isoformat(),
+                 target_session=(now+timedelta(days=1)).date().isoformat(),
+                 financial_ready=True, primary_state='READY', shutdown_generation='a'*64)
+    value['strategy_four'] = dict(value['accounts'][0], account_id='S4')
+    accounts = [*value['accounts'], value['strategy_four']]
+    for account in accounts:
+        account.update(account_revision=2, report_revision=34)
+    deliver = {'complete': True, 'coverage_complete': True, 'shutdown_ready': True, 'generation': 'a'*64,
+               'ready_after': (now-timedelta(minutes=2)).isoformat(), 'necessary_end_at': (now-timedelta(minutes=1)).isoformat(),
+               'pending_count': 0, 'delivery_versions': [[r['account_id'], 2, 34] for r in accounts]}
+    context = {k: value[k] for k in ('business_session', 'target_session', 'sampled_at', 'expires_at')}
+    context.update(daytime=False, expected_accounts=[r['account_id'] for r in accounts], delivery=deliver)
+    if defect == 'missing_end':
+        del deliver['necessary_end_at']
+    elif defect == 'different_generation':
+        deliver['generation'] = 'b'*64
+    elif defect == 'old_revision':
+        deliver['delivery_versions'][-1][-1] = 31
+    elif defect == 'not_closed':
+        deliver['shutdown_ready'] = False
+    body = "import sys\nprint(" + repr(json.dumps(context)) + " if 'shutdown-context' in sys.argv else " + repr(json.dumps(value)) + ")\n"
+    code, result, _ = probe(native, tmp_path, body)
+    assert (code == 0 and result['state'] == 'READY') if defect is None else (
+        code == 2 and result['issue'] == 'DELIVERY_DEPENDENCIES_CHANGED')

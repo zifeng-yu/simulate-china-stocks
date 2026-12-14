@@ -500,11 +500,12 @@ class MarketDataService:
     def read_snapshot(self, snapshot_id) -> MarketSnapshot:
         return self.repository.read_snapshot(snapshot_id)
 
-    def evidence_manifest(self, snapshot_ids, *, observation_ids=()):
+    def evidence_manifest(self, snapshot_ids, *, observation_ids=(), verified_transitions=None):
         """Verify and enumerate immutable files; does not collect, write or export private DB APIs."""
         from china_stock_sim.market.evidence import evidence_manifest
 
-        return evidence_manifest(self.repository, snapshot_ids, observation_ids=observation_ids)
+        return evidence_manifest(self.repository, snapshot_ids, observation_ids=observation_ids,
+                                 verified_transitions=verified_transitions)
 
     def statement_input_fingerprint(self, method, kwargs):
         """Read-only invalidation identity; never collects or accepts facts by itself."""
@@ -544,6 +545,13 @@ class MarketDataService:
                 "changed_fields": changes}})
             previous[key] = row
         return DataResult(facts.state, data, facts.issues, facts.observation_ids)
+
+    def disclosures(self, *, start, end, code=None, market=None, knowledge_cutoff=None, limit=100):
+        """Verified local disclosure facts. Never generates an order or contacts a source."""
+        from china_stock_sim.market.disclosure_store import DisclosureStore
+
+        return DisclosureStore(self.repository.root).query(
+            start=start, end=end, code=code, market=market, cutoff=knowledge_cutoff, limit=limit)
 
     def update(self, request, **kwargs):
         """Explicit write/network entry, deliberately separate from all read methods."""

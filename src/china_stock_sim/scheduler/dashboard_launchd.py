@@ -1,11 +1,8 @@
-"""An independent fifteen-minute homepage publisher, with no business commands."""
+"""An independent homepage publisher, with no business commands."""
 
 import hashlib
 import os
-import platform
 import plistlib
-import re
-import shutil
 import subprocess
 
 from china_stock_sim.config import local_path
@@ -37,40 +34,8 @@ def render(settings):
 
 
 def status(settings, *, agent_directory=None, test_mode=False, runner=subprocess.run):
-    expected = render(settings)
-    path = launchd._directory(settings, agent_directory, test_mode) / (expected['label'] + '.plist')
-    present = path.is_file() and not path.is_symlink()
-    matches = present and path.read_bytes() == expected['content'].encode()
-    try:
-        validate_launcher(settings.root, 'homepage')
-        launcher_valid = True
-    except ValueError:
-        launcher_valid = False
-    supported = platform.system() == 'Darwin' and shutil.which('launchctl') is not None
-    loaded, disabled, error = None, None, None
-    runtime = {'state': 'UNKNOWN', 'pid': None, 'last_exit_code': None}
-    if supported:
-        try:
-            response = launchd._command(['print', f'gui/{os.getuid()}/{expected["label"]}'], runner)
-            loaded = response.returncode == 0
-            runtime = launchd.runtime_fields(response)
-            if response.returncode not in {0, 3, 113}:
-                loaded, error = None, 'LAUNCHCTL_STATUS_FAILED'
-            flags = launchd._command(['print-disabled', f'gui/{os.getuid()}'], runner)
-            if flags.returncode == 0:
-                match = re.search(r'"' + re.escape(expected['label']) + r'"\s*=>\s*(true|false)', flags.stdout)
-                disabled = bool(match and match[1] == 'true')
-            else:
-                error = 'LAUNCHCTL_DISABLED_STATE_UNAVAILABLE'
-        except (OSError, subprocess.SubprocessError):
-            error = 'LAUNCHCTL_STATUS_UNAVAILABLE'
-    state = ('UNSUPPORTED_PLATFORM' if not supported else 'STATUS_UNAVAILABLE' if error
-             else 'CONFIG_DRIFT' if present and (not matches or not launcher_valid) else 'DISABLED' if disabled
-             else 'INSTALLED' if loaded else 'NOT_LOADED' if present else 'NOT_INSTALLED')
-    return {'state': state, 'supported': supported, 'enabled': expected['enabled'],
-            'label': expected['label'], 'plist_path': str(path), 'installed': present,
-            'loaded': loaded, 'disabled': disabled, 'file_matches': matches, 'launcher_valid': launcher_valid,
-            'query_error': error, 'expected_sha256': expected['sha256'], 'runtime': runtime}
+    return launchd._job_status(settings, 'homepage', render(settings), agent_directory=agent_directory,
+                               test_mode=test_mode, runner=runner)
 
 
 def install(settings, *, agent_directory=None, test_mode=False, runner=subprocess.run):

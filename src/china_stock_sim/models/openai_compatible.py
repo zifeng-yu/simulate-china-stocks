@@ -5,6 +5,8 @@ from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from china_stock_sim.runtime.net_time import network_wait
+
 from .audit import ModelAudit, validated_output_tokens
 from .base import ChatMessage, ModelError, ModelResult
 from .settings import ModelSettings
@@ -52,10 +54,10 @@ class OpenAICompatibleClient:
                 method="POST",
             )
             # No retries here. Daily retry budgets belong to the strategy orchestration.
-            with build_opener(NoRedirect).open(
-                request, timeout=self.settings.timeout_seconds
-            ) as response:
-                raw = response.read(2_000_001)
+            opener = build_opener(NoRedirect)
+            with network_wait("model"):
+                with opener.open(request, timeout=self.settings.timeout_seconds) as response:
+                    raw = response.read(2_000_001)
             if len(raw) > 2_000_000:
                 raise ModelError("模型返回内容超过大小限制")
             result = json.loads(raw)

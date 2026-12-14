@@ -1,14 +1,14 @@
 """Ordinary audits reuse verified immutable summaries, never current trade rows."""
 
-import hashlib
 import json
 from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
 
 import pytest
-from execution_fixtures import FIRST, advance, execution_book, proposal
-from test_execution_decision_audit import application, freeze, strategy_request
+from execution_fixtures import FIRST, advance, application, execution_book, proposal
+from file_snapshots import file_hashes
+from test_execution_decision_audit import freeze, strategy_request
 
 from china_stock_sim.ledger import decision_evidence
 from china_stock_sim.ledger.evidence import document
@@ -23,11 +23,6 @@ def clear_memory():
     decision_evidence._VALIDATIONS.clear()
     decision_evidence._DOCUMENTS.clear()
     decision_evidence._DOCUMENT_BYTES = 0
-
-
-def tree(root):
-    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in root.rglob('*') if p.is_file()}
 
 
 def manual_report(book, size=80_000):
@@ -67,7 +62,7 @@ def test_large_original_cold_once_persistent_warm_zero_expansion_and_full_is_exp
     assert reads == [1]
     assert len(json.dumps(cold)) < 100_000
     clear_memory()
-    before = tree(book.root)
+    before = file_hashes(book.root)
     with monkeypatch.context() as patch:
         patch.setattr(decision_evidence, 'read_document_bytes',
                       lambda *a, **k: pytest.fail('warm summary expanded immutable bytes'))
@@ -76,14 +71,14 @@ def test_large_original_cold_once_persistent_warm_zero_expansion_and_full_is_exp
         with decision_evidence.verification_scope(book.root, persist=False) as metrics:
             warm = audit.audit_account(book.root, report, materialize=False)
         warm_seconds = perf_counter() - started
-    assert warm == cold and tree(book.root) == before
+    assert warm == cold and file_hashes(book.root) == before
     assert metrics['bytes_read'] == 0 and metrics['receipts_written'] == 0
     with monkeypatch.context() as patch:
         patch.setattr(audit, '_cached_summary', lambda *a: pytest.fail('full audit used summary'))
         full = audit.audit_account(book.root, report, materialize=True)
     assert full['state'] == 'COMPLETE'
     assert full['plans'][0]['plan']['legacy_attachment'] == original['legacy_attachment']
-    assert len(reads) > 1 and tree(book.root) == before
+    assert len(reads) > 1 and file_hashes(book.root) == before
     record_property('cold_seconds', cold_seconds)
     record_property('warm_seconds', warm_seconds)
     record_property('logical_attachment_bytes', 20 * 1024 * 1024)
@@ -114,10 +109,10 @@ def test_summary_never_masks_changed_or_missing_original_or_header(execution_boo
     else:
         header['unrecognized_field'] = 'untrusted'
         header['header_hash'] = digest({k: v for k, v in header.items() if k != 'header_hash'})
-    before = tree(book.root)
+    before = file_hashes(book.root)
     result = audit.audit_account(book.root, report, materialize=False)
     assert result['state'] == 'PARTIAL' and result['plans'][0]['audit_state'] == 'AUDIT_UNAVAILABLE'
-    assert tree(book.root) == before
+    assert file_hashes(book.root) == before
 
 
 def test_legacy_payload_cannot_bypass_full_comparison_by_matching_header(execution_book):
@@ -143,14 +138,14 @@ def test_current_fills_and_orders_are_not_cached_or_mutated(execution_book, monk
     assert application(book).settle('LLM', frozen['plan_id'], operation_id='summary-settle')['completion_status'] == 'COMPLETE'
     current = book.report_snapshot('LLM', FIRST, mode='recent')
     before_current = deepcopy(current)
-    before = tree(book.root)
+    before = file_hashes(book.root)
     monkeypatch.setattr(audit, 'resolve_plan', lambda *a: pytest.fail('new fill unnecessarily expanded plan'))
     result = audit.audit_account(book.root, current, materialize=False)
     assert result['state'] == 'COMPLETE' and len(result['fills']) == 1
     assert result['plans'][0]['fills'] == result['fills']
     assert len(result['plans'][0]['orders']) == 1 and result['orders'][0]['status'] == 'FILLED'
     assert result['plans'][0]['calculation']['ranking'] == core['calculation']['ranking']
-    assert report == before_report and current == before_current and tree(book.root) == before
+    assert report == before_report and current == before_current and file_hashes(book.root) == before
 
 
 @pytest.mark.parametrize('dependency', ['core', 'nested'])
@@ -190,19 +185,19 @@ def test_privacy_or_projection_source_change_invalidates_summary(execution_book,
         return resolve(*args)
 
     monkeypatch.setattr(audit, 'resolve_plan', checked)
-    before = tree(book.root)
+    before = file_hashes(book.root)
     result = audit.audit_account(book.root, report, materialize=False)
     assert result['state'] == 'COMPLETE' and calls == [1]
     if change == 'privacy':
         assert 'ranking' not in result['plans'][0]['calculation']
-    assert tree(book.root) == before
+    assert file_hashes(book.root) == before
 
 
 def test_cold_readonly_summary_cannot_create_persistent_receipt(execution_book):
     book = execution_book
     report, _ = manual_report(book)
     clear_memory()
-    before = tree(book.root)
+    before = file_hashes(book.root)
     with decision_evidence.verification_scope(book.root, persist=False) as metrics:
         assert audit.audit_account(book.root, report, materialize=False)['state'] == 'COMPLETE'
-    assert metrics['receipts_written'] == 0 and tree(book.root) == before
+    assert metrics['receipts_written'] == 0 and file_hashes(book.root) == before

@@ -7,8 +7,8 @@ from datetime import datetime
 from threading import Barrier, Event
 
 import pytest
-from execution_fixtures import FIRST, execution_book
-from test_execution_decision_audit import application, publish, register_proposed, strategy_request
+from execution_fixtures import FIRST, application, execution_book
+from test_execution_decision_audit import publish, register_proposed, strategy_request
 from test_ledger_trading import DAY, Facts, book, call, plan_payload, revision
 
 from china_stock_sim.common.strategy_definitions import STRATEGY_DEFINITIONS

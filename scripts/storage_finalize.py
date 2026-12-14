@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from china_stock_sim.common.evidence_objects import is_reference, iter_bytes, put_blob, verify
+from china_stock_sim.ledger.backup_links import require_sealed_workflow_captures
 from china_stock_sim.ledger.kernel import ledger_lock
 from china_stock_sim.ledger.storage_promotion import _digest, _hash, _json, _path, _sync, _write
 from china_stock_sim.scheduler.workspace import writer_lock
@@ -221,6 +222,7 @@ def apply(root, plan, *, business_receipt, maintenance_confirmed=False, checkpoi
         _fail('FINALIZE_MAINTENANCE_REQUIRED')
     root = Path(root).resolve()
     with writer_lock(SimpleNamespace(root=root)), ledger_lock(root):
+        require_sealed_workflow_captures(root)
         _, promotion_state = _validate(root, plan)
         proof = _business(root, plan, promotion_state, business_receipt)
         target, state = _state(root, plan)

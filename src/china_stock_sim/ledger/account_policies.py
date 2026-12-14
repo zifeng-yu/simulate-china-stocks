@@ -35,11 +35,40 @@ from china_stock_sim.ledger.schema import check_schema, initial_state, validate_
 from china_stock_sim.market.contracts import aware_time, session_date
 
 
+def current_definition(strategy_id, settings):
+    if strategy_id == 'S4':
+        from china_stock_sim.strategies.strategy_four_contract import definition
+
+        return definition()
+    return get_definition(strategy_id, settings)
+
+
+def model_attempt_ceiling(account_id, strategy):
+    return 10 if (account_id, strategy) == ('LLM', 'LLM-Daily') else 2
+
+
+def _parameters(definition, changes=None, *, account_id):
+    strategy = definition['strategy_id']
+    if strategy == 'LLM-Daily' and account_id != 'LLM':
+        key = 'max_attempts_per_target_session'
+        changes = dict(changes or {})
+        if key not in changes:
+            changes[key] = min(definition['defaults'][key], model_attempt_ceiling(account_id, strategy))
+        if type(changes[key]) is not int or not 1 <= changes[key] <= model_attempt_ceiling(account_id, strategy):
+            raise LedgerError('INVALID_INPUT', '其他模型账户的每目标尝试上限为两次')
+    if definition['strategy_id'] == 'S4':
+        from china_stock_sim.common.wire import to_wire
+        from china_stock_sim.strategies.strategy_four import _parameters as parameters
+
+        return to_wire(parameters({} if changes is None else changes))
+    return normalize_parameters(definition, changes)
+
+
 def _definition(settings, strategy_id, *, allow_unknown=False):
     try:
-        definition = get_definition(strategy_id, settings)
+        definition = current_definition(strategy_id, settings)
     except ValueError:
-        if not allow_unknown or strategy_id in STRATEGY_DEFINITIONS:
+        if not allow_unknown or strategy_id in STRATEGY_DEFINITIONS or strategy_id == 'S4':
             raise
         return {'strategy_id': strategy_id, 'strategy_version': 'UNREGISTERED',
                 'uses_model': None, 'defaults': {}, 'implementation_hash': None,
@@ -69,7 +98,7 @@ def initialize_base_policy(db, *, root, settings, account, recorded_at):
     """Insert one base row and immutable original inside the caller's transaction."""
     account = dict(account)
     definition, status = _definition(settings, account['strategy_id'], allow_unknown=True)
-    parameters = normalize_parameters(definition) if status == 'REGISTERED' else {}
+    parameters = _parameters(definition, account_id=account['account_id']) if status == 'REGISTERED' else {}
     row = _policy_row(root, account, definition, parameters, 0, None, recorded_at,
                       account['account_id'], 'INITIAL_POLICY', status)
     db.execute('INSERT INTO account_policies(id,account_id,data) VALUES(?,?,?)',
@@ -109,6 +138,13 @@ class AccountPoliciesMixin:
         if not applicable:
             raise LedgerError('INTEGRITY_ERROR', '账户缺少目标日适用政策')
         row = max(applicable, key=lambda p: (p['effective_session'] or '', p['policy_revision']))
+        grant = tx.get('job_runs', 'llm-retry:'+target) if tx.account['strategy_id'] == 'LLM-Daily' else None
+        if grant:
+            from china_stock_sim.ledger.model_retry import resolve_target_policy
+            future = tx.get('account_policies',grant['future_policy_id'])
+            if not future:
+                raise LedgerError('INTEGRITY_ERROR','续办普通未来政策缺失')
+            return resolve_target_policy(self.root,grant,row,future)
         result = verified_policy(self.root, row)
         if result['policy']['strategy_id'] != tx.account['strategy_id']:
             raise LedgerError('INTEGRITY_ERROR', '政策策略与持久账户身份不一致')
@@ -166,8 +202,13 @@ class AccountPoliciesMixin:
         return self._read(account_id, lambda tx: self._account_policy_tx(tx, target_session))
 
     def account_policies(self, account_id):
-        return self._read(account_id, lambda tx: [verified_policy(self.root, r)
-                                                 for r in tx.list('account_policies')])
+        def read(tx):
+            rows = [verified_policy(self.root, row) for row in tx.list('account_policies')]
+            if tx.account['strategy_id'] == 'LLM-Daily':
+                for grant in tx.list('job_runs', kind='LLM_RETRY_AUTHORIZATION'):
+                    rows.append(self._account_policy_tx(tx, grant['target_session']))
+            return sorted(rows, key=lambda row: row['policy_revision'])
+        return self._read(account_id, read)
 
     def create_account(self, payload, *, operation_id):
         payload = self._payload(payload)
@@ -217,7 +258,7 @@ class AccountPoliciesMixin:
                 definition, _ = _definition(self.settings, strategy)
                 if 'model_ref' in changes and not definition['uses_model']:
                     raise LedgerError('INVALID_INPUT', '非模型策略不能配置模型')
-                parameters = normalize_parameters(definition, changes)
+                parameters = _parameters(definition, changes, account_id=account_id)
                 business = {'account_id': account_id, 'strategy_id': strategy,
                             'initial_cash_fen': principal, 'display_name': name,
                             'parameters': parameters, 'definition': definition}
@@ -263,7 +304,7 @@ class AccountPoliciesMixin:
     def schedule_account_policy(self, account_id, payload, *, operation_id, expected_revision):
         payload = self._payload(payload)
         allowed = {'effective_session', 'strategy_parameters', 'model_ref', 'display_name', 'reason',
-                   'transition'}
+                   'transition', 'expected_policy'}
         if payload.keys() - allowed or not {'effective_session', 'reason'} <= payload.keys():
             raise LedgerError('INVALID_INPUT', '政策更新字段无效；必须明确生效日与原因')
         if 'transition' in payload and not isinstance(payload['transition'], dict):
@@ -290,6 +331,15 @@ class AccountPoliciesMixin:
                 raise LedgerError('CONFLICT', '同一生效日已有不可变政策')
             old = self._account_policy_tx(tx, target)
             definition, _ = _definition(self.settings, tx.account['strategy_id'])
+            if 'expected_policy' in payload:
+                latest = max(policies, key=lambda row: row['policy_revision'])
+                if (tx.account['strategy_id'] != 'S4' or transition_request is not None
+                        or target <= self._now().astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()):
+                    raise LedgerError('INVALID_INPUT', '策略四实现采用仅允许未来普通政策')
+                expected = {'policy_id': latest['policy_id'], 'policy_hash': latest['policy_hash'],
+                            'new_implementation_hash': definition['implementation_hash']}
+                if old['policy_id'] != latest['policy_id'] or expected != payload['expected_policy']:
+                    raise LedgerError('CONFLICT', '最新政策或待采用实现已变更')
             changes = deepcopy(payload.get('strategy_parameters', {}))
             if not isinstance(changes, dict):
                 raise LedgerError('INVALID_INPUT', '策略参数须为对象')
@@ -300,7 +350,7 @@ class AccountPoliciesMixin:
                     raise LedgerError('INVALID_INPUT', '模型引用相互矛盾')
                 changes['model_ref'] = payload['model_ref']
             # Defaults from registration do not overwrite explicit saved account choices.
-            parameters = normalize_parameters(definition, {**old['policy']['parameters'], **changes})
+            parameters = _parameters(definition, {**old['policy']['parameters'], **changes}, account_id=account_id)
             name = payload.get('display_name', old['display_name'])
             if not valid_account_label(name):
                 raise LedgerError('INVALID_INPUT', '展示名称无效')

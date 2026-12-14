@@ -4,13 +4,13 @@ import subprocess
 import sys
 from copy import deepcopy
 from dataclasses import asdict, is_dataclass, replace
-from hashlib import sha256
 
 import pytest
 from execution_fixtures import (
     CODES,
     FIRST,
     advance,
+    application,
     execution_book,
     proposal,
     set_coverage,
@@ -18,21 +18,16 @@ from execution_fixtures import (
     set_pool,
     set_quote,
 )
+from file_snapshots import file_hashes
 from test_ledger_cross_layer import close, corporate, put_event
 from test_ledger_trading import call
 
-from china_stock_sim.application.execution import ExecutionApplication
 from china_stock_sim.ledger import LedgerService
 from china_stock_sim.ledger.kernel import Transaction
 from china_stock_sim.ledger.store import read_snapshot
 from china_stock_sim.reporting.ledger import write_ledger_report
 
 assert execution_book
-
-
-def application(book):
-    return ExecutionApplication(book.settings, market=book.market, ledger=book,
-                                clock=lambda: book.test_now[0], test_mode=True)
 
 
 def freeze(book, *, target=FIRST, account='LLM', intents=None, no_order_reason=None):
@@ -412,13 +407,10 @@ def test_read_only_api_does_not_write_data_logs_or_snapshot_files(execution_book
     book = execution_book
     plan = freeze(book)
     advance(book, FIRST)
-    def tree():
-        return {str(p.relative_to(book.root)): sha256(p.read_bytes()).hexdigest()
-                for p in book.root.rglob('*') if p.is_file()}
-    before = tree()
+    before = file_hashes(book.root)
     response = application(book).match('LLM', plan['plan_id'])
     assert response['results']
-    assert tree() == before
+    assert file_hashes(book.root) == before
 
 
 def test_dict_proposal_and_dto_proposal_have_same_pure_output(execution_book):

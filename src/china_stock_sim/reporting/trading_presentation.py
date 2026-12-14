@@ -34,10 +34,12 @@ STATUS_LABELS = {
     'LIMIT_UP': '涨停限制', 'LIMIT_DOWN': '跌停限制', 'SUSPENDED': '停牌',
     'ZERO_VOLUME': '当日无成交量', 'INSUFFICIENT_CASH': '可用资金不足',
     'INSUFFICIENT_SHARES': '可卖股数不足', 'T_PLUS_ONE': '买入股份尚未可卖',
+    'NON_REBALANCE_DAY': '非调仓日', 'NO_ACTIONABLE_TARGETS': '本次没有符合操作条件的目标',
+    'EXIT': '退出持仓', 'ALL_INTENTS_SKIPPED': '全部交易意图经执行核验跳过',
     'NOT_TRADING_DAY': '非交易日', 'NOT_REBALANCE_DAY': '非调仓日',
     'NO_REBALANCE_REQUIRED': '本日无需调仓', 'NO_USABLE_CANDIDATES': '没有可用候选股票',
     'NO_ELIGIBLE_CANDIDATES': '没有满足条件的候选股票',
-    'NO_SELLABLE_HOLDINGS': '没有可卖持仓', 'MODEL_FAILED': '模型调用失败',
+    'NO_SELLABLE_HOLDINGS': '没有可卖持仓', 'MODEL_FAILED': '模型规划失败，尚未冻结',
     'MODEL_ERROR': '模型调用异常', 'CONFIG_CHANGED': '配置已变化，待核对',
     'STALE_INPUT': '输入已过期', 'RECEIVED': '已收到模型响应',
     'SUCCEEDED': '已成功', 'FAILED': '失败', 'ERROR': '异常',
@@ -108,7 +110,7 @@ def status_label(value):
         return label
     if re.search(r'[\u3400-\u9fff]', text):
         return text  # User/model prose is content, not an enum; caller still escapes it.
-    return '状态待解释（详见审计记录）'
+    return '该状态尚无中文解释，本户该日字段待核'
 
 
 def display_cell(key, value):

@@ -26,6 +26,13 @@ class ScriptedSource(FakeSource):
         return super().fetch(query, params)
 
 
+class SlowBackup(FakeSource):
+    def fetch(self, query, params):
+        response = super().fetch(query, params)
+        self.clock.advance(20)
+        return response
+
+
 def network_error():
     return ProviderError("source login unavailable", retryable=True)
 
@@ -63,12 +70,6 @@ def test_source_outage_pauses_other_primary_requests_but_fallback_continues(tmp_
 
 
 def test_expired_source_cooldown_probes_and_success_resets_failure_streak(tmp_path):
-    class SlowBackup(FakeSource):
-        def fetch(self, query, params):
-            response = super().fetch(query, params)
-            self.clock.advance(20)
-            return response
-
     root, clock, calls, providers = setup_sources(
         tmp_path, [network_error() for _ in range(3)], SlowBackup)
     result = collect(root, providers, clock, request(candidates=stock_codes(6)))
@@ -82,12 +83,6 @@ def test_expired_source_cooldown_probes_and_success_resets_failure_streak(tmp_pa
 
 
 def test_failed_probe_reopens_source_cooldown_without_waiting_for_three_more_failures(tmp_path):
-    class SlowBackup(FakeSource):
-        def fetch(self, query, params):
-            response = super().fetch(query, params)
-            self.clock.advance(20)
-            return response
-
     root, clock, calls, providers = setup_sources(
         tmp_path, [network_error() for _ in range(4)], SlowBackup)
     result = collect(root, providers, clock, request(candidates=stock_codes(7)))
@@ -142,6 +137,8 @@ def test_keyboard_interrupt_persists_current_request_and_job_then_same_command_r
     failed = history_requests(root)[0]
     assert failed["state"] == "PAUSED"
     assert failed["pause_reason"] == "INTERRUPTED"
+    assert failed['dispatched'] is True and failed['dispatched_at'] and type(failed['source_ms']) is int
+    assert 'received_at' not in failed
     assert failed["attempts"] == 1
     jobs = list(repository.states("jobs").values())
     assert len(jobs) == 1

@@ -1,10 +1,10 @@
 """Budgeted archive verification resumes verified work, never financial mutations."""
-
 import hashlib
 import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from test_ledger_backup_objects import add_record, files, object_book
@@ -162,7 +162,7 @@ def test_changed_dependency_or_validator_never_reuses_old_progress(object_book, 
     if target == 'validator':
         monkeypatch.setattr(verification, 'verification_identity', lambda: 'f' * 64)
         result = book.verify_backup_step(saved['backup_id'], budget_seconds=60)
-        assert result['state'] == 'READY' and not result['verification_progress']['resumed']
+        assert result['state'] == 'READY' and result['verification_progress']['resumed']  # same phase rules
         return
     path = {'database': folder / 'ledger.sqlite3',
             'configuration': folder / 'configuration/configs/default.toml',
@@ -412,7 +412,7 @@ def test_positive_tiny_slice_advances_after_metadata_overhead_and_never_rehashes
         assert result['state'] == 'WAITING' and result['budget_exhausted']
         assert result['reason'] == 'BACKUP_VERIFICATION_BUDGET_EXHAUSTED'
         assert result['verification_progress']['units_this_call'] == 1
-        assert result['verification_progress']['slice_overrun_seconds'] > 0
+        assert result['verification_progress']['slice_overrun_ms'] > 0
     else:
         pytest.fail('positive budget never made forward progress')
     assert reads.count('ledger.sqlite3') == 1
@@ -426,3 +426,224 @@ def test_unbound_sqlite_sidecar_rejects_even_hot_proof(object_book, suffix):
     (folder / ('ledger.sqlite3' + suffix)).write_bytes(b'unbound state')
     assert object_book.verify_backup(saved['backup_id'])['state'] == 'INTEGRITY_ERROR'
     assert object_book.verify_backup_step(saved['backup_id'], budget_seconds=60)['state'] == 'INTEGRITY_ERROR'
+
+
+def test_stable_metadata_change_rehashes_member_and_recovers_same_archive(object_book, monkeypatch):
+    saved = archive(object_book)
+    folder = object_book.root / Path(saved['manifest']).parent
+    member = folder / 'evidence' / saved['evidence']['files'][0]['path']
+    alias = object_book.root / 'test-alias'
+    original = verification.ledger_closure
+    checks = []
+
+    def churn(*args, **kwargs):
+        result = original(*args, **kwargs)
+        os.link(member, alias)
+        alias.unlink()
+        return result
+
+    monkeypatch.setattr(verification, 'ledger_closure', churn)
+    for _ in range(2):
+        waiting = object_book.verify_backup_step(saved['backup_id'], budget_seconds=60)
+        assert waiting['state'] == 'WAITING' and waiting['reason'] == 'BACKUP_EVIDENCE_CHANGED'
+        assert not (folder / 'failure.json').exists()
+    layout = maintenance.backup_member_layout
+
+    def count(root, item, **kwargs):
+        checks.append(item['path'])
+        return layout(root, item, **kwargs)
+
+    monkeypatch.setattr(maintenance, 'backup_member_layout', count)
+    monkeypatch.setattr(verification, 'ledger_closure', original)
+    result = object_book.verify_backup_step(saved['backup_id'], budget_seconds=60)
+    assert result['state'] == 'READY'
+    assert str(member.relative_to(folder / 'evidence')) in checks
+    assert len(checks) < len(saved['evidence']['files'])
+    assert object_book.verify_backup(saved['backup_id'])['state'] == 'READY'
+
+
+def test_changed_evidence_on_capture_yields_and_resumes(object_book, monkeypatch):
+    from china_stock_sim.ledger.kernel import EvidenceChanged
+
+    versions = sorted([row['account_id'], row['account_revision'], row['report_revision']]
+                      for account in object_book.settings.accounts
+                      for row in [object_book.revision_state(account.id)])
+    identity = 'daily-workflow-' + '1' * 64
+    assert object_book.capture_workflow_backup(identity, versions)['state'] == 'READY'
+    inventory = object_book._evidence_inventory
+
+    def change(*args, **kwargs):
+        raise EvidenceChanged('data/plans/example.json')
+
+    monkeypatch.setattr(object_book, '_evidence_inventory', change)
+    waiting = object_book.finish_workflow_backup(identity, deadline=verification.monotonic() + 60)
+    assert waiting['state'] == 'WAITING' and waiting['backup_id'] == identity
+    assert 'dependency_id' in waiting['verification_progress']
+    assert object_book.pending_workflow_backups()[0]['backup_id'] == identity
+    assert not (object_book.root / 'data/backups/ledger' / identity / 'failure.json').exists()
+    monkeypatch.setattr(object_book, '_evidence_inventory', inventory)
+    assert object_book.finish_workflow_backup(identity, deadline=verification.monotonic() + 60)['state'] == 'COMPLETE'
+    assert object_book.verify_backup(identity)['state'] == 'READY'
+
+
+def test_new_capture_with_late_proof_change_remains_pending(object_book, monkeypatch):
+    from china_stock_sim.ledger.kernel import EvidenceChanged
+
+    versions = sorted([a.id, row['account_revision'], row['report_revision']]
+                      for a in object_book.settings.accounts for row in [object_book.revision_state(a.id)])
+    identity = 'daily-workflow-' + '2' * 64
+    assert object_book.capture_workflow_backup(identity, versions)['state'] == 'READY'
+    proof = maintenance._remember_backup
+
+    def unstable(*args, **kwargs):
+        raise EvidenceChanged('manifest.json')
+
+    monkeypatch.setattr(maintenance, '_remember_backup', unstable)
+    pending = object_book.finish_workflow_backup(identity, deadline=verification.monotonic() + 60)
+    assert pending['state'] == 'WAITING' and pending['backup_id'] == identity
+    folder = object_book.root / 'data/backups/ledger' / identity
+    assert (folder / 'capture.json').is_file() and not (folder / 'failure.json').exists()
+    assert [row['backup_id'] for row in object_book.pending_workflow_backups()] == [identity]
+    assert object_book.verify_backup(identity)['state'] != 'READY'
+    monkeypatch.setattr(maintenance, '_remember_backup', proof)
+    assert object_book.finish_workflow_backup(identity, deadline=verification.monotonic() + 60)['state'] == 'COMPLETE'
+    assert object_book.verify_backup(identity)['state'] == 'READY'
+
+
+def test_sleep_during_an_admitted_unit_yields_on_wake(object_book, monkeypatch):
+    saved = archive(object_book)
+    wall = [100.0]
+    monkeypatch.setattr(verification, 'monotonic', lambda: 50.0)
+    monkeypatch.setattr(verification, 'wall_time', lambda: wall[0])
+    real = maintenance._verified_backup_file
+
+    def sleep_during_hash(*args, **kwargs):
+        result = real(*args, **kwargs)
+        wall[0] += 950
+        return result
+
+    monkeypatch.setattr(maintenance, '_verified_backup_file', sleep_during_hash)
+    result = object_book.verify_backup_step(saved['backup_id'], budget_seconds=897)
+    assert result['state'] == 'WAITING'
+    assert result['verification_progress']['units_this_call'] == 1
+    assert result['verification_progress']['slice_overrun_ms'] == 53000
+    monkeypatch.setattr(maintenance, '_verified_backup_file', real)
+    assert object_book.verify_backup_step(saved['backup_id'], budget_seconds=897)['state'] == 'READY'
+
+
+def test_typed_evidence_change_survives_original_policy_error_contract(object_book, monkeypatch):
+    from china_stock_sim.ledger import account_policies
+    from china_stock_sim.ledger.kernel import EvidenceChanged
+
+    saved = archive(object_book)
+    def changed(root, reference):
+        raise EvidenceChanged(reference['path'])
+
+    monkeypatch.setattr(account_policies, 'read_business_document', changed)
+    result = object_book.verify_backup_step(saved['backup_id'], budget_seconds=60)
+    assert result['state'] == 'WAITING' and result['reason'] == 'BACKUP_EVIDENCE_CHANGED'
+    assert result['backup_id'] == saved['backup_id'] and result['verification_phase'] == 'strategy'
+    assert len(result['verification_progress']['dependency_id']) == 64
+    monkeypatch.undo()
+    assert object_book.verify_backup_step(saved['backup_id'], budget_seconds=60)['state'] == 'READY'
+
+
+def test_next_comparable_unit_uses_actual_cost_and_resumes(tmp_path, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(verification, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(verification, 'wall_time', lambda: clock[0])
+    p = verification.Progress(tmp_path, 'manual-timing', 10, {'backup_id': 'manual-timing'})
+    def verify():
+        clock[0] += 6
+        return True
+    assert p.unit('strategy:first', verify)
+    with pytest.raises(verification.Paused):
+        p.unit('strategy:second', verify)
+    assert clock[0] == 6 and p.units_this_call == 1
+    # An unrelated cheap group can still proceed in another eligible stage.
+    assert p.unit('core:database_structure', lambda: 4) == 4
+
+
+@pytest.mark.parametrize('creation',[True,False])
+@pytest.mark.parametrize('replacement',[True,False])
+def test_invalid_segment_retirement_is_bound_to_the_failed_public_cursor(
+        object_book,monkeypatch,creation,replacement):
+    from china_stock_sim.ledger import backup_progress_segments as parts
+
+    book=object_book
+    if creation:
+        bid='daily-workflow-'+digest('invalid-segment-at-finish')
+        versions=sorted([a.id,book.revision_state(a.id)['account_revision'],
+                         book.revision_state(a.id)['report_revision']] for a in book.settings.accounts)
+        assert book.capture_workflow_backup(bid,versions)['state']=='READY'
+        cursor=verification._progress_path(book.root,'create-'+bid)
+    else:
+        bid=archive(book)['backup_id']
+        cursor=verification._progress_path(book.root,bid)
+    cursor.parent.mkdir(parents=True,exist_ok=True)
+    raw=parts.save(cursor,{'sample':'corrupt'},None)
+    cursor.write_bytes(raw)
+    tag=json.loads(raw)['manifest']['top']
+    (parts.directory(cursor)/(tag+'.json')).write_bytes(b'physically-invalid')
+    retire=parts.retire
+    def replace_before_retirement(path,guard,**kw):
+        assert path==cursor
+        if replacement:
+            cursor.write_bytes(b'later-cursor')
+        return retire(path,guard,**kw)
+    monkeypatch.setattr(parts,'retire',replace_before_retirement)
+    result = (book.finish_workflow_backup(bid, deadline=verification.monotonic()+60) if creation
+              else book.verify_backup_step(bid, budget_seconds=60))
+    assert result['state']=='WAITING'
+    assert result['reason']==('BACKUP_CREATION_RECHECK' if creation else 'BACKUP_PROGRESS_INVALID')
+    if replacement:
+        assert cursor.read_bytes()==b'later-cursor'
+    else:
+        assert not cursor.exists()
+        assert (parts.directory(cursor)/'retired').is_file()
+
+
+def test_six_capture_revisions_seal_and_restore_with_independent_progress(object_book, tmp_path, monkeypatch):
+    import sqlite3
+    from time import monotonic
+
+    from test_ledger_trading import call
+
+    book = object_book
+    captures = []
+    for index in range(6):
+        result = call(book, 'record_step_result', {'step': f'capture-{index}',
+                      'status': 'SUCCEEDED', 'effective_date': '2026-10-30'}, account='S1')
+        assert result['state'] == 'APPLIED'
+        with sqlite3.connect(book.settings.database) as db:
+            versions = [[account, json.loads(data)['account_revision'], json.loads(data)['report_revision']]
+                        for account, data in db.execute('select account_id,data from account_state order by account_id')]
+        bid = 'daily-workflow-' + digest(versions)
+        assert book.capture_workflow_backup(bid, versions)['state'] == 'READY'
+        captures.append(bid)
+    assert len(set(captures)) == len(captures)
+
+    # Reach a real persisted unit boundary in each capture before finishing.
+    before = verification.Progress.before
+    def pause_after_two(progress, phase=None):
+        before(progress, phase)
+        if progress.units_this_call >= 2:
+            raise verification.Paused
+    with monkeypatch.context() as patch:
+        patch.setattr(verification.Progress, 'before', pause_after_two)
+        for bid in captures:
+            result = book.finish_workflow_backup(bid, deadline=monotonic() + 60)
+            assert result['state'] == 'WAITING'
+            assert result['verification_progress']['units_this_call'] == 2
+            assert result['verification_progress']['operation'] == 'capture_seal'
+    for index, bid in enumerate(captures):
+        finished = book.finish_workflow_backup(bid, deadline=monotonic() + 60)
+        assert finished['state'] == 'COMPLETE'
+        assert finished['verification_progress']['resumed']
+        cold(book, finished)
+        assert book.verify_backup_step(bid, budget_seconds=60)['state'] == 'READY'
+        restored = tmp_path / f'restored-{index}'
+        assert book.restore_backup(bid, restored)['state'] == 'RESTORED'
+        with sqlite3.connect(restored / 'data/state/ledger.sqlite3') as db:
+            ids = {json.loads(data).get('step') for (data,) in db.execute('select data from job_runs')}
+            assert {i for i in ids if i and i.startswith('capture-')} == {f'capture-{i}' for i in range(index+1)}

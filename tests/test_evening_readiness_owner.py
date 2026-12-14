@@ -46,7 +46,7 @@ def test_real_darwin_owner_confirms_only_the_safe_business_tail(settings):
         value = probe.operational(running, observed, {'active': False})
         assert value['state'] == 'READY' and value['optional_work'] == ['备份仍进行中']
         assert probe.operational({**running, 'tail_safe': False, 'phase': 'execution'},
-                                 observed, {'active': False})['state'] == 'UNKNOWN'
+                                 observed, {'active': False}) == {'state': 'WORKING', 'reasons': ['WORKFLOW_ACTIVE']}
         assert probe.operational({**running, 'birth': 'reused-pid'}, observed,
                                  {'active': False})['state'] == 'UNKNOWN'
     finally:

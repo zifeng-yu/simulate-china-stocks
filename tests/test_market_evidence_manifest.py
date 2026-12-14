@@ -102,3 +102,64 @@ def test_missing_query_observation_is_not_exported_as_empty_success(facts):
     repo, _, _, _ = facts
     with pytest.raises(ValueError):
         MarketDataService(repo.root).evidence_manifest([], observation_ids=['a'*64])
+
+
+def test_reuse_checks_recursive_files_snapshot_and_index(facts, monkeypatch):
+    repo, leaf, _, identity = facts
+    service = MarketDataService(repo.root)
+    checked = []
+    original = service.repository.by_ids
+
+    def read(ids):
+        checked.append(tuple(ids))
+        return original(ids)
+
+    monkeypatch.setattr(service.repository, 'by_ids', read)
+    first = service.evidence_manifest([identity])
+    assert service.evidence_manifest([identity]) == first
+    first['files'].clear()
+    assert len(service.evidence_manifest([identity])['files']) == 4
+    assert len(checked) == 1
+    path = repo.root / leaf
+    content = path.read_bytes()
+    path.write_bytes(b'x' * len(content))
+    with pytest.raises((CorruptData, ValueError)):
+        service.evidence_manifest([identity])
+    path.write_bytes(content)
+    result = service.evidence_manifest([identity])
+    assert service.evidence_manifest([identity]) == result
+    with repo.connection(write=True) as db:
+        db.execute('DELETE FROM observations WHERE id=?', (result['observation_ids'][0],))
+    with pytest.raises(CorruptData):
+        service.evidence_manifest([identity])
+
+
+def test_reuse_checks_snapshot_bytes_and_returns_to_full_validation(facts):
+    repo, _, _, identity = facts
+    service = MarketDataService(repo.root)
+    baseline = service.evidence_manifest([identity])
+    assert service.evidence_manifest([identity]) == baseline
+    path = repo.snapshots / (identity + '.json')
+    original = path.read_bytes()
+    path.write_bytes(original + b'\n')
+    assert service.evidence_manifest([identity]) != baseline
+    path.write_bytes(b'{}')
+    with pytest.raises(CorruptData):
+        service.evidence_manifest([identity])
+
+
+def test_uncheckpointed_index_change_invalidates_warm_manifest(facts):
+    import sqlite3
+    from contextlib import closing
+
+    repo, _, _, identity = facts
+    service = MarketDataService(repo.root)
+    with closing(sqlite3.connect(repo.path)) as writer:
+        assert writer.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+        writer.execute('PRAGMA wal_autocheckpoint=0')
+        result = service.evidence_manifest([identity])
+        assert service.evidence_manifest([identity]) == result
+        writer.execute('DELETE FROM observations')
+        writer.commit()
+        with pytest.raises(CorruptData):
+            service.evidence_manifest([identity])

@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from file_snapshots import file_bytes
 
 from china_stock_sim.market import cli as data_cli
 from china_stock_sim.market import pools
@@ -160,12 +161,6 @@ def seed_pool(root, *, pool_date="2024-02-01"):
     return repository
 
 
-def files(root):
-    return {
-        str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()
-    }
-
-
 @pytest.mark.parametrize(
     "command",
     [
@@ -195,13 +190,13 @@ def test_read_only_data_commands_need_no_account_model_or_network(
         monkeypatch.setattr(application_cli, name, forbidden)
     monkeypatch.setattr(socket, "create_connection", forbidden)
     monkeypatch.setattr(subprocess, "run", forbidden)
-    before = files(root)
+    before = file_bytes(root)
     main = data_cli.main if entry == "standalone" else application_cli.main
     code = main(["--root", str(root), *command])
     output = json.loads(capsys.readouterr().out)
     assert code in (0, 2)
     assert output.get("state") != "ERROR"
-    assert files(root) == before
+    assert file_bytes(root) == before
     assert not (root / "configs/default.toml").exists()
     assert not (root / ".env").exists()
 
@@ -247,13 +242,13 @@ def test_data_status_is_saved_progress_not_consumer_readiness(root, capsys):
         "updated_at": CLOCK.isoformat(),
     }
     write_json(root / "data/state/preparation/latest.json", saved)
-    before = files(root)
+    before = file_bytes(root)
     assert data_cli.main(["--root", str(root), "data-status"]) == 0
     output = json.loads(capsys.readouterr().out)
     assert output["status_scope"] == "saved_progress_not_readiness"
     assert output["preparation"] == saved
     assert not MarketDataService(root).readiness("SH600000", AS_OF, "valuation").ready
-    assert files(root) == before
+    assert file_bytes(root) == before
 
 
 @pytest.mark.parametrize("command", [["data-doctor"], ["prepare-data", "--as-of", AS_OF]])
@@ -269,14 +264,14 @@ def test_conflicting_data_settings_fail_before_starting_preparation(root, comman
 
 def test_non_month_end_keeps_pool_without_preparing(root, monkeypatch):
     seed_pool(root)
-    before = files(root)
+    before = file_bytes(root)
     monkeypatch.setattr(
         pools, "Preparation", lambda *args, **kwargs: pytest.fail("non-month-end preparation")
     )
     result = pools.prepare_pool(root, "2024-02-28")
     assert result["state"] == "UNCHANGED"
     assert result["active_pool"]["data"]["selected"][0]["name"] == "原池股票"
-    assert files(root) == before
+    assert file_bytes(root) == before
 
 
 def test_month_end_successor_is_effective_next_session_and_previous_day_keeps_old_pool(root):
@@ -473,3 +468,46 @@ def test_import_rejects_changed_acceptance_or_frozen_pool_claims(root, damage):
     with pytest.raises(CorruptData):
         import_preparation(root, as_of=AS_OF)
     assert not MarketRepository(root).path.exists()
+
+
+def test_month_end_successor_becomes_visible_before_history_and_cannot_be_backdated(root):
+    repository = seed_pool(root)
+    selection_time = CLOCK + timedelta(minutes=4)
+    class Source(PreparationSource):
+        def fetch(self, query, params):
+            if query == "history":
+                current = MarketDataService(root).pool("2024-03-01", knowledge_cutoff=selection_time)
+                assert current.ready and current.data["date"] == AS_OF
+                assert current.data["available_at"] == selection_time.isoformat()
+            return super().fetch(query, params)
+    def clock():
+        # The pool is frozen before its shared selection dependencies are committed.
+        return selection_time if repository.select("pool_selection", verify=False) else CLOCK
+    first = pools.prepare_pool(root, AS_OF, provider=Source(), clock=clock, download=True)
+    assert first["state"] == "POOL_PREPARED"
+    before = MarketDataService(root).pool("2024-03-01", knowledge_cutoff=selection_time-timedelta(microseconds=1))
+    assert before.ready and before.data["date"] != AS_OF
+    observation = MarketDataService(root).pool("2024-03-01", knowledge_cutoff=selection_time)
+    assert observation.ready and observation.data["frozen_at"] == CLOCK.isoformat()
+    import_preparation(root, as_of=AS_OF, effective_from="2024-03-01")
+    assert len(repository.select("pool", start=AS_OF, latest=False)) == 1
+
+
+def test_daytime_month_end_prewarm_reuses_only_completed_session_history(root):
+    repository = seed_pool(root)
+    raw_calendar = days("2023-09-01", "2024-03-06")
+    repository.put("calendar", raw_calendar, response(raw_calendar, fetched="2024-02-01T08:00:00+08:00"),
+                   key_fields=["date"])
+    morning = CLOCK.replace(hour=10)
+    premarket = PreparationSource()
+    premarket.fetched_at = morning.isoformat()
+    warm = pools.prewarm_month_end_history(root, AS_OF, clock=lambda: morning, budget_seconds=120,
+                                           provider=premarket)
+    assert warm["requests_this_run"] == 2
+    assert all(q == "session_bars" and params["date"] < AS_OF for q, params in premarket.calls)
+    assert not (root / "data/state/preparation/latest.json").exists()
+    ordinary = PreparationSource()
+    evening = pools.prepare_pool(root, AS_OF, provider=ordinary, clock=lambda: CLOCK, download=True)
+    assert evening["state"] == "POOL_PREPARED"
+    assert not any(request in ordinary.calls for request in premarket.calls)
+    assert ("session_bars", {"date": AS_OF}) in ordinary.calls

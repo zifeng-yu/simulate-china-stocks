@@ -1,6 +1,9 @@
 """Separate read-only status, page publication, and explicit service installation."""
 
+from datetime import datetime
+
 from china_stock_sim.config import load_settings, local_path
+from china_stock_sim.runtime import service_receipts
 from china_stock_sim.runtime.archive import archive_due
 from china_stock_sim.runtime.protection import maintain_runtime
 from china_stock_sim.runtime.recording import emit_event, stage
@@ -20,7 +23,7 @@ def register_commands(commands):
     commands.add_parser('dashboard-service-status', help='只读查看独立首页刷新任务')
     renderer = commands.add_parser('dashboard-render', help='渲染首页刷新LaunchAgent预览')
     renderer.add_argument('--output', help='显式写入本项目deploy/launchd下的plist')
-    commands.add_parser('dashboard-install', help='显式安装每15分钟刷新的独立首页任务')
+    commands.add_parser('dashboard-install', help='显式安装每2分钟刷新的独立首页任务')
     commands.add_parser('dashboard-uninstall', help='卸载首页刷新任务，保留交易调度')
 
 
@@ -37,12 +40,14 @@ def execute(args, root):
                 # Operational archiving must never invalidate a committed homepage.
                 archived = {'state': 'FAILED', 'reason': 'RUNTIME_ARCHIVE_FAILED'}
             emit_event('archive', status=archived.get('state'), error_code=archived.get('reason'))
+            service_receipts.maintenance(settings.root, 'archive', archived, datetime.now().astimezone().isoformat())
             result = {**result, 'runtime_archive': archived}
             try:
                 maintained = stage('runtime.maintenance', lambda: maintain_runtime(settings.root))
             except Exception:
                 maintained = {'state': 'WAITING', 'reason': 'RUNTIME_MAINTENANCE_UNAVAILABLE'}
             emit_event('maintenance', status=maintained.get('state'), error_code=maintained.get('reason'))
+            service_receipts.maintenance(settings.root, 'retention', maintained, datetime.now().astimezone().isoformat())
             result = {**result, 'runtime_maintenance': maintained}
     elif args.command == 'dashboard-service-status':
         result = dashboard_launchd.status(settings)

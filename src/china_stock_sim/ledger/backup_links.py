@@ -4,6 +4,7 @@ This is not a persistent trust list. A missed or interrupted transition leaves
 ordinary verification cold; it never authorizes ignoring a filesystem change.
 """
 
+import json
 import os
 import stat
 from pathlib import Path
@@ -20,6 +21,18 @@ def owned_regular(root, relative):
         if current.is_symlink():
             raise ValueError('备份证据路径不可含符号链接')
     return current
+
+
+def require_sealed_workflow_captures(root):
+    """Storage replacements must preserve the original layout until each capture seals."""
+    backup_root = owned_regular(root, 'data/backups/ledger')
+    for folder in backup_root.glob('daily-workflow-*'):
+        if (folder.is_symlink() or not owned_regular(folder, 'capture.json').is_file()):
+            raise ValueError('自动备份捕获身份待核')
+        manifest = owned_regular(folder, 'manifest.json')
+        if ((folder/'failure.json').exists() or not manifest.exists()
+                or json.loads(manifest.read_text()).get('state') != 'COMPLETE'):
+            raise ValueError('自动备份证据归档待完成')
 
 
 def identity(path):
@@ -61,7 +74,7 @@ class VerifiedLinkBatch:
                                  'old': before, 'new': after, 'sha256': checksum,
                                  'verified': [before, after]}
 
-    def remove_backup(self, folder, hash_file):
+    def remove_backup(self, folder, hash_file, *, watched=None):
         """Remove the already-selected expired point, tracking surviving aliases."""
         folder = Path(folder)
         base = self.root / 'data/backups/ledger'
@@ -81,6 +94,20 @@ class VerifiedLinkBatch:
                 child = current / name
                 info = child.lstat()
                 key = (info.st_dev, info.st_ino)
+                # This inode may have been linked in an earlier slice, or solely
+                # in the expiring backup. Protect a surviving peer's exact guard.
+                if watched and key in watched and key not in self.records and key not in self.invalid:
+                    source, stamp, expected = watched[key]
+                    try:
+                        anchor = owned_regular(self.root, source)
+                        before = identity(anchor)
+                        if before['stamp'] == stamp and before == identity(child):
+                            checksum = expected or hash_file(anchor)
+                            if identity(anchor) == before:
+                                self.records[key] = {'source': source, 'old': before,
+                                    'new': before, 'sha256': checksum, 'verified': [before], 'retention_only': True}
+                    except (ValueError, OSError):
+                        self.invalid.add(key)
                 if stat.S_ISREG(info.st_mode) and key in self.records and key not in self.invalid:
                     grouped.setdefault(key, []).append(child)
                 else:
@@ -101,6 +128,8 @@ class VerifiedLinkBatch:
             if (not permitted(before, after, -len(paths))
                     or hash_file(anchor) != record['sha256'] or identity(anchor) != after):
                 self.invalid.add(key)
+                if record.get('retention_only'):
+                    continue  # No handoff from an invalid peer receipt.
                 raise ValueError('轮换后共享原件内容或身份变化')
             record['new'] = after
             record['verified'].append(after)
@@ -109,9 +138,11 @@ class VerifiedLinkBatch:
         for path in reversed(directories):
             path.rmdir()
 
-    def transitions(self):
+    def transitions(self, *, inodes=None):
         result = []
-        for key, record in self.records.items():
+        keys = self.records.keys() if inodes is None else self.records.keys() & inodes
+        for key in keys:
+            record = self.records[key]
             if key not in self.invalid:
                 try:
                     if identity(owned_regular(self.root, record['source'])) == record['new']:
@@ -133,5 +164,15 @@ class VerifiedLinkBatch:
         if (key in self.invalid or record is None or record['sha256'] != checksum
                 or verified not in record['verified'] or current != record['new']
                 or identity(owned_regular(self.root, record['source'])) != record['new']):
+            if current['stamp'][:4] == verified['stamp'][:4] and current['mode'] == verified['mode']:
+                from china_stock_sim.ledger.kernel import EvidenceChanged
+                from china_stock_sim.ledger.maintenance import _verified_backup_file
+                try:
+                    _verified_backup_file(self.root, str(path.relative_to(self.root)), checksum)
+                except EvidenceChanged:
+                    raise
+                except ValueError as exc:
+                    raise ValueError('备份成员在摘要核验后内容不符') from exc
+                raise EvidenceChanged(path.relative_to(self.root))
             raise ValueError('备份成员在摘要核验后发生非受控变化')
         return current

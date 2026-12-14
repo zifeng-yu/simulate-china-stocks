@@ -16,6 +16,7 @@ from china_stock_sim.ledger.decision_evidence import read_business_document, ver
 from china_stock_sim.ledger.kernel import LedgerError, canonical, digest, reject_credentials
 from china_stock_sim.ledger.plan_storage import FORMAT, _header_identity, resolve_plan
 from china_stock_sim.market.storage import atomic_text
+from china_stock_sim.reporting.strategy_four import decision_summary
 
 IDENTITY_FIELDS = ('strategy_id', 'strategy_version', 'provenance_mode', 'decision_id',
                    'account_policy_id', 'account_policy_hash', 'strategy_implementation_hash',
@@ -145,6 +146,9 @@ def _summary_identity(plan, account_id):
     header = _header_identity(plan)
     projection = {'schema': 1, 'source': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                   'private_fields': sorted(PRIVATE_FIELDS), 'identity_fields': IDENTITY_FIELDS}
+    if plan.get('strategy_id') == 'S4':
+        projection['s4_summary_source'] = hashlib.sha256(
+            Path(__file__).with_name('strategy_four.py').read_bytes()).hexdigest()
     return digest({'account_id': account_id, 'header_identity': header,
                    'stored_header': plan, 'projection': projection})
 
@@ -212,6 +216,8 @@ def _plan_audit(root, plan, account_id, *, materialize=True):
         else:
             core = verified['core']
             item['identity'] = _core_identity(plan, core)
+            if plan['strategy_id'] == 'S4':
+                item['strategy_four_summary'] = decision_summary(core)
             item['calculation'] = (_safe(core['calculation']) if materialize else
                 _compact_calculation(core['calculation'], plan['decision_ref']['decision_core']))
             # Render only the public identity contract, even if a producer retained transport extras.
@@ -237,6 +243,7 @@ def _plan_audit(root, plan, account_id, *, materialize=True):
             decision_evidence.remember_validation(root, 'public_plan_summary', summary_identity,
                 dependencies, details={'summary': deepcopy(item)})
     except (ValueError, TypeError, KeyError, OSError, IndexError):
+        item.pop('strategy_four_summary', None)
         item.update(audit_state='AUDIT_UNAVAILABLE',
                     audit_issue='冻结原件缺失、损坏或身份不一致；未使用当前配置补齐',
                     identity=_identity(plan), plan=None, calculation=None, input_bundle=None,

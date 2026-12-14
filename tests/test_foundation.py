@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -8,6 +9,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
+from file_snapshots import file_bytes
 
 from china_stock_sim.cli import main
 from china_stock_sim.config import load_settings, local_path
@@ -16,13 +18,6 @@ from china_stock_sim.reporting.initial import write_initial_report
 from china_stock_sim.scheduler.workspace import ensure_directories, writer_lock
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-
-
-def file_contents(root):
-    """Record only persisted files, without relying on access timestamps."""
-    return {
-        str(path.relative_to(root)): path.read_bytes() for path in root.rglob("*") if path.is_file()
-    }
 
 
 def test_config_is_isolated_and_initializes_independent_accounts(settings, project):
@@ -115,28 +110,28 @@ def test_failed_initialization_rolls_back_new_accounts(settings):
 
 
 def test_read_snapshot_cannot_write_or_create_a_missing_database(settings, project):
-    before = file_contents(project)
+    before = file_bytes(project)
     with pytest.raises(FileNotFoundError):
         read_snapshot(settings)
-    assert file_contents(project) == before
+    assert file_bytes(project) == before
     assert not settings.database.parent.exists()
     initialize(settings)
-    before = file_contents(project)
+    before = file_bytes(project)
     assert read_snapshot(settings)["state"] == "INITIALIZED_NOT_RUNNING"
     with closing(readonly_connection(settings.database)) as connection:
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
             connection.execute("DELETE FROM cash_entries")
-    assert file_contents(project) == before
+    assert file_bytes(project) == before
 
 
 def test_doctor_missing_ledger_is_read_only(project, capsys):
-    before = file_contents(project)
+    before = file_bytes(project)
     assert main(["--root", str(project), "doctor"]) == 2
     response = json.loads(capsys.readouterr().out)
     assert response["foundation_ready"] is False
     assert response["forward_simulation_ready"] is False
     assert response["checks"]["ledger"]["state"] == "NOT_READY"
-    assert file_contents(project) == before
+    assert file_bytes(project) == before
     assert not (project / "data").exists()
 
 
@@ -162,7 +157,7 @@ def test_doctor_and_report_commands_do_not_pretend_to_trade(project, settings, c
 
 def test_doctor_reports_missing_page_without_generating_it(project, settings, capsys):
     initialize(settings)
-    before = file_contents(project)
+    before = file_bytes(project)
     assert main(["--root", str(project), "doctor"]) == 2
     response = json.loads(capsys.readouterr().out)
     assert response["checks"]["ledger"]["state"] == "INITIALIZED_NOT_RUNNING"
@@ -171,57 +166,34 @@ def test_doctor_reports_missing_page_without_generating_it(project, settings, ca
         "ready": False,
     }
     assert response["foundation_ready"] is False
-    assert file_contents(project) == before
+    assert file_bytes(project) == before
     assert not settings.report.exists()
 
 
 def test_report_without_init_does_not_create_a_database(project, capsys):
-    before = file_contents(project)
+    before = file_bytes(project)
     assert main(["--root", str(project), "report"]) == 2
     response = json.loads(capsys.readouterr().err)
     assert response["state"] == "ERROR"
-    assert file_contents(project) == before
+    assert file_bytes(project) == before
 
 
-def test_cli_locates_checkout_from_outside_working_directory(tmp_path):
-    env = {
-        key: value for key, value in os.environ.items() if not key.startswith("CHINA_STOCK_SIM_")
-    }
-    env["PYTHONPATH"] = str(REPOSITORY / "src")
-    # Preserve real checkout discovery, but isolate readiness from live enablement.
-    # The real checkout can have a private .env. The path test must never read it.
-    code = (
-        "import china_stock_sim.cli as cli\n"
-        "from copy import deepcopy\n"
-        "from dataclasses import replace\n"
-        "load_settings = cli.load_settings\n"
-        "def disabled_settings(root):\n"
-        "    settings = load_settings(root)\n"
-        "    settings = replace(settings, raw=deepcopy(settings.raw))\n"
-        "    for name in ('schedule', 'market', 'execution'):\n"
-        "        settings.raw[name]['enabled'] = False\n"
-        "    for strategy in settings.raw['strategies'].values():\n"
-        "        strategy['enabled'] = False\n"
-        "    return settings\n"
-        "cli.load_settings = disabled_settings\n"
-        "cli.model_status=lambda *a: {'configured': False, 'network_tested': False}\n"
-        "raise SystemExit(cli.main(['doctor']))"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=20,
-    )
-    # Depends only on the interpreter/checkout readiness, never the foreign cwd.
+def test_cli_locates_checkout_from_outside_working_directory(project, tmp_path):
+    # Invoke the actual package from a checkout with no live ledger or private .env.
+    shutil.copytree(REPOSITORY / "src", project / "src",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("CHINA_STOCK_SIM_")}
+    env["PYTHONPATH"] = str(project / "src")
+    result = subprocess.run([sys.executable, "-m", "china_stock_sim", "doctor"],
+                            cwd=foreign, env=env, capture_output=True, text=True, timeout=20)
     assert result.returncode in (0, 2), result.stderr
     response = json.loads(result.stdout)
-    assert Path(response["checks"]["project"]) == REPOSITORY
+    assert Path(response["checks"]["project"]) == project
     assert response["forward_simulation_ready"] is False
-    assert not list(tmp_path.iterdir())
+    assert not list(foreign.iterdir())
 
 
 class ReportParser(HTMLParser):
@@ -298,10 +270,10 @@ def test_invalid_config_is_rejected_before_any_runtime_write(project, old, new):
         text = text.replace("enabled = true", "enabled = false")
     assert old in text
     path.write_text(text.replace(old, new, 1))
-    before = file_contents(project)
+    before = file_bytes(project)
     with pytest.raises(ValueError):
         load_settings(project)
-    assert file_contents(project) == before
+    assert file_bytes(project) == before
     assert not (project / "data").exists()
 
 

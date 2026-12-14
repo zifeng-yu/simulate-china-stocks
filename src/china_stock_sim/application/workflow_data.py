@@ -11,6 +11,7 @@ from datetime import datetime, time, timedelta
 from time import monotonic
 from zoneinfo import ZoneInfo
 
+from china_stock_sim.application.event_conflict_impact import conflict_impact
 from china_stock_sim.ledger import LedgerService
 from china_stock_sim.market.contracts import (
     DataRequest,
@@ -48,6 +49,23 @@ def _retry_at(value, now):
 
     walk(value)
     return min(deadlines).isoformat() if deadlines else None
+
+
+def _collection_diagnostics(collection):
+    """Preserve measured seconds in the workflow wire format, including older market receipts."""
+    if not isinstance(collection.get('issues'), list):
+        return collection
+    issues = []
+    for issue in collection['issues']:
+        if (isinstance(issue, dict) and issue.get('kind') == 'BUDGET_PAUSED'
+                and issue.get('reason') in {'SLICE_TOO_SHORT', 'BUDGET_PAUSED'}
+                and type(issue.get('required_seconds')) is float):
+            duration = issue['required_seconds']
+            if not math.isfinite(duration) or duration < 0:
+                raise ValueError('采集请求所需秒数必须为有限非负数')
+            issue = {**issue, 'required_seconds': str(duration)}
+        issues.append(issue)
+    return {**collection, 'issues': issues}
 
 
 def _receipt(state, *, completion=False, changed=False, reasons=(), requests=0, **details):
@@ -115,6 +133,7 @@ class WorkflowData:
         request = DataRequest(upper, include_events=False, include_indices=True)
         collected = self.market.update(request, download=True, refresh=False, repair=False,
             max_requests=maximum, budget_seconds=budget, clock=self.clock)
+        collected = _collection_diagnostics(collected)
         result = self._calendar(upper)
         result.update(changed=True, collection=collected, request=asdict(request),
             requests_this_run=collected.get('requests_this_run', 0),
@@ -249,6 +268,15 @@ class WorkflowData:
         scope = self.build_request(day, accounts, target_session=target_session,
             candidates=candidates, history_window=history_window, include_indices=include_indices,
             historical=historical)
+        return self.collect_scope(scope, download=download, max_requests=maximum, budget_seconds=budget,
+                                  historical=historical, automatic=automatic)
+
+    def collect_scope(self, prepared, *, download, max_requests=None, budget_seconds=None,
+                      historical=False, automatic=False):
+        maximum, budget = self._limits(max_requests, budget_seconds)
+        if budget < 5:
+            return _receipt('BUDGET_PAUSED', reasons=[{'kind': 'COLLECTION_BUDGET_EXHAUSTED'}])
+        scope = dict(prepared)
         request = scope.pop('request')
         if historical and not request.ordered_codes and not scope['reasons']:
             return _receipt('COMPLETE', completion=True, changed=False, requests=0,
@@ -257,12 +285,18 @@ class WorkflowData:
             max_requests=maximum, budget_seconds=budget, clock=self.clock,
             **({'reuse_business_session': True} if automatic else {}),
             **({'historical': True} if historical else {}))
+        collection = _collection_diagnostics(collection)
         complete = collection.get('state') == 'COMPLETE' and not scope['reasons']
         state = 'COMPLETE' if complete else ('PARTIAL' if collection.get('state') == 'COMPLETE'
                                            else collection.get('state', 'WAITING_DATA'))
         reasons = [*scope['reasons'], *collection.get('issues', [])]
         return _receipt(state, completion=complete, changed=True, reasons=reasons,
             requests=collection.get('requests_this_run', 0), collection=collection,
+            **({"event_conflict_summary": conflict_impact(self.ledger, scope["accounts"], request.as_of,
+                                                          collection.get("conflict_observations", [])),
+                "event_conflict_checked_codes": collection.get("event_conflict_checked_codes", [])}
+               if collection.get("conflict_observations") or collection.get("event_conflict_checked_codes") else {}),
+            **({"request_counts": collection["request_counts"]} if "request_counts" in collection else {}),
             request=asdict(request), next_retry_at=_retry_at(collection, self._now()),
             **{key: value for key, value in scope.items() if key != 'reasons'})
 
@@ -302,13 +336,15 @@ class WorkflowData:
             return _receipt('BUDGET_PAUSED', reasons=[{'kind': 'COLLECTION_BUDGET_EXHAUSTED'}])
         started = monotonic()
         prepared = prepare_pool(self.root, day, download=download, repair=False, force=False,
-            clock=self.clock, max_requests=maximum, budget_seconds=budget)
+            clock=self.clock, max_requests=maximum, budget_seconds=budget,
+            probe_duplicate_dividends=True)
         inner = prepared.get('preparation', {})
         count = inner.get('requests_this_run', 0)
         done = (prepared.get('state') == 'POOL_PREPARED'
                 and inner.get('state') == 'PREPARATION_COMPLETE'
                 and inner.get('price_ready') is True and inner.get('clues_downloaded') is True)
-        if not done:
+        shared = inner.get('shared_pool') or {}
+        if not done and shared.get('state') != 'POOL_PUBLISHED':
             return _receipt('PARTIAL', changed=True, requests=count,
                 reasons=[{'kind': 'MONTH_END_PREPARATION_INCOMPLETE',
                           'outer_state': prepared.get('state'), 'preparation_state': inner.get('state')}],
@@ -328,6 +364,11 @@ class WorkflowData:
         collected = self.collect(day, accounts, download=download, candidates=codes,
             target_session=target, history_window=history_window,
             max_requests=maximum - count, budget_seconds=remaining)
+        if not done:
+            collected = {**collected, "state": "PARTIAL", "completion": False,
+                         "reasons": [*collected.get("reasons", []), {"kind": "MONTH_END_PREPARATION_INCOMPLETE",
+                                     "preparation_state": inner.get("state")}],
+                         "next_retry_at": collected.get("next_retry_at") or _retry_at(prepared, self._now())}
         return {**collected, 'preparation': prepared, 'successor_pool': successor.as_dict(),
                 'previous_pool': active.as_dict(), 'target_session': target,
                 'pool_changed': successor.observation_ids != latest.observation_ids,

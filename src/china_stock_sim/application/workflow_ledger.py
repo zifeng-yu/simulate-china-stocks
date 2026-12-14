@@ -8,7 +8,11 @@ from china_stock_sim.market.contracts import session_date
 
 def safe_error(exc):
     """Do not persist provider exception text, endpoint URLs or credentials."""
+    from china_stock_sim.ledger.report_inputs import ReportDeferred
     from china_stock_sim.runtime.recording import record_exception
+    if isinstance(exc, ReportDeferred):
+        return {'state': 'WAITING', 'reason': exc.reason,
+                'budget_exhausted': exc.reason == 'REPORT_BUDGET_EXHAUSTED'}
     record_exception(exc, component='workflow_ledger')
     return {'state': 'FAILED', 'reason': getattr(exc, 'code', 'STEP_FAILED'),
             'exception_type': type(exc).__name__}
@@ -161,12 +165,14 @@ class LedgerWorkflow:
         # Bind the close to its financial revision, not only day and cutoff.
         receipt = self.write('close_session', account, payload,
                              tag=self._revision(account, day))
-        return {'receipt': receipt, 'statement': self.ledger.daily_statement(account, day)}
+        from china_stock_sim.application.workflow_observation import stage_outcome
+        closed = {'receipt': receipt, 'statement': self.ledger.daily_statement(account, day)}
+        return {**closed, **stage_outcome('close', closed)}
 
     def missing_plan(self, account, day, reason='OFFLINE_NO_PREMARKET_PLAN'):
         if self.ledger.get_plan_header(account, target_session=day):
             return {'state': 'SKIPPED', 'reason': 'FROZEN_PLAN_EXISTS'}
         existing = self.ledger.no_plan_status(account, day)
-        if existing:
+        if existing and (existing.get('status') == reason or reason == 'OFFLINE_NO_PREMARKET_PLAN'):
             return {'state': 'ALREADY_APPLIED', 'no_plan': existing}
         return self.write('record_no_plan', account, {'target_session': day, 'reason': reason})

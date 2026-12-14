@@ -1,5 +1,6 @@
 """Acceptance distinguishes saved facts from the latest actual collection attempt."""
 
+import hashlib
 import importlib.util
 from datetime import date, timedelta
 from pathlib import Path
@@ -68,6 +69,7 @@ def check(tmp_path, monkeypatch, facts):
     before = database.read_bytes()
     result = VERIFY.verify(tmp_path, DAY)
     assert database.read_bytes() == before
+    assert result["database_hashes"]["market"] == hashlib.sha256(before).hexdigest()
     assert result["network_calls"] == result["llm_calls"] == 0
     return result
 

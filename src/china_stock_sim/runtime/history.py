@@ -5,13 +5,16 @@ import json
 import os
 import re
 import stat
+from datetime import datetime
 from pathlib import Path
 
 from china_stock_sim.scheduler.process import probe_process
 
 from .recording import (
     _SENSITIVE,
+    EVENT_INPUTS,
     MAX_EVENT_BYTES,
+    STAGE_INPUTS,
     TASKS,
     _code,
     _day,
@@ -89,7 +92,7 @@ def _inventory(root, selected_date, invocation_id):
     return sorted(candidates, reverse=True), details
 
 
-def _identity(root, raw):
+def _identity(root, raw, archive_files=None):
     if not isinstance(raw, dict) or raw.get('state') != 'READY':
         return {'state': 'UNAVAILABLE'}, False
     identity, manifest = raw.get('identity_id'), raw.get('manifest_path')
@@ -97,7 +100,7 @@ def _identity(root, raw):
             or manifest != f'data/normalized/runtime-evidence/identities/{identity}.json'):
         return {'state': 'INVALID'}, False
     try:
-        exists = owned(root, manifest).is_file()
+        exists = manifest in archive_files if archive_files is not None else owned(root, manifest).is_file()
     except (OSError, ValueError):
         exists = False
     return {'state': 'READY' if exists else 'MISSING', 'identity_id': identity,
@@ -112,8 +115,22 @@ def _event(raw, root):
         if (isinstance(value, str) and re.fullmatch(r'[a-z][a-z0-9_.]{0,63}', value)
                 and not _SENSITIVE.search(value)):
             result[key] = value
-    if isinstance(raw.get('stage_id'), str) and re.fullmatch(r'[0-9a-f]{32}', raw['stage_id']):
-        result['stage_id'] = raw['stage_id']
+    for key in ('stage_id', 'parent_stage_id'):
+        if isinstance(raw.get(key), str) and re.fullmatch(r'[0-9a-f]{32}', raw[key]):
+            result[key] = raw[key]
+    if raw.get('kind') in ('strategy.input_profile', 'execution.freeze_profile'):
+        samples = raw.get('samples')
+        if isinstance(samples, dict):
+            result['samples'] = {k: v for k,v in samples.items() if k in ('calculation', 'market', 'ledger', 'evidence')
+                                 and type(v) is int and 0 <= v <= 1_000_000_000}
+        if type(raw.get('interval_ms')) is int and 0 < raw['interval_ms'] <= 60000:
+            result['interval_ms'] = raw['interval_ms']
+    if raw.get('kind') == 'backup.delivery_progress':
+        from china_stock_sim.runtime.recording import _backup_delivery_progress
+        progress = raw.get('verification_progress', {})
+        if isinstance(progress, dict):
+            result['verification_progress'] = _backup_delivery_progress({
+                'verification_progress':progress, 'verification_phase':progress.get('phase')})
     if isinstance(raw.get('result'), dict):
         result['result'] = safe_fields(raw['result'], root)
     if isinstance(raw.get('metrics'), dict):
@@ -121,6 +138,61 @@ def _event(raw, root):
     if isinstance(raw.get('exception'), dict):
         result['exception'] = safe_exception(raw['exception'])
     return result
+
+
+def _missing_fields(kind, item):
+    if item['event'] != 'EVENT':
+        required = [*STAGE_INPUTS[kind], 'stage_id']
+        if item['event'] == 'STAGE_ERROR':
+            required.extend(('metrics', 'error_code', 'exception'))
+        if item['event'] == 'STAGE_END':
+            required.append('metrics')
+        missing = [field for field in required if item.get(field) is None]
+        result = item.get('result') or {}
+        if item['event'] == 'STAGE_END' and kind == 'execution.freeze_commit':
+            wanted = ['state']
+            if result.get('state') in ('APPLIED', 'ALREADY_APPLIED'):
+                wanted.append('plan_id')
+            if result.get('state') == 'APPLIED':
+                wanted.extend(('confirmed_at', 'operation_id', 'commit_id'))
+            missing.extend('result.' + field for field in wanted if result.get(field) is None)
+        if item['event'] == 'STAGE_END' and kind == 'report.account_result':
+            wanted = ('reason', 'full_snapshots', 'full_audits', 'cache_hits', 'evidence_bytes',
+                      'snapshot_bytes', 'audit_bytes', 'active_ms', 'sleep_ms',
+                      'checkpoint_bytes', 'source_sampled_at')
+            missing.extend('result.' + field for field in wanted if result.get(field) is None)
+        return missing
+    required = list(EVENT_INPUTS[kind])
+    if kind == 'ledger.prepare_commit' and item.get('state') == 'OBSERVED':
+        required.append('lock_observation')
+    if kind.startswith('upload.') and item.get('error_code') == 'COMMAND_FAILED' and not any(
+            type(item.get(key)) is int for key in ('tool_exit_code','tool_signal')):
+        required.append('tool_exit_code_or_signal')
+    if kind == 'upload.failure' and item.get('receipt_state') == 'BUILT':
+        required.append('release_id')
+    if kind == 'strategy.model_dispatch' and item.get('dispatched') is False:
+        required.append('reason')
+    if kind == 'data_request':
+        if item.get('status') in ('OK', 'FAILED', 'PAUSED', 'SUPERSEDED'):
+            required.append('dispatched')
+        if (item.get('dispatched') is True or item.get('dispatched_at')
+                or item.get('received_at') or item.get('status') == 'OK'):
+            required.extend(('attempt_id', 'dispatched_at', 'dispatched'))
+            if item.get('dispatched') is False:
+                required.append('consistent_dispatch_flag')
+        if item.get('status') == 'OK':
+            required.extend(('received_at', 'finished_at'))
+    if kind in ('archive','maintenance') and item.get('status') in ('FAILED', 'WAITING'):
+        required.append('error_code')
+    missing = [field for field in dict.fromkeys(required) if item.get(field) is None]
+    if kind == 'backup.delivery_progress':
+        progress = item.get('verification_progress') or {}
+        if not progress:
+            missing.append('verification_progress.fields')
+        if any(k.startswith('checkpoint_written_') or k == 'checkpoint_digest' for k in progress):
+            missing.extend('verification_progress.' + k for k in ('checkpoint_bytes','checkpoint_root_bytes',
+                'checkpoint_parts','checkpoint_written_bytes','checkpoint_written_parts','checkpoint_digest') if k not in progress)
+    return missing
 
 
 def _open_state(start, issues, probe):
@@ -140,17 +212,19 @@ def _open_state(start, issues, probe):
     return 'UNKNOWN'
 
 
-def _read(root, relative, budget, probe):
+def _read(root, relative, budget, probe, *, archived=None, event_after=None, archive_files=None):
     path = owned(root, relative)
     expected_id = path.stem
     issues, values, used = [], [], 0
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-    with os.fdopen(descriptor, 'rb') as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError('RUNTIME_UNSAFE_FILE')
-        allowed = min(MAX_FILE_BYTES, budget)
-        raw = stream.read(allowed + 1)
+    allowed = min(MAX_FILE_BYTES, budget)
+    if archived is None:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        with os.fdopen(descriptor, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError('RUNTIME_UNSAFE_FILE')
+            raw = stream.read(allowed + 1)
+    else:
+        raw = archived
     if len(raw) > allowed:
         return None, allowed, ['FILE_BUDGET_EXCEEDED']
     used = len(raw)
@@ -204,9 +278,62 @@ def _read(root, relative, budget, probe):
     start, end = starts[0] if starts else {}, ends[-1] if ends else {}
     if start and start['recorded_at'][:10] != path.parent.name:
         issues.append('START_DATE_MISMATCH')
-    identity, identity_present = _identity(root, start.get('identity'))
+    started, completed = {}, set()
+    for value in values:
+        kind = value['event']
+        if kind not in {'STAGE_START', 'STAGE_END', 'STAGE_ERROR'}:
+            continue
+        key = value.get('stage_id')
+        if not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{32}', key):
+            issues.append('INVALID_STAGE_ID')
+        elif kind == 'STAGE_START':
+            if key in started:
+                issues.append('DUPLICATE_STAGE')
+            started[key] = value
+        elif key not in started or key in completed or started[key].get('stage') != value.get('stage'):
+            issues.append('UNPAIRED_STAGE')
+        else:
+            completed.add(key)
+            if datetime.fromisoformat(value['recorded_at']) < datetime.fromisoformat(started[key]['recorded_at']):
+                issues.append('STAGE_CLOCK_REVERSED')
+    for key, entry in started.items():
+        parent = entry.get("parent_stage_id")
+        if parent is not None and (not isinstance(parent, str) or parent not in started
+                or parent == key or started[parent]["sequence"] >= entry["sequence"]):
+            issues.append("INVALID_STAGE_PARENT")
+    if start:
+        lower = datetime.fromisoformat(start["recorded_at"])
+        upper = datetime.fromisoformat(end["recorded_at"]) if end else None
+        if any(stamp < lower or upper is not None and stamp > upper for stamp in
+               (datetime.fromisoformat(v["recorded_at"]) for v in values)):
+            issues.append("EVENT_OUTSIDE_INVOCATION")
+    if end and started.keys() - completed:
+        issues.append('STAGE_NOT_CLOSED')
+    if end and start and datetime.fromisoformat(end['recorded_at']) < datetime.fromisoformat(start['recorded_at']):
+        issues.append('INVOCATION_CLOCK_REVERSED')
+    identity, identity_present = _identity(root, start.get('identity'), archive_files)
     identity_issue = not identity_present
     event_summaries = [_event(v, root) for v in values if v['event'] not in {'START', 'END'}]
+    evidence_defects = []
+    legacy = 0
+    for item in event_summaries:
+        if item['event'] == 'EVENT':
+            kind, registry = item.get('kind'), EVENT_INPUTS
+        else:
+            kind, registry = item.get('stage'), STAGE_INPUTS
+        if kind not in registry:
+            continue
+        version = item.get('event_version')
+        if version is None and (start or {}).get('event_contract_version') is None:
+            legacy += 1
+            continue
+        missing = _missing_fields(kind, item)
+        if missing or version != 1:
+            evidence_defects.append({"sequence": item["sequence"], "kind": kind, "missing": missing,
+                                     "version": version})
+    matching_events = event_summaries if event_after is None else [
+        v for v in event_summaries if v['sequence'] > event_after]
+    page = (matching_events[-MAX_RETURN_EVENTS:] if event_after is None else matching_events[:MAX_RETURN_EVENTS])
     state = ('CORRUPT' if issues else 'FINISHED' if end else _open_state(start, issues, probe))
     summary = safe_fields(end.get('result', {}), root) if isinstance(end.get('result'), dict) else {}
     exit_code = end.get('exit_code') if type(end.get('exit_code')) is int else None
@@ -217,8 +344,10 @@ def _read(root, relative, budget, probe):
               'scheduled': start.get('scheduled') if type(start.get('scheduled')) is bool else None,
               'identity': identity, 'exit_code': exit_code, 'result_state': result_state,
               'result': summary, 'metrics': _safe_metrics(end.get('metrics')),
-              'events': event_summaries[-MAX_RETURN_EVENTS:],
-              'event_count': len(values), 'events_truncated': len(event_summaries) > MAX_RETURN_EVENTS,
+              "evidence_state": "INCOMPLETE" if evidence_defects or end.get("dropped_events") else "RECORDED",
+              "evidence_defects": evidence_defects[:MAX_RETURN_EVENTS], "evidence_defect_count": len(evidence_defects),
+              'unversioned_legacy_events': legacy, 'events': page, 'next_event_after': (page[-1]['sequence'] if event_after is not None and len(matching_events) > len(page) else None),
+              'event_count': len(values), 'events_truncated': len(matching_events) > MAX_RETURN_EVENTS,
               'issues': sorted(set(issues)), 'identity_missing': identity_issue,
               'closed': bool(end), 'record_path': relative, 'bytes': used,
               'exception': safe_exception(end.get('exception')),
@@ -235,7 +364,7 @@ def _read(root, relative, budget, probe):
         cores = runtime_info.get('cpu_count')
         record['runtime_info']['cpu_count'] = cores if type(cores) is int and 0 < cores < 100_000 else None
     # Match on all parsed summaries, even when the returned event tail is bounded.
-    identities = {key: set() for key in ('run_id', 'account_id', 'decision_id')}
+    identities = {key: set() for key in ('run_id', 'account_id', 'decision_id', 'target_session', 'backup_id', 'stage_id')}
     for row in [summary, *event_summaries]:
         for fields in (row, row.get('result', {})):
             for key in identities:
@@ -331,7 +460,8 @@ def _archive_catalog(root, selected_date, invocation_id):
 
 
 def query_history(root, *, date=None, task=None, invocation_id=None, run_id=None,
-                  account_id=None, decision_id=None, limit=20):
+                  account_id=None, decision_id=None, limit=20, target_session=None, backup_id=None,
+                  stage_id=None, event_after=None, archive=None):
     """Inspect only local evidence with finite budgets; no directories or locks are created."""
     if date is not None and not _day(date):
         raise ValueError('RUNTIME_INVALID_DATE')
@@ -340,13 +470,36 @@ def query_history(root, *, date=None, task=None, invocation_id=None, run_id=None
     if invocation_id is not None and (not isinstance(invocation_id, str)
                                      or not re.fullmatch(r'[0-9a-f]{32}', invocation_id)):
         raise ValueError('RUNTIME_INVALID_INVOCATION_ID')
-    identities = {'run_id': run_id, 'account_id': account_id, 'decision_id': decision_id}
+    if event_after is not None and (not invocation_id or type(event_after) is not int or event_after < 0):
+        raise ValueError('RUNTIME_INVALID_EVENT_CURSOR')
+    if target_session is not None and not _day(target_session):
+        raise ValueError('RUNTIME_INVALID_TARGET_DATE')
+    identities = {'run_id': run_id, 'account_id': account_id, 'decision_id': decision_id,
+                  'target_session': target_session, 'backup_id': backup_id, 'stage_id': stage_id}
     if any(v is not None and not _field_identity(k, v) for k, v in identities.items()):
         raise ValueError('RUNTIME_INVALID_FILTER')
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError('RUNTIME_INVALID_LIMIT')
     root = Path(root).resolve(strict=True)
-    rows, inventory = _inventory(root, date, invocation_id)
+    archived = {}
+    archive_files = None
+    if archive is not None:
+        from .archive import read_verified_archive
+        if not invocation_id:
+            raise ValueError('RUNTIME_ARCHIVE_REQUIRES_INVOCATION')
+        metadata, members = read_verified_archive(root, archive)
+        archive_files = {f['path'] for f in metadata['files']}
+        day = metadata['date']
+        relative = f'logs/runtime/{day}/{invocation_id}.jsonl'
+        raw = members.get(relative)
+        rows = []
+        if raw is not None and date in (None, day):
+            archived[relative] = raw
+            rows.append((day, invocation_id, relative, len(raw)))
+        inventory = dict(entries_seen=len(members), files_seen=len(rows), known_bytes=sum(len(v) for v in archived.values()),
+                         unsafe_entries=0, unrecognized_entries=0, truncated=False)
+    else:
+        rows, inventory = _inventory(root, date, invocation_id)
     records, skipped, scanned, used = [], [], 0, 0
     processes = {}
 
@@ -369,7 +522,7 @@ def query_history(root, *, date=None, task=None, invocation_id=None, run_id=None
             break
         scanned += 1
         try:
-            parsed, read_bytes, issues = _read(root, relative, MAX_SCAN_BYTES - used, probe)
+            parsed, read_bytes, issues = _read(root, relative, MAX_SCAN_BYTES - used, probe, archived=archived.get(relative), event_after=event_after, archive_files=archive_files)
             used += read_bytes
         except (OSError, ValueError):
             skipped.append({'record_path': relative, 'reason': 'RECORD_UNREADABLE'})
@@ -383,7 +536,7 @@ def query_history(root, *, date=None, task=None, invocation_id=None, run_id=None
                     'interrupted': row['state'] == 'INTERRUPTED',
                     'unknown': row['state'] == 'UNKNOWN',
                     'identity_missing': row['identity_missing'],
-                    'recording_gaps': bool(row['dropped_events']),
+                    'recording_gaps': bool(row['dropped_events'] or row['evidence_defect_count']),
                     'omitted_fields': row['omitted_field_count']}
         for key, value in observed.items():
             scanned_counts[key] += value
@@ -415,7 +568,7 @@ def query_history(root, *, date=None, task=None, invocation_id=None, run_id=None
             'archives': archives,
             'filters': {'date': date, 'task': task, 'invocation_id': invocation_id,
                         **identities, 'limit': limit},
-            'coverage': {'scope': 'SCANNED_LOCAL_INVOCATIONS_ONLY', 'scanned_files': scanned,
+            'coverage': {'scope': ('VERIFIED_ARCHIVE' if archive else 'SCANNED_LOCAL_INVOCATIONS_ONLY'), 'scanned_files': scanned,
                          'scanned_bytes': used, 'matched': matched, 'returned': len(returned),
                          'truncated': truncated, 'counts': counts, 'inventory': inventory,
                          'counts_scope': 'MATCHING_RECORDS', 'scanned_counts': scanned_counts,

@@ -11,6 +11,8 @@ from china_stock_sim.config import local_path
 from china_stock_sim.market.storage import atomic_text
 from china_stock_sim.reporting.run_home import render_home
 
+from .evening_history import save_outcome
+
 
 def _owned(settings, relative):
     path = settings.root / relative
@@ -38,7 +40,7 @@ def dashboard_settings(settings):
                 'browser_refresh_seconds', 'stale_after_seconds'}
     if set(raw) != expected or type(raw['enabled']) is not bool:
         raise ValueError('首页配置字段或启用类型无效')
-    for key, value in {'schema_version': 1, 'refresh_minutes': 15,
+    for key, value in {'schema_version': 1, 'refresh_minutes': 2,
                        'browser_refresh_seconds': 60, 'stale_after_seconds': 1800}.items():
         if type(raw[key]) is not int or raw[key] != value:
             raise ValueError('首页配置须符合现行刷新日程: ' + key)
@@ -54,6 +56,7 @@ def refresh_dashboard(settings, *, open_page=False, builder=None):
     home = _owned(settings, 'reports/index.html')
     lock = _owned(settings, 'data/state/dashboard-refresh.lock')
     lock.parent.mkdir(parents=True, exist_ok=True)
+    history_unavailable = False
     with lock.open('a') as stream:
         try:
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -78,6 +81,53 @@ def refresh_dashboard(settings, *, open_page=False, builder=None):
             # already complete before this generation can become visible.
             atomic_text(output, payload)
             atomic_text(home, html)
+            evening = value.get('evening') or {}
+            missed = sum(bool(r.get('missed_at')) for r in evening.get('accounts', []))
+            if evening.get('delivery_evidence'):
+                evidence = evening['delivery_evidence']
+                context = {k: evidence.get(k) for k in ('complete', 'coverage_complete', 'generation',
+                    'ready_after', 'pending_count', 'delivery_versions', 'physical_guard', 'physical_attestation',
+                    'verified_capture_id', 'verified_capture_receipt', 'clock_comparison', 'reason', 'shutdown_dependency_digest', 'publication_sha256')}
+                context.update(session=evening.get('session'), target_session=evening.get('target'),
+                               sampled_at=value['sampled_at'], net_timing=evening.get('net_timing'))
+                last_run = evidence.get('run_receipt') or {}
+                context.update(necessary_end_at=evening.get('necessary_end_at'), necessary_end_guard=evening.get('necessary_end_guard'),
+                               run_capture_generation=last_run.get('capture_generation'),
+                               necessary_run_id=last_run.get('run_id'), missing=evidence.get('missing', []),
+                               backup_counts=evening.get('backup_counts'), last_delivered_at=evening.get('first_financial_end') or evening.get('previously_delivered_at'))
+                first_delivery = evening.get('first_financial_delivery') or {}
+                if (evening.get('completion_end') and evidence.get('publication_sha256')
+                        and first_delivery.get('delivery_generation') == evidence.get('generation')):
+                    from .delivery_clock import remember_current_report
+
+                    try:
+                        remember_current_report(settings, evidence)
+                    except (OSError, ValueError):
+                        history_unavailable = True
+                try:
+                    atomic_text(_owned(settings, 'reports/dashboard-snapshots/native-delivery-context.json'),
+                                json.dumps(context, ensure_ascii=False, separators=(',', ':')))
+                except (OSError, ValueError):
+                    history_unavailable = True
+            if evening.get('all_frozen_at') or missed:
+                history_file = _owned(settings, 'reports/dashboard-snapshots/evening-outcomes.json')
+                target = evening['target']
+                row = {'session': evening.get('session'), 'first_green_at': evening.get('first_green_at'),
+                       'delivery_versions': evening.get('delivery_versions'), 'misses': missed,
+                       'delivery_generation': evening.get('delivery_generation'),
+                       'native_observation': evening.get('native_observation'),
+                       'first_financial_delivery': evening.get('first_financial_delivery'),
+                       'delivery_evidence': {k: (evening.get('delivery_evidence') or {}).get(k) for k in
+                           ('complete', 'coverage_complete', 'generation', 'ready_after', 'run_outcome', 'pending_count',
+                            'run_receipt', 'physical_guard', 'physical_attestation', 'verified_capture_id',
+                            'verified_capture_receipt')},
+                       'minutes': evening.get('elapsed_minutes'), 'delivery_minutes': evening.get('delivery_minutes'),
+                       'complete': bool(evening.get('all_frozen_at')), 'all_frozen_at': evening.get('all_frozen_at'),
+                       'delivered_at': evening.get('delivered_at')}
+                try:
+                    save_outcome(history_file, target, row)
+                except (ValueError, OSError, RecursionError):
+                    history_unavailable = True
         except Exception:
             if open_page and home.is_file():
                 return {'state': 'REFRESH_FAILED', 'reason': 'LAST_COMPLETE_PAGE_RETAINED',
@@ -88,6 +138,8 @@ def refresh_dashboard(settings, *, open_page=False, builder=None):
     result = {'state': 'DASHBOARD_PUBLISHED', 'sampled_at': value.get('sampled_at'),
               'home': str(home), 'status': str(output), 'bytes': home.stat().st_size,
               'business_writes': False, 'network_requests': False}
+    if history_unavailable:
+        result['history_issue'] = 'EVENING_OUTCOMES_UNAVAILABLE'
     if open_page:
         result['opened'] = _open(home)
     return result

@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic, sleep
 
 NAME = 'A股模拟-关机指示'
 SOURCES = ('StatusModel.swift', 'ShutdownIndicator.swift')
@@ -320,6 +321,14 @@ def uninstall(root, *, runner=subprocess.run, agent_directory=None, test_mode=Fa
             reply = _invoke(['/bin/launchctl', 'bootout', f'gui/{os.getuid()}/{current["label"]}'], runner)
             if reply.returncode:
                 return {**current, 'state': 'UNINSTALL_FAILED'}
+            deadline = monotonic() + 4
+            while True:
+                after = status(root, runner=runner, agent_directory=agent_directory, test_mode=test_mode)
+                if after.get('query_error') or after['loaded'] and monotonic() >= deadline:
+                    return {**after, 'state': 'UNINSTALL_FAILED'}
+                if not after['loaded']:
+                    break
+                sleep(0.1)
         path.unlink(missing_ok=True)
         result = status(root, runner=runner, agent_directory=agent_directory, test_mode=test_mode)
         return {**result, 'state': 'UNINSTALLED' if not result['loaded'] else 'UNINSTALL_FAILED'}

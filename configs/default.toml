@@ -8,12 +8,9 @@ database = "data/state/ledger.sqlite3"
 report = "reports/forward_current/index.html"
 
 [schedule]
-# Authorized production scheduler; the quiet window gates automatic business triggers.
+# Automatic business triggers run throughout the day.
 enabled = true
 daily_start = "18:10"
-# Scheduled business triggers skip this Shanghai-time interval; pending work resumes after it.
-quiet_start = "17:00"
-quiet_end = "19:00"
 plan_cutoff = "09:00"
 awake_check_minutes = 15
 retry_minutes = 15
@@ -105,7 +102,7 @@ max_candidates = 20
 max_holdings = 5
 max_target_weight = "0.20"
 max_total_target_weight = "0.80"
-max_attempts_per_target_session = 2
+max_attempts_per_target_session = 10
 timeout_seconds = 120
 allow_tools = false
 

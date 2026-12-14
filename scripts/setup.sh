@@ -8,5 +8,6 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 export UV_CACHE_DIR="$PROJECT_ROOT/.cache/uv"
 uv sync --locked --group dev
+"$PROJECT_ROOT/.venv/bin/python" -m compileall -q -f --invalidation-mode checked-hash src/china_stock_sim
 "$PROJECT_ROOT/.venv/bin/python" -m china_stock_sim --root "$PROJECT_ROOT" init
 "$PROJECT_ROOT/.venv/bin/python" -m china_stock_sim --root "$PROJECT_ROOT" doctor

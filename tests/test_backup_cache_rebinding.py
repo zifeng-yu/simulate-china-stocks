@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 from copy import deepcopy
@@ -23,8 +22,7 @@ from china_stock_sim.ledger import maintenance
 from china_stock_sim.ledger.backup_links import VerifiedLinkBatch
 from china_stock_sim.ledger.document_objects import archive_document, file_identity
 from china_stock_sim.ledger.evidence import document
-from china_stock_sim.ledger.kernel import canonical, digest
-from china_stock_sim.ledger.plan_storage import plan_header
+from china_stock_sim.ledger.kernel import digest
 from china_stock_sim.reporting import audit
 
 assert execution_book and object_book
@@ -517,14 +515,13 @@ def test_real_daily_rotation_preserves_surviving_backup_proofs(object_book, monk
 
 def test_three_real_backups_cross_process_keep_terminal_and_summary_hot(execution_book, monkeypatch):
     book = execution_book
-    original = completed(book)
-    body = {k: v for k, v in original.items() if k not in {'id', 'document'}}
-    body['large_original_fixture'] = 'x' * (18 * 1024 * 1024)
-    reference = document(book.root, 'frozen', body)
-    header = plan_header({**body, 'document': reference})
-    with sqlite3.connect(book.settings.database) as db:
-        db.execute('UPDATE plans SET data=? WHERE account_id=? AND id=?',
-                   (canonical(header), 'LLM', original['plan_id']))
+    freeze_plan=book.freeze_plan
+    def with_large_original(account_id,payload,**kw):
+        return freeze_plan(account_id,{**book._payload(payload),'large_original_fixture':'x'*(18*1024*1024)},**kw)
+    with monkeypatch.context() as patch:
+        patch.setattr(book,'freeze_plan',with_large_original)
+        original = completed(book)
+    assert len(original['large_original_fixture'])==18*1024*1024
     with cache.verification_scope(book.root, persist=True):
         assert app(book).settle('LLM', original['plan_id'], operation_id='warm-terminal')['completion_status'] == 'COMPLETE'
     report = book.report_snapshot('LLM', FIRST, mode='recent')
@@ -563,3 +560,100 @@ print(json.dumps(metrics))
         with monkeypatch.context() as patch:
             patch.setattr(maintenance, '_ledger_closure', lambda *a: pytest.fail('just-created backup cold'))
             assert book.verify_backup(backup['backup_id'])['state'] == 'READY'
+
+
+@pytest.mark.parametrize('kind', ['strategy_decision', 'strategy_index_binding'])
+def test_archive_unit_earns_same_bytes_after_cold_restart(object_book, monkeypatch, kind):
+    root = object_book.root
+    _, key, files = seed(object_book, kind=kind, compressed=True)
+    linked(object_book, files)
+    clear_memory()
+    calls = []
+    check = maintenance._verified_backup_file
+
+    def count(folder, path, expected):
+        calls.append(path)
+        return check(folder, path, expected)
+
+    monkeypatch.setattr(maintenance, '_verified_backup_file', count)
+    with cache.verification_scope(root, persist=True) as metrics:
+        assert not cache.cached_validation(root, kind, key)
+        assert not calls
+        with cache.archive_unit_files(root) as guards:
+            assert cache.cached_validation(root, kind, key)
+            assert set(guards) == {f['path'] for f in files}
+        assert sorted(calls) == sorted(guards)
+        assert metrics['archive_semantic_reuses'] == 1
+    clear_memory()
+    assert cache.cached_validation(root, kind, key)
+    assert len(calls) == len(guards)
+
+
+@pytest.mark.parametrize('fault', ['bytes', 'missing_digest', 'missing_child', 'budget', 'race', 'readonly'])
+def test_archive_unit_rejects_incomplete_or_changing_evidence(object_book, monkeypatch, fault):
+    root = object_book.root
+    kind, key, files = seed(object_book, kind='strategy_decision', compressed=True)
+    linked(object_book, files)
+    clear_memory()
+    path = cache._receipt_path(root, cache._validation_key(root, kind, key))
+    if fault in ('missing_digest', 'missing_child'):
+        body = json.loads(path.read_bytes())['verification']
+        if fault == 'missing_digest':
+            body['dependencies'][0].pop('sha256')
+        else:
+            body['dependencies'].pop()
+        path.write_text(json.dumps({'verification': body, 'sha256': digest(body)}))
+    if fault == 'bytes':
+        (root/files[-1]['path']).chmod(0o600)
+        with (root/files[-1]['path']).open('r+b') as stream:
+            old = stream.read(1)
+            stream.seek(0)
+            stream.write(bytes([old[0] ^ 1]))
+    if fault == 'race':
+        check = maintenance._verified_backup_file
+        def race(folder, relative, expected):
+            result = check(folder, relative, expected)
+            os.utime(folder/relative)
+            return result
+        monkeypatch.setattr(maintenance, '_verified_backup_file', race)
+    before = path.read_bytes()
+    with cache.verification_scope(root, persist=fault != 'readonly'), cache.archive_unit_files(root):
+        if fault == 'budget':
+            cache._SCOPE.get()['archive_rehash_bytes'] = 64 * 1024 * 1024
+        if fault == 'race':
+            with pytest.raises(cache.EvidenceChanged):
+                cache.cached_validation(root, kind, key)
+        else:
+            assert not cache.cached_validation(root, kind, key)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('kind', ['public_plan_summary', 'strategy_decision'])
+@pytest.mark.parametrize('changed', ['same_bytes', 'tampered', 'new_report_rule'])
+def test_report_and_financial_keys_rebind_only_with_their_own_current_rule(object_book, monkeypatch, kind, changed):
+    book = object_book
+    _, key, files = seed(book, kind=kind)
+    ordinary = cache._validation_key(book.root, kind, key)
+    with cache.verification_scope(book.root, persist=True):
+        with cache.report_document_scope():
+            assert cache.cached_validation(book.root, kind, key, persistent_only=True)
+            scoped = cache._validation_key(book.root, kind, key)
+            assert scoped != ordinary
+        assert list(cache._SCOPE.get()['touched']) == [ordinary, scoped]
+        batch, _ = linked(book, files)
+        transitions = batch.transitions()
+        if changed == 'tampered':
+            corrupt_preserving_size_mtime(book.root / files[0]['path'])
+        elif changed == 'new_report_rule':
+            monkeypatch.setattr(cache, '_report_document_rule', lambda _: '0' * 64)
+        result = cache.rebind_verified_dependencies(book.root, transitions, max_receipts=2)
+        assert result['priority_rebound'] == {'same_bytes': 2, 'tampered': 0, 'new_report_rule': 1}[changed]
+    clear_memory()
+    assert cache.cached_validation(book.root, kind, key, persistent_only=True) == (changed != 'tampered')
+    with cache.report_document_scope():
+        if changed == 'new_report_rule':
+            # The prior scoped receipt cannot change rules. A fresh reader may still
+            # validate the independently current broad proof under the ordinary guards.
+            assert cache._receipt(book.root, scoped) is None
+        else:
+            assert cache.cached_validation(book.root, kind, key, persistent_only=True) == (changed == 'same_bytes')

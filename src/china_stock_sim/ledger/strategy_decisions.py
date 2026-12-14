@@ -5,7 +5,7 @@ from datetime import datetime
 
 from china_stock_sim.common.decisions import validate_decision_core
 from china_stock_sim.common.policies import load_policy_bundle
-from china_stock_sim.common.strategy_definitions import get_definition
+from china_stock_sim.ledger.account_policies import current_definition as get_definition
 from china_stock_sim.ledger.decision_evidence import (
     cached_validation,
     document_closure,
@@ -137,37 +137,34 @@ class StrategyDecisionsMixin:
         """
         target = session_date(target_session)
 
-        def read(tx):
-            after = None
-            while True:
-                bounds = {'lt': target}
-                if after is not None:
-                    bounds['gt'] = after
-                selected = tx.select('strategy_decisions', fields=('id', 'target_session'),
-                    ranges={'target_session': bounds}, order_by=('target_session',), limit=1)
-                if not selected:
+        def snapshot(tx):
+            # Capture one consistent view. Parsing large immutable originals must not
+            # retain SQLite's SHARED lock across a concurrent financial COMMIT.
+            legacy = bool(tx.select('rebalance_tasks', fields=('id',),
+                ranges={'start_session': {'lte': target}}, limit=1))
+            rows = tx.select('strategy_decisions', fields=('id', 'target_session'),
+                ranges={} if legacy else {'target_session': {'lt': target}},
+                order_by=('target_session',))
+            return legacy, [tx.get('strategy_decisions', item['id']) for item in rows]
+
+        legacy, rows = self._read(account_id, snapshot)
+        with verification_scope(self.root, persist=False):
+            for stored in rows:
+                if stored['target_session'] >= target:
                     break
-                row = verify_decision_record(self.root,
-                    tx.get('strategy_decisions', selected[0]['id']), materialize=False)
-                after = row['target_session']
+                row = verify_decision_record(self.root, stored, materialize=False)
                 if row.get('decision_core'):
                     core, _ = read_business_document(self.root, row['decision_core'])
                     if bool(core['calculation'].get('initial_evaluated')):
                         return True
-            if tx.select('rebalance_tasks', fields=('id',),
-                         ranges={'start_session': {'lte': target}}, limit=1):
-                # Compatibility with saved-parent-before-core recovery and old
-                # manually created tasks. Preserve the former verification work
-                # instead of treating their index presence as a trusted shortcut.
-                for stored in tx.list('strategy_decisions'):
+            if legacy:
+                # A legacy saved parent still requires the original full proof.
+                for stored in rows:
                     row = verify_decision_record(self.root, stored)
                     if row.get('decision_core') and row['target_session'] < target:
                         read_business_document(self.root, row['decision_core'])
                 return True
             return False
-
-        with verification_scope(self.root, persist=False):
-            return self._read(account_id, read)
 
     def get_strategy_decision_binding(self, account_id, *, decision_id):
         def read(tx):
@@ -245,13 +242,26 @@ class StrategyDecisionsMixin:
                 raise LedgerError('CONFLICT', '已有冻结计划，不可重新准备')
             policy = self._registered_policy_tx(tx, target, payload['input_cutoff'])
             registered = get_definition(tx.account['strategy_id'], self.settings)
+            if tx.account['strategy_id'] == 'S4':
+                if bundle.get('scope') != 'S4_READ_ONLY_PREVIEW' or payload.get('parent_task_id') is not None:
+                    raise LedgerError('INVALID_INPUT', '策略四须登记独立固定输入')
+                processed = tx.state.get('last_processed_at')
+                if processed and aware_time(processed) > cutoff:
+                    raise LedgerError('STALE_ACCOUNT', '策略四输入截止早于账户已登记时点')
             if any(registered[k] != policy['definition'][k]
                    for k in ['strategy_version', 'implementation_hash', 'uses_model']):
                 raise LedgerError('CONFLICT', 'CONFIG_CHANGED：当前策略定义与已生效政策不同')
             prior = verify_decision_record(self.root, tx.get('strategy_decisions', identity))
             _sequence(payload, prior['sequence'] if prior else 0)
             attempts = tx.list('model_attempts', target_session=target)
-            if attempts or prior and prior['state'] not in {'WAITING_INPUT', 'PREPARED'}:
+            from china_stock_sim.ledger.model_retry import authorized_prefix
+            grant = authorized_prefix(self.root, tx, target, attempts, policy, prior)
+            reopening = bool(grant and prior['state'] == 'MODEL_FAILED'
+                             and prior['document'] == grant['prior_decision_ref'])
+            if grant and not reopening and prior.get('retry_authorization_document') != grant['authorization_document']:
+                raise LedgerError('CONFLICT', '未绑定当前目标续办授权')
+            if ((attempts[2:] if grant else attempts)
+                    or prior and prior['state'] not in {'WAITING_INPUT', 'PREPARED'} and not reopening):
                 raise LedgerError('CONFLICT', '已有模型占位或最终提案，禁止替换准备输入')
             row = {'decision_id': identity, 'account_id': account_id, 'target_session': target,
                    'state': state, 'market_as_of': payload['market_as_of'],
@@ -271,12 +281,15 @@ class StrategyDecisionsMixin:
                    'parent_task_id': payload.get('parent_task_id'),
                    'sequence': prior['sequence'] if prior else 0,
                    'history': prior['history'] if prior else []}
+            if grant:
+                row['retry_authorization_document'] = grant['authorization_document']
             row = _append_history(self.root, row, tx.now, 'PREPARE')
             tx.save('strategy_decisions', identity, row)
             return {'decision_id': identity, 'decision_state': state, 'sequence': row['sequence'],
                     'input_hash': input_hash, 'policy_id': row['policy_id'], 'policy_hash': row['policy_hash']}
         return self._mutate(account_id, operation_id, {'action': 'prepare_strategy_decision', **payload},
-                            expected_revision, target, apply, financial=False)
+                            expected_revision, target, apply, financial=False, before_commit_target=target,
+                            retry_prepared_commit=True)
 
     def save_strategy_decision(self, account_id, payload, *, operation_id, expected_revision):
         payload = self._payload(payload)
@@ -345,6 +358,11 @@ class StrategyDecisionsMixin:
                     raise LedgerError('CONFLICT', '模型策略缺少本决策的已持久成功响应')
                 if row.get('proposal') is not None and canonical(row['proposal']) != canonical(proposal):
                     raise LedgerError('CONFLICT', '已有候选提案不得改换意图')
+                is_s4 = tx.account['strategy_id'] == 'S4'
+                if is_s4:
+                    from china_stock_sim.ledger.strategy_four_admission import verify_material
+
+                    verify_material(self, tx, proposal, core, policy, registered)
                 core_ref = document(self.root, 'strategy', core)
                 if core_ref != reference['decision_core']:
                     raise LedgerError('INTEGRITY_ERROR', '决策原件引用不符')
@@ -359,15 +377,25 @@ class StrategyDecisionsMixin:
                 rules = load_policy_bundle(self.root / 'configs/execution_rules.toml',
                     target_session=target, knowledge_cutoff=proposal['input_cutoff'],
                     execution_policy=self.settings.raw['execution'], fee_policy=self.settings.raw['fees'])
-                validation = DefaultPlanValidator().validate_plan(proposal,
-                    self._account_state_tx(tx, target), collect_planning_market(self.market, proposal),
-                    rules, now=self._now(), decision_core=core)
+                account = self._account_state_tx(tx, target)
+                if is_s4:
+                    from china_stock_sim.ledger.strategy_four_admission import validate_s4_plan
+
+                    validation = validate_s4_plan(self, proposal, account, rules, core)
+                else:
+                    validation = DefaultPlanValidator().validate_plan(proposal, account,
+                        collect_planning_market(self.market, proposal), rules, now=self._now(), decision_core=core)
                 if state == 'PROPOSED':
                     if validation['status'] != 'VALID':
+                        if is_s4:
+                            raise LedgerError(validation['status'], '策略四提案尚未通过完整执行验证',
+                                              issues=validation['issues'])
                         raise LedgerError('CONFLICT', '提案尚未通过完整执行验证', validation=to_wire(validation))
                     if execution_blocks(self.root / 'configs/execution_rules.toml', rules,
                                         validation['accepted_orders'], target, now=self._now()):
                         raise LedgerError('CONFLICT', '执行规则尚有未解决维护事项')
+                    if is_s4:
+                        self._before_cutoff(target)
                     for attempt in bound:
                         response, _ = read_business_document(self.root, attempt['response_document'])
                         if digest(response) != attempt['response_hash']:
@@ -380,7 +408,7 @@ class StrategyDecisionsMixin:
                            validation_document=document(self.root, 'strategy-validation', to_wire(validation)),
                            required_inputs=to_wire(validation.get('required_inputs', [])))
             row.update(state=state, reasons=payload.get('reasons', []),
-                       model_attempt_ids=[a['id'] for a in attempts])
+                       model_attempt_ids=[a['id'] for a in attempts if a.get('account_policy_hash') == row['policy_hash']])
             row = _append_history(self.root, row, tx.now, 'SAVE')
             tx.save('strategy_decisions', identity, row)
             return {'decision_id': identity, 'decision_state': state, 'sequence': row['sequence']}
@@ -389,6 +417,8 @@ class StrategyDecisionsMixin:
 
     def _verify_registered_decision_tx(self, tx, payload, decision):
         if decision is None:
+            if tx.account['strategy_id'] == 'S4':
+                raise LedgerError('INVALID_INPUT', '策略四账户须以已登记策略决策冻结')
             if tx.list('strategy_decisions', target_session=payload['target_session']):
                 raise LedgerError('CONFLICT', '已有策略决策，不能通过MANUAL绕过登记')
             return None

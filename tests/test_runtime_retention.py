@@ -322,3 +322,158 @@ def test_cli_plan_and_apply_are_explicit_and_business_free(identity_root, monkey
     result, code = cli.execute(parser.parse_args(['runtime-retention-apply', *args,
                                                 '--expected-plan', result['plan_id']]), root)
     assert code == 0 and result['state'] == 'COMPLETE'
+
+
+def test_recent_append_does_not_invalidate_sealed_history(identity_root, monkeypatch):
+    root = identity_root
+    expired = log(root)
+    package(root, monkeypatch)
+    active = log(root, day=NOW.date().isoformat(), invocation='b' * 32, closed=False)
+    initial = plan(root)
+    assert {row['path'] for row in initial['candidates']} == {str(expired.relative_to(root))}
+    assert str(active.relative_to(root)) not in {row['path'] for row in initial['evidence']}
+    previous = active.read_bytes()
+    active.write_bytes(previous + b'{"event":"EVENT"}\n')
+    log(root, day=NOW.date().isoformat(), invocation='c' * 32)
+    assert plan(root)['plan_id'] == initial['plan_id']
+    assert apply(root, initial)['state'] == 'COMPLETE'
+    assert active.read_bytes().startswith(previous)
+    assert not expired.exists()
+
+
+def test_changed_sealed_dependency_identified_before_unlink(identity_root, monkeypatch):
+    root = identity_root
+    raw = log(root)
+    archive_path = root / package(root, monkeypatch)['archive_path']
+    initial = plan(root)
+    expected_size = archive_path.stat().st_size
+    original = retention._atomic
+
+    def append_after_plan(root, name, value):
+        original(root, name, value)
+        if '/pending/' in name:
+            with archive_path.open('ab') as stream:
+                stream.write(b'x')
+
+    monkeypatch.setattr(retention, '_atomic', append_after_plan)
+    result = apply(root, initial)
+    assert result['reason'] == 'RETENTION_EVIDENCE_CHANGED'
+    assert result['deleted_count'] == 0 and result['changed'] is False
+    assert result['evidence_path'] == str(archive_path.relative_to(root))
+    assert (result['expected_size'], result['observed_size']) == (expected_size, expected_size + 1)
+    assert raw.is_file()
+
+
+def test_retention_rejection_trace_only_discloses_runtime_evidence(identity_root):
+    from china_stock_sim.runtime import recording, service_receipts
+
+    path = 'logs/runtime/2026-02-01/' + 'a' * 32 + '.jsonl'
+    fields = {'state': 'REJECTED', 'reason': 'RETENTION_EVIDENCE_CHANGED', 'evidence_path': path,
+              'expected_size': 3150, 'observed_size': 3190, 'evidence_change': 'IDENTITY_CHANGED'}
+    assert recording.safe_fields(fields) == fields
+    assert 'evidence_path' not in recording.safe_fields({**fields, 'evidence_path': 'configs/private.toml'})
+    service_receipts.maintenance(identity_root, 'retention', fields, NOW.isoformat())
+    result = service_receipts.recent(identity_root, NOW)['retention']['last']
+    assert result['evidence_path'] == path and result['observed_size'] == 3190
+
+
+def _change_retained_file(path, change):
+    import os
+
+    if change == 'missing':
+        path.unlink()
+    elif change == 'same_size':
+        stamp = path.stat()
+        raw = path.read_bytes()
+        path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    elif change == 'replace':
+        replacement = path.with_suffix('.replacement')
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+    elif change == 'symlink':
+        original = path.with_suffix('.held')
+        path.rename(original)
+        path.symlink_to(original)
+    elif change == 'hardlink':
+        path.with_suffix('.alias').hardlink_to(path)
+    else:
+        raise AssertionError(change)
+
+
+@pytest.mark.parametrize('which', ['archive_path', 'manifest_path'])
+@pytest.mark.parametrize('change', ['missing', 'same_size', 'replace', 'symlink', 'hardlink'])
+def test_daily_retention_rechecks_surviving_pair_before_each_raw_unlink(identity_root, monkeypatch, which, change):
+    from china_stock_sim.runtime import protection
+
+    root = identity_root
+    (root / 'docs').mkdir()
+    first, second = [log(root, invocation=key * 32) for key in ('a', 'b')]
+    pair = package(root, monkeypatch)
+    original_atomic = retention._atomic
+    target = root / pair[which]
+    size = target.stat().st_size
+
+    def change_after_first(root, name, value):
+        original_atomic(root, name, value)
+        if '/pending/' in name and len(value['deleted']) == 1:
+            _change_retained_file(target, change)
+
+    monkeypatch.setattr(retention, '_atomic', change_after_first)
+    result = protection.maintain_runtime(root, now=NOW.isoformat())
+    assert result['state'] == 'REJECTED' and result['reason'] == 'RETENTION_EVIDENCE_CHANGED'
+    assert result['evidence_path'] == pair[which] and result['expected_size'] == size
+    assert result['changed'] is True and result['deleted_count'] == 1
+    assert not first.exists() and second.is_file()
+    assert result['evidence_change'] == ('MISSING' if change == 'missing' else 'IDENTITY_CHANGED')
+
+
+@pytest.mark.parametrize('which', ['compressed', 'manifest'])
+@pytest.mark.parametrize('change', ['missing', 'same_size', 'replace', 'symlink', 'hardlink'])
+def test_retention_rechecks_stdio_pair_at_final_guard(identity_root, which, change):
+    root = identity_root
+    (root / 'configs/runtime_retention.toml').write_text('stdout_max_bytes=1024\n')
+    output = root / 'logs/scheduler-launchd.stdout.log'
+    output.parent.mkdir(parents=True, exist_ok=True)
+    contents = b'normal output\n' * 100
+    output.write_bytes(contents)
+    rotation = retention.rotate_stdio(root, stopped_tasks=['workflow'], now=NOW - timedelta(days=31))
+    packed = root / rotation['rotated'][0]['archive']
+    target = packed if which == 'compressed' else Path(str(packed) + '.json')
+    size = target.stat().st_size
+
+    def change_before_unlink():
+        _change_retained_file(target, change)
+        return True
+
+    result = retention.maintenance_due(root, now=NOW, reference_inventory_complete=True,
+                                       protection_guard=change_before_unlink)
+    assert result['reason'] == 'RETENTION_EVIDENCE_CHANGED' and result['state'] == 'REJECTED'
+    assert result['evidence_path'] == str(target.relative_to(root)) and result['expected_size'] == size
+    assert result['deleted_count'] == 0 and result['changed'] is False
+    assert packed.with_suffix('').read_bytes() == contents
+
+
+def test_old_pending_rebinds_physical_identity_once_for_shared_archive(identity_root, monkeypatch):
+    root = identity_root
+    raws = [log(root, invocation=key * 32) for key in 'abcd']
+    pair = package(root, monkeypatch)
+    old = plan(root)
+    assert old['schema_version'] == 1
+    assert all(set(row) == {'path', 'sha256', 'size', 'inode', 'mtime_ns'} for row in old['evidence'])
+    raws[0].unlink()
+    retention._atomic(root, f"{retention.BASE}/pending/{old['plan_id']}.json",
+                      {'plan': old, 'deleted': [str(raws[0].relative_to(root))], 'started_at': NOW.isoformat()})
+    calls = []
+    original = retention._file
+
+    def counted(root, name, *args, **kwargs):
+        calls.append(name)
+        return original(root, name, *args, **kwargs)
+
+    monkeypatch.setattr(retention, '_file', counted)
+    result = apply(root, old)
+    assert result['state'] == 'COMPLETE' and result['deleted_count'] == 4
+    assert calls.count(pair['archive_path']) == calls.count(pair['manifest_path']) == 1
+    assert not any(path.exists() for path in raws)
+    assert archive.verify_archive(root, pair['archive_path'])['state'] == 'READY'

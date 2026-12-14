@@ -8,8 +8,55 @@ struct StatusReason: Codable {
 struct AccountReadiness: Codable {
     let account_id: String
     let ready: Bool
+    let plan_verified: Bool?
     let summary: String
     let reasons: [StatusReason]
+    let account_revision: Int?
+    let report_revision: Int?
+    let reviewed_at: String?
+    let market_watermark: String?
+    let scope: String?
+}
+
+struct Revision: Codable {
+    let account: String
+    let ledger: Int
+    let report: Int
+    init(from decoder: Decoder) throws {
+        var fields = try decoder.unkeyedContainer()
+        account = try fields.decode(String.self); ledger = try fields.decode(Int.self); report = try fields.decode(Int.self)
+        guard fields.isAtEnd, ledger >= 0, report >= 0 else { throw ProbeFailure("INVALID_REVISIONS") }
+    }
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.unkeyedContainer(); try fields.encode(account); try fields.encode(ledger); try fields.encode(report)
+    }
+}
+struct DeliveryScope: Codable {
+    let shutdown_ready: Bool?
+    let complete: Bool?
+    let coverage_complete: Bool?
+    let generation: String?
+    let necessary_end_at: String?
+    let ready_after: String?
+    let delivery_versions: [Revision]?
+    let pending_count: Int?
+}
+struct NativeContext: Codable {
+    let expected_accounts: [String]
+    let sampled_at: String
+    let daytime: Bool
+    let business_session: String
+    let target_session: String
+    let expires_at: String
+    let delivery: DeliveryScope?
+    enum CodingKeys: String, CodingKey { case expected_accounts, sampled_at, daytime, business_session, target_session, expires_at, delivery }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        expected_accounts = try c.decode([String].self, forKey: .expected_accounts); daytime = try c.decode(Bool.self, forKey: .daytime)
+        business_session = try c.decode(String.self, forKey: .business_session); target_session = try c.decode(String.self, forKey: .target_session)
+        sampled_at = try c.decode(String.self, forKey: .sampled_at); expires_at = try c.decode(String.self, forKey: .expires_at)
+        delivery = try? c.decode(DeliveryScope.self, forKey: .delivery)
+    }
 }
 
 struct ReadinessPayload: Codable {
@@ -21,8 +68,18 @@ struct ReadinessPayload: Codable {
     let sampled_at: String
     let expires_at: String
     let accounts: [AccountReadiness]
+    let primary_state: String?
+    let strategy_four: AccountReadiness?
     let reasons: [StatusReason]
     let optional_work: [String]
+    let financial_ready: Bool?
+    let shutdown_scope: String?
+    let shutdown_generation: String?
+    let last_delivered_at: String?
+    let net_timing_label: String?
+    let archive_target: String?
+    // Set only after decoding the independent local scope, never trust a probe-supplied field.
+    var nativeContext: NativeContext? = nil
 }
 
 enum StatusModel {
@@ -46,9 +103,19 @@ enum StatusModel {
         guard now < expires else { return "EXPIRED" }
         guard value.accounts.count <= 3, Set(value.accounts.map { $0.account_id }).count == value.accounts.count,
               value.accounts.allSatisfy({ accounts.contains($0.account_id) }) else { return "INVALID_ACCOUNTS" }
+        if let extra = value.strategy_four {
+            guard let primary = value.primary_state, states.contains(primary),
+                  !extra.account_id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  extra.account_id.count <= 256, !accounts.contains(extra.account_id)
+            else { return "INVALID_ACCOUNTS" }
+            if value.state == "READY" && (!extra.ready || primary != "READY") { return "INCOMPLETE_READY" }
+        } else if value.primary_state != nil {
+            return "INVALID_ACCOUNTS"
+        }
         if value.state == "READY" {
             guard Set(value.accounts.map { $0.account_id }) == accounts,
-                  value.accounts.allSatisfy({ $0.ready }),
+                  value.accounts.allSatisfy({ $0.ready && $0.reasons.isEmpty }), value.reasons.isEmpty,
+                  value.strategy_four?.reasons.isEmpty != false,
                   validDay(value.business_session), validDay(value.target_session),
                   value.business_session! < value.target_session!
             else { return "INCOMPLETE_READY" }
@@ -69,11 +136,22 @@ enum StatusModel {
             guard expires <= boundaries.filter({ $0 > sampled }).min()! else {
                 return "CROSSES_DAY_BOUNDARY"
             }
+            let opening = calendar.date(bySettingHour: 18, minute: 10, second: 0, of: day)!
+            guard today != value.business_session || sampled >= opening else { return "INVALID_TARGET_DAY" }
             guard value.business_session! <= today, value.target_session! >= today,
                   value.target_session! != today || calendar.component(.hour, from: sampled) < 9
             else { return "INVALID_TARGET_DAY" }
         }
         return nil
+    }
+
+    static func validateScope(_ value: ReadinessPayload, context: NativeContext) throws {
+        let ids = value.accounts.map { $0.account_id } + (value.strategy_four.map { [$0.account_id] } ?? [])
+        guard ids.sorted() == context.expected_accounts.sorted(), !context.daytime,
+              value.business_session == context.business_session, value.target_session == context.target_session,
+              timestamp(value.sampled_at) == timestamp(context.sampled_at),
+              let expiry = timestamp(value.expires_at), let limit = timestamp(context.expires_at), expiry <= limit
+        else { throw ProbeFailure("INVALID_NATIVE_SCOPE") }
     }
 
     static func decode(_ data: Data, now: Date) throws -> ReadinessPayload {
@@ -95,9 +173,33 @@ enum StatusModel {
         return formatter.date(from: value).map { formatter.string(from: $0) == value } ?? false
     }
 
+    static func timingLines(_ value: ReadinessPayload) -> [String] {
+        let duration = String((value.net_timing_label ?? "业务净用时待核，缺本目标计时证据").prefix(160))
+        if let target = value.target_session { return [duration, "计划冻结截止 " + target + " 09:00"] }
+        return [duration]
+    }
+
+    static func tradingReady(_ value: ReadinessPayload) -> Bool {
+        guard (value.financial_ready == true || ["READY", "WORKING"].contains(value.state)), validDay(value.business_session),
+              validDay(value.target_session), value.business_session! < value.target_session!,
+              let extra = value.strategy_four, !accounts.contains(extra.account_id),
+              Set(value.accounts.map { $0.account_id }) == accounts, value.accounts.count == accounts.count
+        else { return false }
+        return (value.accounts + [extra]).allSatisfy { $0.ready && $0.reasons.isEmpty }
+    }
+
+    static func archiveTitle(_ value: ReadinessPayload) -> String? {
+        guard value.state == "WORKING", let target = value.target_session,
+              let archive = value.archive_target, validDay(target), validDay(archive), archive <= target
+        else { return nil }
+        return archive < target ? "历史归档复验中" : "本期恢复点复验中"
+    }
+
     static func label(state: String, payload: ReadinessPayload?) -> String {
         switch state {
-        case "READY": return "可关机"
+        case "READY": return payload?.shutdown_scope == "THREE_ACCOUNT_FINANCIAL" ? "三户交易就绪" : "可关机"
+        case "WAITING" where payload?.financial_ready == true: return "本期交付待办"
+        case "UNKNOWN" where payload?.financial_ready == true: return "本期交付待核"
         case "WORKING": return "业务处理中"
         case "WAITING": return "尚未就绪"
         case "BLOCKED": return "需要处理"

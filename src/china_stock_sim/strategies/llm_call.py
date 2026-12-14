@@ -12,6 +12,7 @@ import time
 from contextlib import redirect_stderr, redirect_stdout
 
 from china_stock_sim.models.base import ChatMessage, ModelError, ModelResult
+from china_stock_sim.runtime.net_time import transport_capture, transport_worker
 
 _MAX_TEXT_BYTES = 2_000_000
 
@@ -25,12 +26,13 @@ class ModelCallError(ModelError):
                          else '模型调用失败，未自动重试')
 
 
-def _invoke(connection, client, messages, max_output_tokens, json_mode):
+def _invoke(connection, client, messages, max_output_tokens, json_mode, timing_token):
     # Client/third-party print output must not expose prompts, credentials or URLs.
     try:
         with open(os.devnull, 'w') as sink, redirect_stdout(sink), redirect_stderr(sink):
-            result = client.complete(messages, max_output_tokens=max_output_tokens,
-                                     json_mode=json_mode)
+            with transport_worker(timing_token):
+                result = client.complete(messages, max_output_tokens=max_output_tokens,
+                                         json_mode=json_mode)
             if (not isinstance(result, ModelResult) or not isinstance(result.text, str)
                     or not isinstance(result.model, str) or not isinstance(result.finish_reason, str)
                     or not isinstance(result.usage, dict)
@@ -82,10 +84,15 @@ def call_with_deadline(client, messages, *, timeout_seconds, max_output_tokens=2
                    or not isinstance(m.content, str) or not m.content.strip() for m in messages)):
         raise ValueError('模型调用预算或标准消息无效')
     deadline = time.monotonic() + timeout_seconds
+    with transport_capture("model") as trace:
+        return _bounded_process(client, messages, max_output_tokens, json_mode, deadline, trace)
+
+
+def _bounded_process(client, messages, max_output_tokens, json_mode, deadline, trace):
     context = multiprocessing.get_context('spawn')
     receive, send = context.Pipe(duplex=False)
     process = context.Process(target=_invoke,
-                              args=(send, client, messages, max_output_tokens, json_mode))
+                              args=(send, client, messages, max_output_tokens, json_mode, trace.spawn_token()))
     started = False
     try:
         try:

@@ -9,10 +9,19 @@ import json
 from copy import deepcopy
 
 import pytest
-from execution_fixtures import CODES, FIRST, PREVIOUS, advance, execution_book, proposal, source
+from execution_fixtures import (
+    CODES,
+    FIRST,
+    PREVIOUS,
+    advance,
+    application,
+    execution_book,
+    proposal,
+    source,
+)
+from file_snapshots import file_bytes
 from test_ledger_trading import call
 
-from china_stock_sim.application.execution import ExecutionApplication
 from china_stock_sim.common.policies import load_policy_bundle, policy_digest
 from china_stock_sim.config import load_settings
 from china_stock_sim.domain import ExecutionIntent, StrategyProposal
@@ -27,15 +36,6 @@ from china_stock_sim.ledger.kernel import canonical
 from china_stock_sim.market.repository import MarketRepository
 
 assert execution_book
-
-
-def application(book):
-    return ExecutionApplication(book.settings, market=book.market, ledger=book,
-                                clock=lambda: book.test_now[0], test_mode=True)
-
-
-def tree(root):
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
 
 
 def publish(book, request, core):
@@ -191,11 +191,11 @@ def test_strategy_reference_contract_rejects_invalid_or_downgraded_requests(exec
         p['decision_ref']['decision_core']['path'] = '../outside.json'
     else:
         p['decision_ref']['decision_core']['path'] = 'data/plans/strategy/' + '0' * 64 + '.json'
-    before = tree(book.root)
+    before = file_bytes(book.root)
     result = application(book).validate(p)
     assert result['status'] != 'VALID', result
     assert result['plan_envelope'] is None
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
     assert book.get_plan('LLM', target_session=FIRST) is None
 
 
@@ -205,7 +205,7 @@ def test_pure_validator_requires_core_without_reading_files_or_losing_strategy_e
     book = execution_book
     p, core = strategy_request(book)
     account, evidence, bundle = pure_inputs(book, p)
-    before = tree(book.root)
+    before = file_bytes(book.root)
     import pathlib
     with monkeypatch.context() as patch:
         patch.setattr(pathlib.Path, 'read_text', lambda *a, **k: pytest.fail('pure validator did IO'))
@@ -225,7 +225,7 @@ def test_pure_validator_requires_core_without_reading_files_or_losing_strategy_e
                for q in envelope['strategy_data_evidence'])
     assert not any(q['method'] == 'signal_prices' for q in envelope['data_evidence'])
     assert envelope['validation_report']['source_proposal'] == to_wire(normalize_proposal(p))
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
     envelope['strategy_data_evidence'][0]['kwargs']['size'] = 2
     assert p['data_evidence'][0]['kwargs']['size'] == 121
 
@@ -348,10 +348,10 @@ def test_real_freeze_query_replay_and_settlement_keep_original_decision(executio
     assert plan['strategy_market_snapshot_ids'] == p['market_snapshot_ids']
     assert book.execution_view('LLM', plan['plan_id'])['frozen_plan']['decision_ref'] == p['decision_ref']
     assert book.report_snapshot('LLM', FIRST)['plans'][0]['decision_ref'] == p['decision_ref']
-    before = tree(book.root)
+    before = file_bytes(book.root)
     replay = application(book).freeze(p, operation_id='sx01:different-retry-id')
     assert replay['state'] == 'ALREADY_APPLIED', replay
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
     book.settings.raw['strategies']['llm']['model_ref'] = 'unrelated-current-model'
     advance(book, FIRST)
     result = application(book).settle('LLM', plan['plan_id'], operation_id='sx01:settle')
@@ -393,11 +393,11 @@ def test_cli_validation_is_read_only_and_preserves_strategy_reference(execution_
     monkeypatch.setattr(cli, 'ExecutionApplication', lambda root: application(book))
     import china_stock_sim.models.settings as model_settings
     monkeypatch.setattr(model_settings, 'load_model_settings', lambda *a, **k: pytest.fail('no model'))
-    before = tree(book.root)
+    before = file_bytes(book.root)
     result, code = cli.execute(args, book.root)
     assert code == 0 and result['status'] == 'VALID', result
     assert to_wire(result['plan_envelope'])['decision_ref'] == p['decision_ref']
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 def test_backup_recursively_archives_decision_documents_and_restores_their_bytes(execution_book, tmp_path):

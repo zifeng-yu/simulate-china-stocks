@@ -153,7 +153,8 @@ def _boundary(tx, before, issues):
     fields = ','.join((f"json_extract(data,'$.{key}') AS {key}"
                        if key not in {'id', 'account_id'} else key)
                       for key in (*STATEMENT_FIELDS, 'positions'))
-    row = tx.db.execute(f"""SELECT {fields} FROM daily_nav WHERE account_id=?
+    # Match the WHERE 1 predicate on one_statement_revision.
+    row = tx.db.execute(f"""SELECT {fields} FROM daily_nav WHERE account_id=? AND 1
         AND json_extract(data,'$.session')<?
         ORDER BY json_extract(data,'$.session') DESC,
                  json_extract(data,'$.statement_revision') DESC LIMIT 1""",

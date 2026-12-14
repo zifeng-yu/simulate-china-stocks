@@ -1,6 +1,5 @@
 """SP: bounded workflow receipts preserve immutable evidence and execution guards."""
 
-import hashlib
 import json
 import multiprocessing
 import os
@@ -8,6 +7,7 @@ import sqlite3
 
 import pytest
 from execution_fixtures import CODES, FIRST, PREVIOUS, advance, execution_book, proposal
+from file_snapshots import file_hashes
 from test_strategy_acceptance import ControlledModel, response, strategy_world
 
 from china_stock_sim.application.execution import ExecutionApplication
@@ -17,11 +17,6 @@ from china_stock_sim.ledger.kernel import LedgerError, canonical, digest
 from china_stock_sim.runtime.recording import run_observed
 
 assert execution_book and strategy_world
-
-
-def files(root):
-    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in root.rglob('*') if p.is_file()}
 
 
 def clear_memory():
@@ -81,13 +76,13 @@ def test_warm_receipt_no_business_expansion_no_financial_write_keeps_market_veri
     monkeypatch.setattr(book, 'get_plan', lambda *a, **k: pytest.fail('warm full plan read'))
     monkeypatch.setattr(app.execution, '_view', lambda *a: pytest.fail('warm execution view'))
     monkeypatch.setattr(app, '_decision', lambda *a: pytest.fail('warm decision expansion'))
-    before = files(book.root)
+    before = file_hashes(book.root)
     with decision_evidence.verification_scope(book.root, persist=True) as metrics:
         result = app.recover(account, FIRST, summary=True)
     assert result['state'] == 'FROZEN' and result['plan_id'] == original['plan_id']
     assert result['audit_scope'] == 'FROZEN_RECEIPT' and market_calls == [1]
     assert metrics['receipts_written'] == 0 and metrics['bytes_read'] < 50_000
-    assert files(book.root) == before
+    assert file_hashes(book.root) == before
     assert len(model.calls) == int(account == 'LLM')
 
 
@@ -95,11 +90,11 @@ def test_read_only_receipt_does_not_persist_missing_proofs_even_inside_writer_sc
     book, make_app, _ = strategy_world
     assert make_app().publish('S1', FIRST, summary=True)['state'] == 'FROZEN'
     clear_memory()
-    before = files(book.root)
+    before = file_hashes(book.root)
     with decision_evidence.verification_scope(book.root, persist=True) as metrics:
         result = book.frozen_plan_receipt('S1', target_session=FIRST)
     assert result['state'] == 'UNAVAILABLE'
-    assert metrics['receipts_written'] == 0 and files(book.root) == before
+    assert metrics['receipts_written'] == 0 and file_hashes(book.root) == before
 
 
 @pytest.mark.parametrize('damage', ['plan_missing', 'plan_cas', 'header_rehash',
@@ -321,9 +316,9 @@ def test_controlled_backup_links_rebind_receipt_proofs(strategy_world, monkeypat
     assert backup['storage']['hardlinked_files'] > 0
     clear_memory()
     monkeypatch.setattr(app.execution, '_view', lambda *a: pytest.fail('controlled link invalidated proof'))
-    before = files(book.root)
+    before = file_hashes(book.root)
     assert app.recover('S1', FIRST, summary=True)['state'] == 'FROZEN'
-    assert files(book.root) == before
+    assert file_hashes(book.root) == before
 
 
 @pytest.mark.parametrize('time', ['09:00:00', '12:00:00'])
@@ -426,8 +421,13 @@ def test_large_damaged_index_fallback_fails_closed_without_replanning(strategy_w
         db.execute(f'UPDATE {table} SET data=? WHERE account_id=? AND id=?',
                    (encoded, 'S1', identity))
     clear_memory()
-    assert book.frozen_plan_receipt('S1', target_session=FIRST) == {
-        'state': 'UNAVAILABLE', 'reason': 'LEGACY_LARGE_INDEX'}
+    if table == 'plans':
+        from china_stock_sim.ledger.kernel import LedgerError
+        with pytest.raises(LedgerError, match='见证与原计划不一致'):
+            book.frozen_plan_receipt('S1', target_session=FIRST)
+    else:
+        assert book.frozen_plan_receipt('S1', target_session=FIRST) == {
+            'state': 'UNAVAILABLE', 'reason': 'LEGACY_LARGE_INDEX'}
     monkeypatch.setattr(app, '_prepare', lambda *a: pytest.fail('large damaged index was replanned'))
     before = book.settings.database.read_bytes()
     result = app.recover('S1', FIRST, summary=True)

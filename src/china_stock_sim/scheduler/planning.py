@@ -34,6 +34,16 @@ def automatic_window(now, schedule):
                                 if quiet else now).isoformat()}
 
 
+def business_boundaries(schedule):
+    return tuple(_clock(schedule[key]) for key in ('plan_cutoff', 'daily_start', 'quiet_start', 'quiet_end')
+                 if key in schedule)
+
+
+def evening_due_at(day, schedule):
+    due = datetime.fromisoformat(day + 'T' + schedule['daily_start']).replace(tzinfo=SHANGHAI)
+    return datetime.fromisoformat(automatic_window(due, schedule)['next_allowed_at'])
+
+
 def plan_schedule(now, calendar_rows, *, daily_start="18:10", plan_cutoff="09:00",
                   awake_check_minutes=15):
     """No IO, weekday inference, synthetic history, or account side effects."""

@@ -9,8 +9,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from execution_fixtures import FIRST, advance, execution_book, proposal
-from test_execution_decision_audit import application, freeze, publish, strategy_request, tree
+from execution_fixtures import FIRST, advance, application, execution_book, proposal
+from file_snapshots import file_bytes
+from test_execution_decision_audit import freeze, publish, strategy_request
 
 from china_stock_sim.cli import main
 from china_stock_sim.config import load_settings
@@ -56,7 +57,7 @@ def test_audit_uses_frozen_policy_and_model_identity_not_current_config(executio
     book.settings.raw['strategies']['llm']['model_ref'] = 'unrelated-current-profile'
     book.settings.raw['strategies']['llm']['max_holdings'] = 99
     snapshot = book.report_snapshot('LLM', FIRST)
-    before = tree(book.root)
+    before = file_bytes(book.root)
     result = audit(book, snapshot)
     row = result['plans'][0]
     identity = row['identity']
@@ -75,7 +76,7 @@ def test_audit_uses_frozen_policy_and_model_identity_not_current_config(executio
     assert row['calculation']['ranking'] == core['calculation']['ranking']
     assert result['orders'][0]['strategy_identity'] == identity
     assert 'unrelated-current-profile' not in json.dumps(result)
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
     identity['parameters']['lookback'] = 1
     assert audit(book)['plans'][0]['identity']['parameters']['lookback'] == 121
 
@@ -85,14 +86,14 @@ def test_fill_and_day_identity_come_from_their_original_plan(execution_book):
     plan, _, _ = identified_plan(book)
     advance(book, FIRST)
     assert application(book).settle('LLM', plan['plan_id'], operation_id='si01:settle')['completion_status'] == 'COMPLETE'
-    before = tree(book.root)
+    before = file_bytes(book.root)
     result = audit(book)
     identity = result['plans'][0]['identity']
     assert result['fills'] and result['fills'][0]['strategy_identity'] == identity
     assert audit_module().identity_for_session(result, FIRST) == identity
     missing = audit_module().identity_for_session(result, '2026-11-02')
     assert not missing or not missing.get('strategy_version')
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 @pytest.mark.parametrize('empty', [False, True])
@@ -113,14 +114,14 @@ def test_missing_optional_metadata_is_unknown_not_inferred_from_llm_account(exec
 def test_manual_plan_explicitly_has_no_strategy_decision(execution_book):
     book = execution_book
     plan = freeze(book, proposal(book))
-    before = tree(book.root)
+    before = file_bytes(book.root)
     result = audit(book)
     row = result['plans'][0]
     assert row['plan_id'] == plan['plan_id'] and row['audit_state'] == 'MANUAL'
     assert row['identity']['provenance_mode'] == 'MANUAL'
     assert row['identity']['decision_id'] is None
     assert row['identity']['parameters'] is None
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 @pytest.mark.parametrize('damage', ['missing_core', 'missing_plan', 'missing_nested', 'corrupt_core'])
@@ -136,7 +137,7 @@ def test_corrupt_audit_original_is_partial_and_does_not_break_ledger(execution_b
         path.write_text('{"untrusted_secret":"not-for-display"}')
     else:
         path.unlink()
-    before = tree(book.root)
+    before = file_bytes(book.root)
     result = audit(book)
     assert result['state'] == 'PARTIAL'
     row = result['plans'][0]
@@ -144,19 +145,19 @@ def test_corrupt_audit_original_is_partial_and_does_not_break_ledger(execution_b
     assert row['identity']['parameters'] is None
     assert 'not-for-display' not in json.dumps(result)
     assert book.account_state('LLM', FIRST)['cash_fen'] == 5_000_000
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 def test_audit_keeps_the_supplied_transaction_snapshot(execution_book):
     book = execution_book
     snapshot = book.report_snapshot('LLM', FIRST)
     identified_plan(book)
-    before = tree(book.root)
+    before = file_bytes(book.root)
     old = audit(book, snapshot)
     assert old['plans'] == [] and old['orders'] == []
     assert old['account_revision'] == snapshot['account_revision']
     assert audit(book)['plans']
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 def parse_cli(capsys, expected, arguments):
@@ -181,29 +182,29 @@ def test_dynamic_account_cli_is_read_only_and_does_not_initialize_from_config(pr
     # The persisted extra account remains available even if TOML returns to the default seeds.
     config = project / 'configs/default.toml'
     config.write_text(config.read_text().replace('id = "Z-custom"', 'id = "S1"', 1))
-    before = tree(project)
+    before = file_bytes(project)
     result = parse_cli(capsys, 0, ['--root', str(project), command, '--account', 'Z-custom'])
     assert 'Z-custom' in json.dumps(result)
-    assert tree(project) == before
+    assert file_bytes(project) == before
     assert book.settings.database.is_file()
 
 
 def test_account_list_reports_registered_accounts_and_never_adds_seed(project, capsys):
     new_dynamic_book(project)
-    before = tree(project)
+    before = file_bytes(project)
     result = parse_cli(capsys, 0, ['--root', str(project), 'account-list'])
     assert [row['account_id'] for row in result['accounts']] == ['LLM', 'S1-LT', 'Z-custom']
     assert next(row for row in result['accounts'] if row['account_id'] == 'Z-custom')['initial_cash_fen'] == 7300123
-    assert tree(project) == before
+    assert file_bytes(project) == before
 
 
 @pytest.mark.parametrize('command', ['account-profile', 'account-audit', 'ledger-status', 'ledger-query'])
 def test_explicit_unknown_account_is_rejected_without_fallback(settings, capsys, command):
     LedgerService(settings).initialize()
-    before = tree(settings.root)
+    before = file_bytes(settings.root)
     result = parse_cli(capsys, 2, ['--root', str(settings.root), command, '--account', 'not-registered'])
     assert result['state'] == 'INVALID_INPUT'
-    assert tree(settings.root) == before
+    assert file_bytes(settings.root) == before
 
 
 def test_default_account_fallback_is_recorded_but_does_not_change_config(settings, monkeypatch, capsys):
@@ -211,28 +212,28 @@ def test_default_account_fallback_is_recorded_but_does_not_change_config(setting
     service.initialize()
     service.settings = replace(settings, default_account='absent')
     monkeypatch.setattr('china_stock_sim.ledger.cli.LedgerService', lambda root: service)
-    before = tree(settings.root)
+    before = file_bytes(settings.root)
     result = parse_cli(capsys, 0, ['--root', str(settings.root), 'account-profile'])
     assert result['account']['account_id'] == 'LLM'
     assert result['account_selection']['fallback'] is True
-    assert tree(settings.root) == before
+    assert file_bytes(settings.root) == before
 
 
 def test_audit_cli_export_matches_read_only_projection(execution_book, monkeypatch, capsys):
     book = execution_book
     identified_plan(book)
     monkeypatch.setattr('china_stock_sim.ledger.cli.LedgerService', lambda root: book)
-    before = tree(book.root)
+    before = file_bytes(book.root)
     result = parse_cli(capsys, 0, ['--root', str(book.root), 'account-audit', '--account', 'LLM'])
     assert result['plans'][0]['identity']['program_revision'] == 'program-at-decision'
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
     output = Path('reports/strategies/si01.json')
     exported = parse_cli(capsys, 0, ['--root', str(book.root), 'account-audit', '--account', 'LLM',
                                    '--output', str(output)])
     saved = json.loads((book.root / output).read_text())
     assert saved['plans'] == result['plans']
     assert exported['output'] == output.as_posix()
-    after = tree(book.root)
+    after = file_bytes(book.root)
     assert {key: value for key, value in after.items() if key != output.as_posix()} == before
 
 
@@ -240,10 +241,10 @@ def test_audit_cli_export_matches_read_only_projection(execution_book, monkeypat
                                   'reports/strategies/result.txt'])
 def test_audit_export_cannot_escape_its_output_directory(execution_book, path):
     book = execution_book
-    before = tree(book.root)
+    before = file_bytes(book.root)
     with pytest.raises(ValueError):
         audit_module().write_audit_output(book.root, Path(path), audit(book))
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 def test_audit_export_rejects_symlink_escape(execution_book, tmp_path):
@@ -252,10 +253,10 @@ def test_audit_export_rejects_symlink_escape(execution_book, tmp_path):
     outside = tmp_path / 'outside'
     outside.mkdir()
     (book.root / 'reports/strategies').symlink_to(outside, target_is_directory=True)
-    before = tree(book.root)
+    before = file_bytes(book.root)
     with pytest.raises(ValueError):
         audit_module().write_audit_output(book.root, Path('reports/strategies/leak.json'), audit(book))
-    assert not list(outside.iterdir()) and tree(book.root) == before
+    assert not list(outside.iterdir()) and file_bytes(book.root) == before
 
 
 def test_export_rejects_credentials_without_creating_output(execution_book):
@@ -263,10 +264,10 @@ def test_export_rejects_credentials_without_creating_output(execution_book):
     output = Path('reports/strategies/private.json')
     value = audit(book)
     value['authorization'] = 'synthetic-private-value'
-    before = tree(book.root)
+    before = file_bytes(book.root)
     with pytest.raises(ValueError):
         audit_module().write_audit_output(book.root, output, value)
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 @pytest.mark.parametrize('identity', ['../outside', '/tmp/outside', '<script>alert(1)</script>', '=1+1'])
@@ -279,7 +280,7 @@ def test_account_export_filenames_do_not_interpret_user_ids(identity):
 
 def test_dynamic_execution_entry_accepts_registered_ids_and_rejects_unknown_safely(project, capsys):
     new_dynamic_book(project)
-    before = tree(project)
+    before = file_bytes(project)
     # Reaching the execution service's controlled missing-plan result proves argparse
     # no longer rejects a real non-default account before registry validation.
     result = parse_cli(capsys, 2, ['--root', str(project), 'execution-match', '--account', 'Z-custom',
@@ -288,7 +289,7 @@ def test_dynamic_execution_entry_accepts_registered_ids_and_rejects_unknown_safe
     result = parse_cli(capsys, 2, ['--root', str(project), 'execution-match', '--account', 'absent',
                                   '--plan-id', 'not-yet-created'])
     assert result['state'] == 'INVALID_INPUT'
-    assert tree(project) == before
+    assert file_bytes(project) == before
 
 
 def test_audit_model_metadata_only_exposes_public_fields(execution_book):
@@ -339,19 +340,19 @@ def test_no_plan_record_is_visible_without_inventing_a_decision(execution_book):
     from test_ledger_trading import call
     book = execution_book
     assert call(book, 'record_no_plan', {'target_session': FIRST, 'reason': 'MODEL_FAILED'})['state'] == 'APPLIED'
-    before = tree(book.root)
+    before = file_bytes(book.root)
     result = audit(book)
     assert result['plans'] == [] and result['orders'] == []
     assert result['no_plan_records'] and 'MODEL_FAILED' in str(result['no_plan_records'])
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 def test_read_commands_on_missing_ledger_do_not_create_it(project, capsys):
-    before = tree(project)
+    before = file_bytes(project)
     for command in ('account-list', 'account-profile', 'account-audit'):
         result = parse_cli(capsys, 2, ['--root', str(project), command])
         assert result['state'] == 'ERROR'
-        assert tree(project) == before
+        assert file_bytes(project) == before
 
 
 def test_two_frozen_days_keep_independent_policy_and_revision_labels(execution_book):
@@ -413,14 +414,14 @@ def test_audit_export_unicode_survives_local_viewer_encoding_detection(execution
     result['account']['display_name'] = '中文账户🧾 "引号" \\路径'
     result['plans'][0]['calculation']['中文依据'] = ['持有𠀀', '换行\n制表\t', 2**63 - 1]
     original = json.loads(json.dumps(result))
-    before = tree(book.root)
+    before = file_bytes(book.root)
     relative = audit_module().write_audit_output(book.root, 'reports/strategies/unicode.json', result)
     raw = (book.root / relative).read_bytes()
     assert raw.isascii() and not raw.startswith(b'\xef\xbb\xbf')
     for encoding in ('utf-8', 'gb18030', 'cp1252'):
         assert json.loads(raw.decode(encoding)) == original
     assert result == original
-    after = tree(book.root)
+    after = file_bytes(book.root)
     after.pop(relative)
     assert after == before
 
@@ -434,12 +435,12 @@ def test_audit_cli_failed_publication_preserves_calculation_and_old_output(execu
     output.write_text('{"previous":true}')
     monkeypatch.setattr(audit_module(), 'atomic_text',
                         lambda *a, **k: (_ for _ in ()).throw(OSError('disk full')))
-    before = tree(book.root)
+    before = file_bytes(book.root)
     result = parse_cli(capsys, 2, ['--root', str(book.root), 'account-audit', '--account', 'LLM',
                                   '--output', str(output)])
     assert result['state'] == 'COMPLETE' and result['plans'][0]['audit_state'] == 'COMPLETE'
     assert result['output_error']['state'] == 'REPORT_ERROR'
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 def test_audit_cli_partial_evidence_has_nonzero_status_but_readable_record(execution_book, monkeypatch, capsys):
@@ -447,10 +448,10 @@ def test_audit_cli_partial_evidence_has_nonzero_status_but_readable_record(execu
     _, request, _ = identified_plan(book)
     (book.root / request['decision_ref']['decision_core']['path']).unlink()
     monkeypatch.setattr('china_stock_sim.ledger.cli.LedgerService', lambda root: book)
-    before = tree(book.root)
+    before = file_bytes(book.root)
     result = parse_cli(capsys, 2, ['--root', str(book.root), 'account-audit', '--account', 'LLM'])
     assert result['state'] == 'PARTIAL' and result['plans'][0]['audit_state'] == 'AUDIT_UNAVAILABLE'
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 @pytest.mark.parametrize('location', ['calculation', 'input_bundle', 'nested_document'])
@@ -475,13 +476,13 @@ def test_public_audit_omits_transport_and_authentication_fields_from_all_evidenc
         core[location]['extra_audit'] = payload
     request = publish(book, request, core)
     freeze(book, request)
-    before = tree(book.root)
+    before = file_bytes(book.root)
     result = audit(book)
     assert result['state'] == 'COMPLETE'
     encoded = json.dumps(result, ensure_ascii=False)
     assert 'retain this decision reason' in encoded
     assert 'synthetic-private-' not in encoded
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
 
 
 def test_explicit_export_also_removes_authentication_and_host_fields(execution_book):
@@ -516,9 +517,9 @@ def test_model_generation_metadata_wrong_types_are_unavailable_without_leaking_v
     }
     request = publish(book, request, core)
     freeze(book, request)
-    before = tree(book.root)
+    before = file_bytes(book.root)
     result = audit(book)
     assert result['state'] == 'PARTIAL'
     assert result['plans'][0]['audit_state'] == 'AUDIT_UNAVAILABLE'
     assert result['plans'][0]['identity']['model'] is None
-    assert tree(book.root) == before
+    assert file_bytes(book.root) == before
