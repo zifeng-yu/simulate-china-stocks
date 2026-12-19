@@ -52,11 +52,17 @@ def read_calendar(root, *, start, end, knowledge_cutoff):
         db.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
-        rows = db.execute('''WITH ranked AS (
-            SELECT rowid AS rid, ROW_NUMBER() OVER (
-                PARTITION BY record_key ORDER BY available_at DESC,rowid DESC) AS n
-            FROM observations WHERE kind='calendar' AND session>=? AND session<=?
-                AND available_at<=?)
+        # Select just rowids from the covering date index. OFFSET 0 prevents
+        # SQLite from flattening this ordered scan. The CROSS JOIN then reads
+        # candidate keys in table order even for the 741-day native window.
+        rows = db.execute('''WITH selected AS (
+            SELECT rowid AS rid FROM observations
+            WHERE kind='calendar' AND session>=? AND session<=? AND available_at<=?
+            ORDER BY rowid LIMIT -1 OFFSET 0
+        ), ranked AS (
+            SELECT s.rid, ROW_NUMBER() OVER (
+                PARTITION BY v.record_key ORDER BY v.available_at DESC,s.rid DESC) AS n
+            FROM selected s CROSS JOIN observations v ON v.rowid=s.rid)
             SELECT o.id,o.kind,o.record_key,o.code,o.session,o.available_at,o.fetched_at,
                 o.provider,o.raw_ref,o.checksum,
                 CASE WHEN length(CAST(o.payload AS BLOB))<=? THEN o.payload ELSE NULL END AS payload

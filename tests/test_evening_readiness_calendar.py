@@ -8,6 +8,7 @@ import pytest
 
 from china_stock_sim.market import readiness_calendar as reader
 from china_stock_sim.market.repository import CorruptData, MarketRepository
+from china_stock_sim.readiness import status
 
 
 def put(repo, rows, day=1, **more):
@@ -116,3 +117,70 @@ def test_sql_query_plan_does_not_fetch_historical_payloads(project):
     put(repo, rows)
     result = read(project)
     assert len(result.data) == 6 and len(result.observation_ids) == 6
+
+
+def test_equal_availability_uses_latest_rowid_for_each_distinct_key(project):
+    repo = MarketRepository(project)
+    same_day = {'date': '2026-10-30', 'is_trading_day': 1}
+    put(repo, [same_day])
+    other = dict(same_day, code='X')
+    other_ids = put(repo, [other])
+    revised = dict(same_day, is_trading_day=0)
+    latest = put(repo, [revised])
+    result = read(project)
+    assert result.data == [revised, other]
+    assert result.observation_ids == tuple(latest + other_ids)
+
+
+def test_interrupted_query_does_not_use_partial_calendar_or_modify_index(project, monkeypatch):
+    repo = MarketRepository(project)
+    for i in range(1, 21):
+        put(repo, [{'date': f'2026-10-{day}', 'is_trading_day': 1} for day in range(29, 32)], day=i)
+    before = repo.path.read_bytes()
+    with monkeypatch.context() as patch:
+        start = iter([0.0])
+        patch.setattr(reader, 'monotonic', lambda: next(start, 2.0))
+        with pytest.raises(sqlite3.OperationalError) as exc:
+            read(project)
+        assert exc.value.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+    assert len(read(project).data) == 3
+    assert repo.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("previous, following", [(-1, 2), (-14, 14), (-15, 2), (-1, 21)])
+def test_probe_uses_complete_adjacent_dates_even_with_long_closures(
+        project, monkeypatch, previous, following):
+    now = datetime.fromisoformat('2026-10-31T20:00:00+08:00')
+
+    def day(i):
+        return (now.date() + timedelta(days=i)).isoformat()
+
+    put(MarketRepository(project), [
+        {'date': day(i), 'is_trading_day': int(i in (previous, following))}
+        for i in range(-21, 22)
+    ])
+    reads = []
+
+    def track(root, **kwargs):
+        reads.append((kwargs['start'], kwargs['end'], kwargs['knowledge_cutoff']))
+        return reader.read_calendar(root, **kwargs)
+
+    monkeypatch.setattr(status, 'read_calendar', track)
+    selected = status._window_calendar(project, now)
+    window = status.calendar_window(selected.data, now)
+    assert (window['business_session'], window['target_session']) == (day(previous), day(following))
+    radii = [14, 370] if max(-previous, following) > 14 else [14]
+    assert reads == [(day(-r), day(r), now.isoformat()) for r in radii]
+    assert reader.dependencies_current(project, selected)
+
+
+def test_native_probe_cannot_jump_over_missing_calendar_day(project):
+    now = datetime.fromisoformat('2026-10-31T20:00:00+08:00')
+    put(MarketRepository(project), [
+        {'date': '2026-10-30', 'is_trading_day': 1},
+        {'date': '2026-10-31', 'is_trading_day': 0},
+        {'date': '2026-11-02', 'is_trading_day': 1},
+    ])
+    selected = status._window_calendar(project, now)
+    with pytest.raises(ValueError, match='missing next session'):
+        status.calendar_window(selected.data, now)

@@ -8,6 +8,7 @@ from time import monotonic
 from china_stock_sim.common.fees import aware_time
 from china_stock_sim.common.strategy_four_runtime import options
 from china_stock_sim.ledger.readiness import read_facts
+from china_stock_sim.market.calendar import TradingCalendar
 from china_stock_sim.market.readiness_calendar import dependencies_current, read_calendar
 from china_stock_sim.readiness import probe
 from china_stock_sim.readiness.domain import TZ, calendar_window, envelope, evaluate, reason
@@ -107,6 +108,29 @@ def _read_status(settings, now=None):
     return result
 
 
+def _window_calendar(root, now):
+    """Read adjacent sessions with their intervening days, widening only for long closures."""
+    today = now.date()
+
+    def read(radius):
+        return read_calendar(root, knowledge_cutoff=now.isoformat(),
+            start=(today - timedelta(days=radius)).isoformat(),
+            end=(today + timedelta(days=radius)).isoformat())
+
+    radius = 14
+    nearby = read(radius)
+    if not nearby.ready:
+        return nearby
+    days = TradingCalendar(nearby.data).days
+    # A gap is missing evidence. Only an uninterrupted run of published
+    # non-trading days can require the original full range. Never splice reads.
+    for direction in (-1, 1):
+        if all(days.get((today + timedelta(days=direction * step)).isoformat()) is False
+               for step in range(1, radius + 1)):
+            return read(370)
+    return nearby
+
+
 def native_context(settings, sampled_at):
     """Independent, read-only authority for a native READY candidate."""
     now = aware_time(sampled_at).astimezone(TZ)
@@ -114,9 +138,7 @@ def native_context(settings, sampled_at):
     if primary != {'S1': 'S1', 'S1-LT': 'S1-LT', 'LLM': 'LLM-Daily'}:
         raise ValueError('ACCOUNT_CONFIGURATION_INVALID')
     extra = options(settings)
-    calendar = read_calendar(settings.root, knowledge_cutoff=now.isoformat(),
-        start=(now.date() - timedelta(days=370)).isoformat(),
-        end=(now.date() + timedelta(days=370)).isoformat())
+    calendar = _window_calendar(settings.root, now)
     if not calendar.ready:
         raise ValueError('CALENDAR_UNAVAILABLE')
     window = calendar_window(calendar.data, now, schedule=settings.raw['schedule'])
@@ -144,9 +166,7 @@ def _sample(settings, now):
             return {**result, 'reasons': [reason('ACCOUNT_CONFIGURATION_INVALID')]}
         variant = {'extra_account': account} if account else {}
         market_variant = {'separate_disclosures': True} if account else {}
-        calendar = read_calendar(settings.root, knowledge_cutoff=now.isoformat(),
-            start=(now.date() - timedelta(days=370)).isoformat(),
-            end=(now.date() + timedelta(days=370)).isoformat())
+        calendar = _window_calendar(settings.root, now)
         if not calendar.ready:
             return _with_strategy_four({**result, 'reasons': [reason('CALENDAR_UNAVAILABLE')]},
                                        account, issue=invalid or ('CALENDAR_UNAVAILABLE' if account else None))

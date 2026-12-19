@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -93,7 +94,17 @@ def delivery_evidence(settings, day, target, now, clock_reports=None):
         from china_stock_sim.market.calendar import TradingCalendar
         from china_stock_sim.market.readiness_calendar import read_calendar
 
-        cal = read_calendar(settings.root, start=day, end=target, knowledge_cutoff=now.isoformat())
+        try:
+            cal = read_calendar(settings.root, start=day, end=target, knowledge_cutoff=now.isoformat())
+        except sqlite3.OperationalError as exc:
+            # Only a transient calendar read may defer this closure. Keep other
+            # database failures visible and never infer dates from an old run.
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if code == sqlite3.SQLITE_INTERRUPT:
+                return {**result, "reason": "DELIVERY_CALENDAR_INTERRUPTED"}
+            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return {**result, "reason": "DELIVERY_CALENDAR_BUSY"}
+            raise
         if not cal.ready:
             return {**result, "reason": "DELIVERY_CALENDAR_UNAVAILABLE"}
         between = TradingCalendar(cal.data).between(day, target)

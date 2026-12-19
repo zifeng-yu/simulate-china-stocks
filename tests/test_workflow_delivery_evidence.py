@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -466,6 +467,48 @@ def target_app(settings, scope, monkeypatch):
     app.scheduled = False
     app._target_archive_scope = lambda *_: scope
     return app
+
+
+@pytest.mark.parametrize("code, reason", [
+    (sqlite3.SQLITE_INTERRUPT, "DELIVERY_CALENDAR_INTERRUPTED"),
+    (sqlite3.SQLITE_BUSY, "DELIVERY_CALENDAR_BUSY"),
+    (sqlite3.SQLITE_LOCKED, "DELIVERY_CALENDAR_BUSY"),
+    (sqlite3.SQLITE_BUSY_SNAPSHOT, "DELIVERY_CALENDAR_BUSY"),
+])
+def test_transient_calendar_error_defers_close_until_clean_read(setup, monkeypatch, code, reason):
+    settings, scope, _ = setup
+    app = target_app(settings, scope, monkeypatch)
+    app.scheduled = True
+    app._run_archive_verifications = lambda business: business
+    original = readiness_calendar.read_calendar
+
+    def unavailable(*args, **kwargs):
+        error = sqlite3.OperationalError("private connection detail")
+        error.sqlite_errorcode = code
+        raise error
+
+    monkeypatch.setattr(readiness_calendar, "read_calendar", unavailable)
+    business = {"state": "COMPLETE", "session": DAY, "target_session": TARGET}
+    out = app._verify_sealed_deliveries(business)
+    assert out["state"] == "PARTIAL" and out["reason"] == reason
+    assert out["pending_archive_count"] == 1
+    assert "target_close_witness" not in out and "private connection detail" not in str(out)
+    assert app._weekly_drill(out) is out
+    monkeypatch.setattr(readiness_calendar, "read_calendar", original)
+    assert delivery.delivery_evidence(settings, DAY, TARGET, NOW)["complete"]
+
+
+def test_calendar_io_error_is_not_reported_as_a_retryable_interruption(setup, monkeypatch):
+    settings, _, _ = setup
+
+    def fail(*args, **kwargs):
+        error = sqlite3.OperationalError()
+        error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+        raise error
+
+    monkeypatch.setattr(readiness_calendar, "read_calendar", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        delivery.delivery_evidence(settings, DAY, TARGET, NOW)
 
 
 @pytest.mark.parametrize("damage", ["intermediate_manifest_missing", "fake_final_hash", "unregistered"])
