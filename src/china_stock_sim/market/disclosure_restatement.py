@@ -4,6 +4,8 @@ import re
 from datetime import date
 from decimal import Decimal
 
+SCAN_RULE = "assurance-conclusion-3"
+
 YEARS = r"20\d{2}年度(?:、20\d{2}年度){1,9}"
 MONEY = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{2})?"
 AUDIT_TITLE = "重要前期差错更正情况的鉴证报告"
@@ -449,3 +451,235 @@ def attestation_route(store, row, fact, cutoff):
         "coverage_ref": proof["raw_ref"],
         "coverage_available_at": proof["available_at"],
     }
+
+
+def _historical_dates(text, year):
+    periods = re.findall(r"(20\d{2})年(?:度|半年|第?.季度|前三季|[上下]半年|12月31日|[1-9]月末|财务报表|净利润)", text)
+    return all(period < year for period in periods)
+
+
+def allocation_statement(text, periods):
+    """Bind a signed retrospective allocation to the named assurance report."""
+    cover = re.match(r"证券代码[:：](\d{6})证券简称[:：](.{1,14}?)(?:公告)?编号[:：]\d{4}-\d{1,6}"
+                     r"([\u4e00-\u9fffA-Za-z0-9]{2,45}股份有限公司)关于前期会计差错更正的公告", text)
+    audit = _unique(r"会计师事务所的鉴证结论(.{2,32}?会计师事务所（特殊普通合伙）)"
+                    r"对《(.{2,55}?)前期会计差错更正专项说明》出具了相关鉴证报告"
+                    r"【([^】]{2,45}专字（20\d{2}）第[A-Za-z0-9]+号)】", text)
+    if not cover or not audit or cover[3] != audit[2]:
+        return None
+    signed = re.search(re.escape(cover[3]) + r"董事会(20\d{2})年(\d{1,2})月(\d{1,2})日$", text)
+    # Describing the prior error is distinct from uncertainty about the new correction.
+    review = re.sub(r"未能(?=合理运用|公允反映|恰当反映)", "", text)
+    if (not signed or re.search(UNCERTAIN, review)
+            or re.search(r"本期|本年度|本季度|当期|本报告期|今年|本年利润|上调|下调", text)
+            or not _historical_dates(text, signed[1])):
+        return None
+    year = periods["adjustment_year"]
+    if (periods["adjustment_tables"] != [year] or len(periods["explicit_no_impact"]) != 1
+            or not year < periods["explicit_no_impact"][0] < signed[1]
+            or not all(token in text for token in (
+                "采用追溯重述法", year+"年度合并报表调整如下", year+"年度母公司报表调整如下",
+                "对财务报表对应项目进行追溯调整", "审议通过了《关于前期会计差错更正的议案》"))
+            or "（" + signed[1] + "）" not in audit[3]):
+        return None
+    try:
+        day = date(*map(int, signed.groups())).isoformat()
+    except ValueError:
+        return None
+    return {"code": cover[1], "issuer": cover[3], "short_name": cover[2], "auditor": audit[1],
+            "report_number": audit[3], "signed": day, "periods": periods}
+
+
+def _affirmative_review(whole, last, issuer, year):
+    """Require a dated authorization and a single, uncontradicted conclusion."""
+    approval = _unique(r"本专项说明业经" + re.escape(issuer) +
+                       r"董事会于(20\d{2})年(\d{1,2})月(\d{1,2})日批准对外报出(?=[。.]|$)", whole)
+    if (not approval or approval[1] != year or "批准对外报出" not in last
+            or whole.count("批准对外报出") != 1):
+        return False
+    try:
+        date(*map(int, approval.groups()))
+    except ValueError:
+        return False
+    opinion = _unique(r"鉴证结论[：:]?经(?:核查|核验|核实)，我们(?:没有发现|未发现)"
+                      r"(?P<subject>[^。；！？.]{1,140})在所有重大方面存在不一致[。.]", whole)
+    if (not opinion or whole.count("鉴证结论") != 1 or "专项说明" not in opinion["subject"]
+            or re.search("但|然而|并非|不能|无法|不一致|发现|除外|保留|未能", opinion["subject"])):
+        return False
+    # The scope paragraph may describe what was checked, including the words
+    # “存在不一致形成结论”. Do not mistake that description for an adverse finding.
+    scope = r"以对我们是否发现任何事项使我们相信专项说明[^。；]{1,130}在所有重大方面存在不一致形成结论。"
+    rest = re.sub(scope, "", whole[:opinion.start()]) + whole[opinion.end():]
+    return not re.search(
+        r"无法表示|不予批准|未经批准|撤销批准|未获批准|未通过|不再适用|撤回.{0,12}结论|"
+        r"补充(?:核查|核实|核验|鉴证|结论)|更正(?:上述|原)结论|"
+        r"(?:发现|确认|表明|认为)[^。；]{0,140}(?:不一致|重大错报|重大差异|不符合)|"
+        r"存在(?:重大)?不一致|存在重大(?:错报|差异)", rest)
+
+
+def scan_identifiers(pages):
+    """Cross-check the report identity and table headings. Never extract trading amounts."""
+    # Normalize typography only. A 16-page scan can be truncated by Vision.
+    punctuation = str.maketrans("(),", "（），")
+    text = ["".join(p.split()).translate(punctuation) for p in pages]
+    if (not 4 <= len(text) < 16 or any(len(p) >= 16000 for p in pages)
+            or not text[0] or not all(text[2:])):
+        return None
+    whole = "".join(text)
+    heading = _unique(r"关于([\u4e00-\u9fffA-Za-z0-9]{2,45}股份有限公司)前期会计差错更正的专项鉴证报告"
+                      r"([^号]{2,32}专字（20\d{2}）第[A-Za-z0-9]+号)", whole)
+    if not heading or heading[1]+"前期会计差错更正专项说明" not in whole:
+        return None
+    scope = _unique(r"并对((?:20\d{2}年度[、，及和])+20\d{2}年度)的合并财务报表相关数据进行追溯调整", whole)
+    if (not scope or not _historical_dates(whole, re.search(r"（(20\d{2})）第", heading[2])[1])
+            or not _affirmative_review(whole, text[-1], heading[1], re.search(r"（(20\d{2})）第", heading[2])[1])
+            or re.search(r"业绩预告|业绩快报|本年度|本季度|本期净利润|本报告期|业绩上调|业绩下调|(?<!无)保留意见|无法发表|否定意见", whole)):
+        return None
+    years = sorted(set(_year_list(scope[1])))
+    if years != sorted(set(re.findall(r"(20\d{2})年度合并报表调整如下", whole))):
+        return None
+    return {"issuer": heading[1], "report_number": heading[2], "table_years": years}
+
+
+def same_feed_groups(rows, daily, issuer):
+    """Partition by signed report number, with no reused original or ambiguous role."""
+    if not rows or len(rows) % 2:
+        return None
+    groups = {}
+    for row in rows:
+        doc = row.get("document") or {}
+        fact = (doc.get("financial_context") or {}).get("allocation_statement")
+        support = doc.get("scan_identifiers")
+        if bool(fact) == bool(support):
+            return None
+        number = (fact or support).get("report_number")
+        if not number:
+            return None
+        groups.setdefault(number, []).append(row)
+    if any(len({row[field] for row in rows}) != len(rows)
+           for field in ("document_id", "observation_id")):
+        return None
+    result, used = [], set()
+    for group in groups.values():
+        pair = historical_allocation(group, daily, issuer=issuer)
+        if not pair or used.intersection(pair):
+            return None
+        used.update(pair)
+        result.append(pair)
+    return result
+
+
+def allocation_groups(group, directory):
+    """Accept only a unique complete partition of independently attested pairs."""
+    from itertools import combinations
+
+    if len(group) == 4:
+        pair = historical_allocation(group, directory)
+        return [pair] if pair else None
+    if len(group) not in (8, 12, 16):
+        return None
+    buckets = {}
+    for row in group:
+        doc = row.get("document") or {}
+        blob = doc.get("pdf", {}).get("_evidence_ref", {}).get("sha256")
+        buckets.setdefault((row.get("possible_same_announcement"), blob), []).append(row)
+    if any(len(rows) != 2 for rows in buckets.values()):
+        return None
+    result = {}
+    groups = []
+    used = set()
+    for left, right in combinations(buckets.values(), 2):
+        pair = historical_allocation(left + right, directory)
+        if not pair:
+            continue
+        ids = {r["observation_id"] for r in left + right}
+        if len(ids) != 4 or used & ids or result.keys() & pair.keys():
+            return None
+        used.update(ids)
+        result.update(pair)
+        groups.append(pair)
+    return groups if len(used) == len(group) else None
+
+
+def historical_allocation(group, directory, *, issuer=None):
+    """Only the historical scope is common. Never reconcile the differing amounts."""
+    from china_stock_sim.market.disclosure_catalog import catalog_title
+
+    # When both complete views select the same feed, withdrawn aliases must
+    # stay excluded. Require both actual originals in both membership lists.
+    single = issuer is not None
+    if single and (issuer["provider"] != directory["provider"]
+                   or issuer["provider"] not in {"cninfo", "sse"}
+                   or any(not v["payload"].get("complete") or "source_rows" not in v["payload"]
+                          for v in (issuer, directory))
+                   or len({r["observation_id"] for r in group}) != 2
+                   or len({r["document_id"] for r in group}) != 2):
+        return None
+    if len(group) != (2 if single else 4) or any(row.get("explicit_related") for row in group):
+        return None
+    buckets = {}
+    for row in group:
+        key = row.get("possible_same_announcement")
+        doc = row.get("document") or {}
+        if single:
+            key = row["observation_id"]
+            if (row.get("possible_same_announcement") or row["source"] != issuer["provider"]
+                    or issuer["code"] != row["code"] or directory["code"] != row["code"][:2]
+                    or any(v["payload"]["member_ids"].count(key) != 1 for v in (issuer, directory))):
+                return None
+        if (not key or row.get("category") != "CORRECTION"
+                or doc.get("extractor_version") not in (7, 8) or doc.get("fields") != {}
+                or doc.get("period_end") is not None or doc.get("code") != row["code"]
+                or doc.get("document_id") != row["document_id"] or doc.get("date") != row["date"]
+                or doc.get("catalog_observation_id") != row["observation_id"]):
+            return None
+        buckets.setdefault(key, []).append(row)
+    if len(buckets) != 2:
+        return None
+    pairs = {}
+    for rows in buckets.values():
+        if single:
+            primary, = rows
+            blob = primary["document"].get("pdf", {}).get("_evidence_ref", {}).get("sha256")
+            if not re.fullmatch("[a-f0-9]{64}", blob or ""):
+                return None
+            pairs[blob] = (primary, None)
+            continue
+        if len(rows) != 2 or len({r["source"] for r in rows}) != 2:
+            return None
+        listed = [r for r in rows if r["observation_id"] in directory["payload"]["member_ids"]]
+        if len(listed) != 1 or listed[0]["source"] != directory["provider"]:
+            return None
+        primary = listed[0]
+        peer = next(r for r in rows if r is not primary)
+        doc = primary["document"]
+        blob = doc.get("pdf", {}).get("_evidence_ref", {}).get("sha256")
+        if (not re.fullmatch("[a-f0-9]{64}", blob or "") or catalog_title(primary["title"]) != catalog_title(peer["title"])
+                or any(doc.get(k) != peer["document"].get(k) for k in
+                       ("pdf", "financial_context", "scan_identifiers", "scan_rule", "source_excerpt", "parse_state"))):
+            return None
+        pairs[blob] = (primary, peer)
+    if len(pairs) != 2:
+        return None
+    originals = [r for r, _ in pairs.values()
+                 if (r["document"].get("financial_context") or {}).get("allocation_statement")]
+    if len(originals) != 1:
+        return None
+    notice = originals[0]
+    report = next(r for r, _ in pairs.values() if r is not notice)
+    fact = notice["document"]["financial_context"]["allocation_statement"]
+    support = report["document"].get("scan_identifiers") or {}
+    scope = fact["periods"]
+    if (notice["document"].get("parse_state") != "TEXT_ONLY"
+            or report["document"].get("parse_state") != "NO_TEXT"
+            or report["document"].get("scan_rule") != SCAN_RULE
+            or notice["code"] != report["code"] or notice["date"] != report["date"]
+            or fact["code"] != notice["code"][2:] or fact["signed"] != notice["date"]
+            or catalog_title(notice["title"]) != catalog_title(fact["short_name"] + "关于前期会计差错更正的公告")
+            or catalog_title(report["title"]) != catalog_title(
+                fact["auditor"] + "关于" + fact["short_name"] + "前期会计差错更正专项鉴证报告")
+            or support.get("issuer") != fact["issuer"] or support.get("report_number") != fact["report_number"]
+            or support.get("table_years") != [scope["adjustment_year"], *scope["explicit_no_impact"]]
+            or any(y >= notice["date"][:4] for y in support["table_years"])):
+        return None
+    return pairs

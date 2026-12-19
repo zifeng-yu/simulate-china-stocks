@@ -260,6 +260,20 @@ class MarketUpdater:
         return {"source": source, "adapter": getattr(self.providers.get(source), "adapter_version", "1"),
                 "query": query, "params": params}
 
+    def _remaining_budget(self):
+        elapsed = time.monotonic() - self.started
+        if self.reuse_business_session:
+            # macOS uptime can stop during sleep. A scheduled slice may only
+            # shrink on wake or a clock correction, even within one update.
+            now = self.clock()
+            if now < self.last_wall:
+                self.wall_expired = True
+            self.last_wall = now
+            if self.wall_expired:
+                return 0
+            elapsed = max(elapsed, (now - self.wall_started).total_seconds())
+        return self.budget - elapsed
+
     def _request(self, source, query, params, consume, *, reuse_today=False, min_fetched_at=None):
         identity = self._request_identity(source, query, params)
         key = digest(identity)
@@ -314,13 +328,14 @@ class MarketUpdater:
                 "next_retry_at": retry_at.isoformat(), "started_at": self.clock().isoformat(),
                 "attempts": previous.get("attempts", 0), "retry_failures": retry_failures})
             return None
-        remaining = self.budget - (time.monotonic() - self.started)
+        remaining = self._remaining_budget()
         normal = self.config["request_timeout_seconds"]
         unit = digest([source, identity["adapter"], query])
         sample = self.durations.get(unit)
         needed = min(normal, max(1.0, sample * 1.5 + 0.25) if sample else normal,
                      max(1, self.budget - 1))
-        if self.calls >= self.maximum or remaining < needed:
+
+        def pause(remaining):
             reason = "BUDGET_PAUSED" if self.calls >= self.maximum or remaining <= 0 else "SLICE_TOO_SHORT"
             self.job["request_counts"]["budget_paused"] += 1
             self.job["issues"].append({"kind": "BUDGET_PAUSED", "reason": reason, "required_seconds": needed, **identity})
@@ -331,6 +346,9 @@ class MarketUpdater:
                 "started_at": self.clock().isoformat(), "attempts": previous.get("attempts", 0),
                 "retry_failures": retry_failures})
             return None
+
+        if self.calls >= self.maximum or remaining < needed:
+            return pause(remaining)
         if (not self.refresh and not self.repair and previous.get("next_retry_at")
                 and aware_time(previous["next_retry_at"]) > self.clock()):
             self.job["issues"].append({"kind": "COOLDOWN", "next_retry_at": previous["next_retry_at"],
@@ -350,9 +368,16 @@ class MarketUpdater:
             self.repository.save_state("requests", key, state)
             self._state()
             provider = self.providers[source]
+            remaining = self._remaining_budget()
+            if self.reuse_business_session and remaining < 0.1:
+                # The host can sleep between persisting RUNNING and dispatch.
+                # Keep any external quota reservation, never invent an attempt.
+                self.calls -= 1
+                pause(remaining)
+                self._state()
+                return None
             if hasattr(provider, "timeout"):
-                provider.timeout = max(0.1, min(self.config["request_timeout_seconds"],
-                                               self.budget - (time.monotonic() - self.started)))
+                provider.timeout = max(0.1, min(normal, remaining))
             dispatch = time.monotonic()
             dispatched = True
             state["dispatched_at"] = self.clock().isoformat()
@@ -702,6 +727,9 @@ class MarketUpdater:
     def run(self, request: DataRequest):
         validate_as_of(request.as_of, self.clock())
         self.calls, self.seen, self.started = 0, {}, time.monotonic()
+        if self.reuse_business_session:
+            self.wall_started = self.last_wall = self.clock()
+            self.wall_expired = False
         self.source_failures, self.source_retry_at = {}, {}
         self.duration_path = self.repository.path.parent / "market-request-duration.json"
         self.job_id = digest({"request": asdict(request), "at": self.clock().isoformat(),
@@ -817,7 +845,7 @@ class MarketUpdater:
                                         event_refresh_complete=event_refresh_complete)
                         security["event_issues"].extend(events.issues)
                         if (reuse is not None and not reused and event_refresh_complete
-                                and time.monotonic() - self.started < self.budget - 5
+                                and self._remaining_budget() > 5
                                 and events.state in {"READY", "CONFLICT"}
                                 and security["event_coverage"] in {"READY", "NOT_REQUESTED"}
                                 and all(item["state"] == "READY"

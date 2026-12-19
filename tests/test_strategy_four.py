@@ -167,12 +167,17 @@ def test_within_old_range_or_touching_bound_does_not_reenter(net, why):
     ({"extras":{"operating_support":"ONE_OFF"}}, "UPGRADE_OPERATING_SUPPORT_UNCONFIRMED"),
     ({"available_at":"2026-11-22T22:00:00+08:00"}, None),
 ])
-def test_upgrade_waits_for_comparability_recurring_profit_and_usable_time(change, reason):
+def test_new_upgrade_defers_uncertain_financials_and_respects_usable_time(change, reason):
     code = CODES[0]
     ctx = packet({code: security(upgraded(code, **change))})
     assert not intent(ctx)
     if reason:
-        assert reason in exclusion(ctx, code) and plan(ctx).state == "WAITING_INPUT"
+        assert reason in exclusion(ctx, code) and plan(ctx).state == "READY"
+        issue = plan(ctx).calculation["exclusions"][0]
+        assert issue["disposition"] == "NEW_CANDIDATE_REVIEW_PENDING" and issue["evidence"]
+        other = CODES[1]
+        mixed = packet({code: security(upgraded(code, **change)), other: security(upgraded(other))})
+        assert [order["code"] for order in intent(mixed, "BUY")] == [other]
 
 
 def test_date_only_same_day_old_guidance_needs_verified_order():
@@ -480,3 +485,25 @@ def test_linked_restating_announcements_require_every_original_and_allow_indepen
 def test_stated_years_alone_cannot_qualify_a_correction(text):
     from china_stock_sim.market.disclosure_text import extract
     assert "historical_only" not in extract([text], "历史会计差错更正", "CORRECTION")["financial_context"]
+
+
+def test_many_deferred_issuers_preserve_valid_buy_and_open_event_guard():
+    codes = [f"SH600{i:03d}" for i in range(101)]
+    rows = {code: security(upgraded(code, scope="PARENT_ONLY")) for code in codes}
+    rows[codes[-1]] = security(upgraded(codes[-1]))
+    decision = plan(packet(rows))
+    assert [order["code"] for order in decision.ordered_intents] == [codes[-1]]
+    assert len(decision.calculation["exclusions"]) == 100
+    opened = {"code": codes[0], "period_end": "2026-09-30", "status": "OPEN",
+              "event_id": "open", "publication_date": DAY, "trigger_available_at": CURRENT}
+    decision = plan(packet({codes[0]: rows[codes[0]]}, history=(opened,)))
+    assert decision.state == "WAITING_INPUT" and not decision.ordered_intents
+
+
+def test_different_pdf_for_same_correction_is_not_an_alias():
+    code = CODES[0]
+    pair = [fact(code, key, DAY, category="CORRECTION", alias="same") for key in ("a", "b")]
+    pair[1][0]["document"]["pdf"]["_evidence_ref"]["sha256"] = "e"*64
+    ctx = packet({code: security(pair)})
+    assert exclusion(ctx, code) == {"DISCLOSURE_INPUT_PENDING"}
+    assert plan(ctx).state == "WAITING_INPUT"

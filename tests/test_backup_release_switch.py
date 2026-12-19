@@ -287,3 +287,47 @@ def test_invalid_lookup_cannot_authorize_another_receipt(object_book, monkeypatc
     result = object_book.verify_backup_step(saved['backup_id'], budget_seconds=60)
     assert result['state'] == 'READY' and not result['verification_progress']['reused_phases']
     assert hint.read_text() != bad_key
+
+
+def test_reviewed_local_import_split_preserves_rules_but_not_rebinding(monkeypatch):
+    owner = 'ledger/decision_evidence.py'
+    current = validator_sources.source_bytes(owner)
+    first = b'    from china_stock_sim.ledger.backup_links import identity as link_identity'
+    second = b'    from china_stock_sim.ledger.backup_links import owned_regular'
+    joined = first + b', owned_regular'
+    combined = current.replace(first + b'\n' + second, joined, 1)
+    assert combined != current
+    before = validator_sources.sealed_rules()
+    try:
+        monkeypatch.setitem(validator_sources._SOURCES, owner, combined)
+        validator_sources._sealed_rules.cache_clear()
+        assert validator_sources.rule_bytes(owner) == current
+        assert validator_sources.source_bytes(owner) == combined
+        assert validator_sources.sealed_rules() == before
+        changed = combined.replace(joined, joined + b' as other', 1)
+        monkeypatch.setitem(validator_sources._SOURCES, owner, changed)
+        validator_sources._sealed_rules.cache_clear()
+        assert validator_sources.rule_bytes(owner) == changed
+        assert validator_sources.sealed_rules() != before
+        literal = b"example = '''\n" + joined + b"\n'''"
+        assert validator_sources.normalized_rule_bytes(owner, literal) == literal
+    finally:
+        validator_sources._sealed_rules.cache_clear()
+
+
+def test_strict_document_hash_and_replay_keys_match_ledger():
+    for body in ({}, {'中文': [None, True, False, 9223372036854775808, '\t"\\', {'x': -7}]}):
+        assert decision_evidence._strict_document_digest(body) == digest(body)
+    for parts in (['binding', 'plans', 'S1', '含中文'], ['original', 'strategy_decisions', 'LLM', 'a"\n']):
+        assert backup_verification.hashlib.sha256(backup_verification._encoded(parts)).hexdigest() == digest(parts)
+
+
+@pytest.mark.parametrize('raw', [b'{"a":0,"a":1}', b'{"x":1.0}', b'{"x":NaN}', b'{"x":Infinity}'])
+def test_document_fast_digest_cannot_accept_invalid_json(tmp_path, raw):
+    expected = digest({'a': 1})
+    relative = f'data/plans/test/{expected}.json'
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    path.write_bytes(raw)
+    with pytest.raises(decision_evidence.LedgerError):
+        decision_evidence.read_business_document(tmp_path, {'path': relative, 'content_hash': expected})

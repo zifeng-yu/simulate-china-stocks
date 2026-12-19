@@ -382,6 +382,7 @@ def _rank_signals(expected, feeds, context, sessions, benchmark, start, end, set
                   held, orders, active, history, *, earlier=False):
     ranked, issues = [], []
     needed = set(sessions)
+    selected = context.input_bundle["strategy_four"].get("selected_new_issuers")
     for code, discovered in sorted(expected.items()):
         item = context.securities.get(code, {})
         if code in held or code in orders:
@@ -390,12 +391,29 @@ def _rank_signals(expected, feeds, context, sessions, benchmark, start, end, set
         if item.get("eligibility") == "EXCLUDED":
             issues.append({"code": code, "kind": "INELIGIBLE"})
             continue
-        if item.get("eligibility") != "READY":
-            issues.append({"code": code, "kind": "ELIGIBILITY_UNAVAILABLE"})
+        if (selected is not None and code not in selected and code not in active
+                and not item and len(selected) == 8 and len(set(selected)) == 8
+                and set(selected) <= expected.keys()):
+            issues.append({"code": code, "kind": "OUTSIDE_NEW_ISSUER_LIMIT",
+                           "evidence": sorted(discovered)})
             continue
         records, conflict, seen = feeds[code]
         if conflict or not discovered <= seen or item.get("disclosures", {}).get("state") != "READY":
             issues.append({"code": code, "kind": "DISCLOSURE_INPUT_PENDING"})
+            continue
+        # Only ordinary new entries can be deferred on incomplete market inputs.
+        # A missing original, conflict or protected event still needs review.
+        def market_issue(kind):
+            issue = {"code": code, "kind": kind}
+            if code not in active and all(
+                    r.category not in {"RISK", "WITHDRAWAL"} and not r.row.get("explicit_related")
+                    and not r.row.get("revises_observation_id")
+                    and (r.identity not in discovered or r.document is not None) for r in records):
+                issue.update(disposition="NEW_CANDIDATE_REVIEW_PENDING", evidence=sorted(discovered))
+            return issue
+
+        if item.get("eligibility") != "READY":
+            issues.append(market_issue("ELIGIBILITY_UNAVAILABLE"))
             continue
         historical = set()
         signal, reason = entry_signal(records, discovered, start, end, protected=code in active,
@@ -404,6 +422,16 @@ def _rank_signals(expected, feeds, context, sessions, benchmark, start, end, set
             issues.append({"code": code, "kind": "HISTORICAL_RESTATEMENT_ONLY",
                            "evidence": sorted(historical)})
         if not signal:
+            if (code not in active and reason in {
+                    "FINANCIAL_DOCUMENT_UNAVAILABLE", "CORRECTION_STAGE_UNCONFIRMED",
+                    "FINANCIAL_BASIS_UNCONFIRMED", "GUIDANCE_NOT_COMPARABLE",
+                    "TWO_REPORT_COMPARISONS_UNAVAILABLE", "UPGRADE_OPERATING_SUPPORT_UNCONFIRMED"}
+                    and all(r.category not in {"RISK", "WITHDRAWAL"} and not r.row.get("explicit_related")
+                            and not r.row.get("revises_observation_id")
+                            and (r.identity not in discovered or r.document is not None) for r in records)):
+                issues.append({"code": code, "kind": reason,
+                               "disposition": "NEW_CANDIDATE_REVIEW_PENDING", "evidence": sorted(discovered | historical)})
+                continue
             issues.append({"code": code, "kind": reason,
                            **({"evidence": sorted(historical)} if historical else {})})
             continue
@@ -415,7 +443,7 @@ def _rank_signals(expected, feeds, context, sessions, benchmark, start, end, set
             close = None
         turnover = _turnover(item, needed)
         if close is None or closing not in prices or previous not in prices or turnover is None:
-            issues.append({"code": code, "kind": "PRICE_OR_TURNOVER_PENDING"})
+            issues.append(market_issue("PRICE_OR_TURNOVER_PENDING"))
             continue
         if turnover < settings["min_median_turnover_yuan"]:
             issues.append({"code": code, "kind": "LOW_TURNOVER"})
@@ -446,7 +474,7 @@ def _rank_signals(expected, feeds, context, sessions, benchmark, start, end, set
             continue
         price = _quote(item, close, "BUY", settings, original_limit=original)
         if price is None:
-            issues.append({"code": code, "kind": "BUY_QUOTE_UNAVAILABLE"})
+            issues.append(market_issue("BUY_QUOTE_UNAVAILABLE"))
             continue
         ranked.append({"code": code, "mode": signal["mode"], "improvement": signal["improvement"],
                        "rank_improvement": min(signal["improvement"], settings["ranking_growth_cap"]),
@@ -465,6 +493,10 @@ _WAITING = {"ELIGIBILITY_UNAVAILABLE", "DISCLOSURE_INPUT_PENDING", "CURRENT_NOTI
             "BUY_QUOTE_UNAVAILABLE", "PRIOR_EVENT_TIME_UNCONFIRMED", "OPEN_EVENT_CHANGED",
             "TWO_REPORT_COMPARISONS_UNAVAILABLE",
             "UPGRADE_OPERATING_SUPPORT_UNCONFIRMED"}
+
+
+def _requires_input(issue):
+    return issue["kind"] in _WAITING and issue.get("disposition") != "NEW_CANDIDATE_REVIEW_PENDING"
 
 
 def plan(context: PlanningContext) -> StrategyDecision:
@@ -591,7 +623,7 @@ def _plan(context):
     if use_earlier:
         older_ranking, older_exclusions = [], []
         if (earlier and expected is not None and not reasons and nav > 0
-                and not any(issue["kind"] in _WAITING for issue in exclusions)):
+                and not any(_requires_input(issue) for issue in exclusions)):
             # An earlier unresolved filing may be considered later. Only fully proved new
             # issuers can consume vacant slots after all current-window candidates.
             eligible = {code: ids for code, ids in earlier.items()
@@ -636,7 +668,7 @@ def _plan(context):
         intents.append({"code": code, "side": "BUY", "reason": candidate["mode"],
                         "quantity": quantity, "limit_price": price, "event_id": event["event_id"],
                         "sizing": size})
-    reasons.extend(issue for issue in exclusions if issue["kind"] in _WAITING)
+    reasons.extend(issue for issue in exclusions if _requires_input(issue))
     audit = {**earlier_audit, "parameters": settings, "market_regime": regime, "discovery_start": current_start,
              "discovery_end": current_end, "discovery_complete": expected is not None,
              "holding_decisions": decisions, "ranking": ranked, "exclusions": exclusions,

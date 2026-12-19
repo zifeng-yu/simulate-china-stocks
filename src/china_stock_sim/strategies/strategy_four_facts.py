@@ -182,6 +182,8 @@ def notices(item, code, cutoff):
             fields = ("net_profit", "recurring_profit", "revenue", "operating_cash")
             corrections_agree = (current.category != "CORRECTION" or
                 current.document is not None and earlier.document is not None and
+                current.document.get("pdf", {}).get("_evidence_ref", {}).get("sha256") ==
+                earlier.document.get("pdf", {}).get("_evidence_ref", {}).get("sha256") and
                 current.document.get("financial_context") == earlier.document.get("financial_context") and
                 current.document.get("source_excerpt") == earlier.document.get("source_excerpt"))
             if (corrections_agree and current.period == earlier.period and current.category == earlier.category

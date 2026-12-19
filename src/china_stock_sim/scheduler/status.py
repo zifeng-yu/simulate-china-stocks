@@ -6,7 +6,6 @@ import re
 import stat
 import subprocess
 from datetime import date, datetime, time
-from functools import lru_cache
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -18,7 +17,7 @@ from china_stock_sim.market.service import MarketDataService
 
 from .evening_history import MAX_TARGETS, read_outcomes
 from .planning import automatic_window, evening_due_at, plan_schedule
-from .state import WorkflowJournal
+from .state import WorkflowJournal, _seal_digest
 
 TZ = ZoneInfo('Asia/Shanghai')
 PHASES = {'calendar', 'data', 'month_end', 'input_review', 'recovery', 'settlement',
@@ -146,7 +145,7 @@ def _result(value):
         out['issue_counts'] = {k: v for k, v in value['issue_counts'].items()
                                if _reason(k) and type(v) is int and v > 0}
     phase = value.get('verification_phase')
-    if phase in {'core', 'members', 'strategy', 'closure', 'final', 'complete', 'cached'}:
+    if phase in {'core', 'members', 'strategy', 'closure', 'final', 'complete', 'cached', 'restore'}:
         out['verification_phase'] = phase
     raw = value.get('verification_progress')
     if isinstance(raw, dict):
@@ -1029,36 +1028,6 @@ def _capture_observation(root, identity, cap, expectation, rules, now):
     return {**outcome, 'verification_state':'CURRENT', 'current_verified_at':checked.isoformat()}
 
 
-@lru_cache(maxsize=256)
-def _seal_digest(path, marker, attested):
-    import hashlib
-    import stat
-    if not stat.S_ISREG(path.lstat().st_mode):
-        raise ValueError('seal is not a regular file')
-    with path.open('rb') as stream:
-        checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
-        if attested:
-            if attested != checksum:
-                raise ValueError('sealed manifest digest changed')
-            # The positive receipt authenticates these exact bytes. Read the
-            # canonical writer's outer identifier and final status without
-            # expanding thousands of fully authenticated original-file entries.
-            stream.seek(0)
-            first = stream.read(1024)
-            stream.seek(max(0, marker[2] - 1024))
-            last = stream.read(1024)
-            identity = re.match(rb'\s*\{\s*"backup_id"\s*:\s*"(daily-workflow-[0-9a-f]{64})"\s*,', first)
-            if identity and re.search(rb'"state"\s*:\s*"COMPLETE"\s*\}\s*$', last):
-                return identity.group(1).decode('ascii'), checksum
-        # An unverified or differently ordered historical manifest needs its
-        # own structural read before making even a seal-only statement.
-        stream.seek(0)
-        manifest = json.load(stream)
-    if not isinstance(manifest, dict) or manifest.get('state') != 'COMPLETE':
-        raise ValueError('seal has no completed manifest')
-    return manifest.get('backup_id'), checksum
-
-
 def _evening(settings, raw, phases, accounts, day, target, now, optional):
     if not day or not target or not optional or not accounts:
         return {}
@@ -1211,7 +1180,10 @@ def _evening(settings, raw, phases, accounts, day, target, now, optional):
     versions = sorted([[a['account_id'], a.get('account_revision'), a.get('report_revision')] for a in accounts])
     for capture in captures:
         capture['current_revision'] = capture.get('versions') == versions
-    counts = {'contract': 'CURRENT_ARCHIVE_RECEIPTS', 'verification_rules_digest': rules, 'total': len(captures),
+    deferred = WorkflowJournal(settings).historical_rechecks(raw, target) if rules and expected else set()
+    on_demand = sum(c['backup_id'] in deferred and c['seal_confirmed']
+                    and c['verification_state'] == 'RULES_CHANGED' and not c['current_revision'] for c in captures)
+    counts = {'on_demand': on_demand, 'contract': 'CURRENT_ARCHIVE_RECEIPTS', 'verification_rules_digest': rules, 'total': len(captures),
               'unsealed': sum(not c['seal_confirmed'] for c in captures),
               'verified': sum(c['verification_state'] == 'CURRENT' for c in captures),
               'historical_pending': sum(bool(c['historical_verified_at']) and c['verification_state'] != 'CURRENT' for c in captures)}
@@ -1418,7 +1390,18 @@ def build_status(settings, *, now=None, journal=None, calendar=None, ledger_fact
             if activity:
                 current['label'] = '补采数据 · ' + activity
     elif current['state'] == 'RUNNING':
-        activity = active_delivery_verification(settings, raw, current, now)
+        # The weekly drill is separate from daily delivery. This projection
+        # never grants the readiness probe a safe writer exemption.
+        attempt = raw['runs'][raw['current']]['attempts'][-1]
+        steps = attempt.get('steps') or []
+        step = steps[-1] if isinstance(steps, list) and steps and isinstance(steps[-1], dict) else {}
+        began = _instant(step.get('recorded_at'))
+        if (step.get('state') == 'RUNNING' and began and _instant(current['started_at']) <= began <= now
+                and step.get('step_id') == 'backup-weekly:' + began.astimezone(TZ).strftime('%G-W%V')):
+            activity = {'phase': 'backup_weekly', 'label': '正在执行账本周检与恢复演练',
+                        'phase_started_at': began.isoformat()}
+        else:
+            activity = active_delivery_verification(settings, raw, current, now)
         current.update(activity or {'label': '后台运行中，当前阶段尚未明确'})
 
     optional = None

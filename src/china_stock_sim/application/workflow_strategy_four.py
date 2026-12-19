@@ -89,20 +89,66 @@ def _settle(workflow, account, day, schedule, download):
     return {**settled, **counted}
 
 
+def _windows(workflow, account, day, target, now):
+    policy = workflow.ledger.get_account_policy(account, target)["policy"]
+    size = policy.get("parameters", {}).get("discovery_sessions", 3)
+    if size not in (3, 5):
+        raise ValueError("策略四发现期无效")
+    for count in ((5, 3) if size == 5 else (3,)):
+        window = workflow.market.calendar_operation("window", day, size=count, knowledge_cutoff=now.isoformat())
+        if window.ready and len(window.data) == count and window.data[-1] == day:
+            return size, window.data[-3], window.data[0] if count == 5 else None
+    return size, None, None
+
+
+def _supplement(workflow, primary, earlier, now, seconds):
+    """Use the independent closed-day quota only after primary coverage is ready."""
+    if not earlier:
+        return {}
+    end = date.fromisoformat(primary) - timedelta(days=1)
+    if (end - date.fromisoformat(earlier)).days >= 10:
+        return {"state": "SKIPPED", "reason": "EARLIER_WINDOW_TOO_WIDE"}
+    try:
+        collector = DisclosureCollector(workflow.root, clock=workflow.clock)
+        gaps = []
+        cursor = date.fromisoformat(earlier)
+        while cursor <= end:
+            token = cursor.isoformat()
+            for market in ("SH", "SZ"):
+                if not collector.store.current_coverage(market, token, token, now, verify=True):
+                    gaps.append({"market": market, "date": token})
+            cursor += timedelta(days=1)
+        if not gaps:
+            return {"state": "COMPLETE", "missing_windows": []}
+        budget = min(45, seconds - DECISION_RESERVE - 15, _budget(workflow) - DECISION_RESERVE - 15)
+        if budget < 31:
+            return {"state": "PARTIAL", "missing_windows": gaps, "reason": "DECISION_RESERVE"}
+        result = collector.prewarm(start=earlier, end=end.isoformat(), download=True,
+            budget_seconds=budget, monotonic_deadline=min(workflow.deadline, monotonic()+budget))
+        return {k: result[k] for k in ("state", "reason", "missing_windows", "round") if k in result}
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        return {"state": "PARTIAL", "reason": "EARLIER_SOURCE_PENDING"}
+
+
 def _collect(workflow, account, day, target, seconds, *, prepare_only=False):
     book = workflow.ledger
     needed = book.required_market_inputs(account, day)
     known = workflow._now()
-    window = workflow.market.calendar_operation(
-        "window", day, size=3, knowledge_cutoff=known.isoformat()
-    )
-    if not window.ready or len(window.data) != 3:
+    size, primary, earlier = _windows(workflow, account, day, target, known)
+    if not primary:
         return {}
     snapshot = book.report_snapshot(account, target, mode="recent")
     current = resume(book, workflow.root, snapshot, target, day, known)
-    holding_start, _ = holding_window_start(window.data[0], current.get("prior_plan"))
+    holding_start, _ = holding_window_start(primary, current.get("prior_plan"))
     opened = tuple(event["code"] for event in current["entry_history"] if event["status"] == "OPEN")
     collector = DisclosureCollector(workflow.root, clock=workflow.clock)
+    extra = {}
+    if earlier and not prepare_only and _directory_gaps(workflow, primary, known) == []:
+        began = monotonic()
+        extra = _supplement(workflow, primary, earlier, known, seconds)
+        seconds = max(0, int(seconds - (monotonic() - began)))
+        if seconds < 31:
+            return {"earlier_preflight": extra, "collection_reason": "DECISION_RESERVE"}
     result = collector.run(
         as_of=day,
         target=target,
@@ -114,7 +160,7 @@ def _collect(workflow, account, day, target, seconds, *, prepare_only=False):
         pending_ranges=tuple(PendingEventRange(**row) for row in needed["pending_event_ranges"]),
         download=True,
         download_market=not prepare_only,
-        discovery_sessions=book.get_account_policy(account, target)["policy"].get("parameters", {}).get("discovery_sessions", 3),
+        discovery_sessions=size,
         budget_seconds=seconds,
         monotonic_deadline=workflow.deadline,
     )
@@ -133,6 +179,10 @@ def _collect(workflow, account, day, target, seconds, *, prepare_only=False):
         remaining = 0
     return {
         "collection_state": result["state"],
+        "discovery_sessions": size,
+        "primary_start": primary,
+        "earlier_start": earlier,
+        "earlier_preflight": extra,
         "collection_reason": result.get("reason"),
         "required_evidence": required_evidence(result, getattr(collector, "state", {}), target, workflow._now()),
         **({"earlier_collection": progress["earlier_collection"]} if progress.get("earlier_collection") else {}),
@@ -157,12 +207,42 @@ def _collect(workflow, account, day, target, seconds, *, prepare_only=False):
         "disclosure_bytes": counts.get("directory_received_bytes", 0)
         + counts.get("pdf_received_bytes", 0),
         "requests_this_run": (
-            counts.get("directories", 0)
+            (extra.get("round") or {}).get("directories", 0) + counts.get("directories", 0)
             + counts.get("pdf_count", 0)
             + (result.get("reused_market_update") or {}).get("requests", 0)
             + (progress.get("earlier_collection") or {}).get("requests", 0)
         ),
     }
+
+
+def _directory_gaps(workflow, start, now):
+    """Check every required daily seal before trusting a completed checkpoint."""
+    collector = DisclosureCollector(workflow.root, clock=workflow.clock)
+    first = date.fromisoformat(start)
+    days = (now.date() - first).days
+    if not 0 <= days <= 14:
+        return None
+    result = []
+    venues = [m for m in ("SH", "SZ") if not collector.store.current_coverage(
+        m, start, now.date().isoformat(), now, verify=True)]
+    for offset in range(days + 1):
+        token = (first + timedelta(days=offset)).isoformat()
+        for market in venues:
+            if not collector.store.current_coverage(market, token, token, now, verify=True):
+                result.append({"market": market, "date": token})
+    return result
+
+
+def _reusable_binding(book, account, target):
+    """A stale proposal needs fresh evidence too, especially after midnight."""
+    binding = book.get_strategy_decision_binding(account, decision_id=decision_identity(account, target))
+    if not binding or binding["state"] == "WAITING_INPUT":
+        return None
+    if binding["state"] in {"PREPARED", "PROPOSED"}:
+        row = book.get_strategy_decision(account, target_session=target)
+        if not row or row["account_revision"] != book.revision_state(account)["account_revision"]:
+            return None
+    return binding
 
 
 def prepare_evening(workflow, day, target, *, resume_slice=False):
@@ -182,13 +262,18 @@ def prepare_evening(workflow, day, target, *, resume_slice=False):
     if not start or start > target:
         return
     path = workflow.root / "data/state/disclosures" / f"target-{target}.json"
-    if book.get_strategy_decision_binding(account, decision_id=decision_identity(account, target)):
+    if _reusable_binding(book, account, target):
         return {"decision_ready": True}
     if path.exists():
         state = state_value(path, {})
         previous = state.get("last_result") or {}
         if state.get("as_of") == day and state.get("status") == "COMPLETE" and state.get("end") == workflow._now().date().isoformat():
-            return {"decision_ready": True}
+            now = workflow._now()
+            _, primary, earlier = _windows(workflow, account, day, target, now)
+            if (primary and previous.get("start") == primary
+                    and (state.get("scope") or {}).get("earlier_start") == earlier
+                    and _directory_gaps(workflow, primary, now) == []):
+                return {"decision_ready": True}
         if not resume_slice:
             return
         retry = previous.get("next_retry_at")
@@ -228,7 +313,10 @@ def _coverage_guard(workflow, account, day, target):
     if (not window.ready or len(window.data) != 3 or window.data[-1] != day
             or not following.ready or following.data != target):
         return None
-    wait = collector.exhausted_wait(state, window.data[0], now)
+    size, primary, earlier = _windows(workflow, account, day, target, now)
+    if primary != window.data[0]:
+        return None
+    wait = collector.exhausted_wait(state, primary, now)
     if not wait:
         return None
     revision = book.revision_state(account)
@@ -238,7 +326,7 @@ def _coverage_guard(workflow, account, day, target):
         return None
     stat = workflow.settings.database.stat()
     key = policy_digest([account, day, target, revision, current, policy["policy_hash"],
-                         stat.st_dev, stat.st_ino, window.data, now.date().isoformat(), wait,
+                         stat.st_dev, stat.st_ino, size, earlier, window.data, now.date().isoformat(), wait,
                          options(workflow.settings), workflow.settings.raw["execution"]])
     return key, wait
 
@@ -303,9 +391,7 @@ def _plan(workflow, account, day, target, download):
         )
     collection = {}
     # Prepared or proposed decisions already bind their own inputs; recovery must not spend a fresh batch.
-    existing = book.get_strategy_decision_binding(
-        account, decision_id=decision_identity(account, target)
-    )
+    existing = _reusable_binding(book, account, target)
     guard = None
     wait_key = f"s4-coverage:{account}:{target}"
     if not existing and download and workflow.scheduled and workflow.settings.raw["market"]["enabled"]:
@@ -341,6 +427,26 @@ def _plan(workflow, account, day, target, download):
             and download and workflow.settings.raw["market"]["enabled"]
             and (seconds := _budget(workflow, cutoff)) > DECISION_RESERVE):
         collection = _collect(workflow, account, day, target, seconds)
+        # Recheck the actual daily proofs, even for an unchanged checkpoint.
+        # At most one continuation, inside the original deadline and provider backoff.
+        if workflow.scheduled and not existing:
+            now = workflow._now()
+            _, primary, _ = _windows(workflow, account, day, target, now)
+            if primary:
+                gaps = _directory_gaps(workflow, primary, now)
+                if gaps is not None:
+                    collection["missing_windows"] = gaps
+                left = _budget(workflow, cutoff)
+                recoverable = collection.get("blocker") in {"DOCUMENT_PENDING", "MARKET_INPUT_NOT_COMPLETE"}
+                if (left >= DECISION_RESERVE + 15 and (gaps or recoverable) and collection.get("advanced")
+                        and not collection.get("next_retry_at") and not collection.get("source_cooldowns")
+                        and collection.get("collection_state") == "PARTIAL"):
+                    prior = collection
+                    collection = _collect(workflow, account, day, target, min(left, seconds))
+                    for key in ("requests_this_run", "disclosure_pdf_requests", "disclosure_bytes"):
+                        collection[key] = prior.get(key, 0) + collection.get(key, 0)
+                    collection["advanced"] = True
+                    collection["preflight_retry"] = True
         if collection.get("advanced") or collection.get("requests_this_run"):
             result = None
     if result is None:
@@ -498,16 +604,17 @@ def report_planning_status(settings, ledger, journal, target, now):
     return {"account": account, "target": target, "state": state, "gaps": gaps}
 
 
-def _daytime_prewarm(workflow, day):
+def _daytime_prewarm(workflow, day, target=None):
     now = workflow._now()
     if (not workflow.scheduled or not workflow.settings.raw["market"]["enabled"]
             or not 9 <= now.hour < 18 or _budget(workflow) < DECISION_RESERVE + 31):
         return {}
-    window = workflow.market.calendar_operation("window", day, size=3, knowledge_cutoff=now.isoformat())
-    if not window.ready or len(window.data) != 3:
+    account = options(workflow.settings)[0]
+    _, primary, earlier = _windows(workflow, account, day, target or now.date().isoformat(), now)
+    if not primary:
         return {}
     end = now.date() - timedelta(days=1)
-    first = date.fromisoformat(window.data[0])
+    first = date.fromisoformat(earlier or primary)
     collector = DisclosureCollector(workflow.root, clock=workflow.clock)
     # Each prewarm call still consumes at most ten finished dates. Walk forward
     # across a long closure using published directory evidence as the cursor.
@@ -555,7 +662,7 @@ def optional_round(workflow, primary, download):
                     prewarm = {}
                     if download:
                         try:
-                            prewarm = _daytime_prewarm(workflow, day)
+                            prewarm = _daytime_prewarm(workflow, day, target)
                         except (RuntimeError, ValueError, OSError):
                             prewarm = {"prewarm_state": "UNAVAILABLE"}
                     result = _work(workflow, account, primary, download)

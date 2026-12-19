@@ -477,3 +477,31 @@ def test_old_pending_rebinds_physical_identity_once_for_shared_archive(identity_
     assert calls.count(pair['archive_path']) == calls.count(pair['manifest_path']) == 1
     assert not any(path.exists() for path in raws)
     assert archive.verify_archive(root, pair['archive_path'])['state'] == 'READY'
+
+
+def test_homepage_success_needs_both_maintenance_receipts_and_intact_log():
+    rows = [{'event': 'START', 'scheduled': True}]
+    for stage, outcome in [('homepage.refresh', 'DASHBOARD_PUBLISHED'),
+                           ('runtime.archive', 'COMPLETE'), ('runtime.maintenance', 'SKIPPED')]:
+        rows += [{'event': 'STAGE_START', 'stage': stage, 'stage_id': stage},
+                 {'event': 'STAGE_END', 'stage': stage, 'stage_id': stage, 'result': {'state': outcome}}]
+        if stage.startswith('runtime.'):
+            rows.append({'event': 'EVENT', 'kind': stage.split('.')[1], 'status': outcome})
+    rows.append({'event': 'END', 'exit_code': 0, 'dropped_events': 0,
+                 'result_state': 'DASHBOARD_PUBLISHED'})
+
+    def status(items):
+        raw = b''.join(identity.encode(dict(row, sequence=i, task=row.get('task', 'homepage'),
+                       invocation_id=INVOCATION, recorded_at=NOW.isoformat()))
+                       for i, row in enumerate(items, 1))
+        return retention._log_status(raw, set(), None)[0]
+
+    assert status(rows) is None
+    for index, change in [(0, {'task': 'workflow'}), (2, {'exception': 'ERROR'}),
+                          (4, {'result': {'state': 'PARTIAL'}}), (5, {'status': 'FAILED'}),
+                          (7, {'stage_id': 'other'}), (8, {'status': 'WAITING'}),
+                          (-1, {'exit_code': 2}), (-1, {'dropped_events': 1})]:
+        altered = rows.copy()
+        altered[index] = {**rows[index], **change}
+        assert status(altered) == 'UNRESOLVED_FAILURE'
+    assert status(rows[:8] + rows[9:]) == 'UNRESOLVED_FAILURE'

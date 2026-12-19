@@ -321,7 +321,11 @@ def _timeline(status, nodes):
                     historical_pending = sum(bool(cap.get('verified_at')) and cap.get('verification_state') != 'CURRENT'
                                              for cap in captures)
                     counts = f'本周期 {total} 份 · 现行复验总数待核'
-                sealed_pending = total - unsealed - verified
+                on_demand = totals.get('on_demand', 0) if current_contract else 0
+                sealed_pending = total - unsealed - verified - on_demand
+                if on_demand:
+                    counts += f' · {on_demand} 份历史修订恢复时复验'
+                    historical_pending = max(0, historical_pending - on_demand)
                 if sealed_pending and current_contract:
                     counts += f' · {sealed_pending} 份已封口待复验'
                 if historical_pending:
@@ -740,7 +744,7 @@ def render_home(status, *, scope='local', cloud_publication=None):
             slot = datetime.fromisoformat(publication['scheduled_for'])
             if slot.tzinfo is not None and slot.minute in (0, 30) and slot.second == slot.microsecond == 0:
                 publication = {**publication, 'next_regular_at': (slot + timedelta(minutes=30)).isoformat(),
-                               'outstanding_slot': (publication['scheduled_for'] if publication.get('state') in {'RETRY_WAIT', 'DUE'} else None)}
+                               'outstanding_slot': (publication['scheduled_for'] if publication.get('state') in {'RETRY_WAIT', 'DUE', 'WAITING_WAKE'} else None)}
         except (TypeError, ValueError):
             pass
     if scope == 'cloud':
@@ -756,6 +760,8 @@ def render_home(status, *, scope='local', cloud_publication=None):
                          else '云端尚未启用')
         publish_detail = ('关机或离线恢复后，只补最新已到时点一次；同一时点成功后不重复。' if configured
                           else '等待配置服务器。云端只展示静态页面和必要数据，交易程序仍在本机运行。')
+        if publication.get('state') == 'WAITING_WAKE':
+            publish_detail += ' 系统仍在睡眠，暂缓上传。唤醒后在下次调度补传最新时槽。'
         pub_rows = (f'<div><dt>最近成功上传所属时槽</dt><dd>{_date(publication.get("last_success_slot"))}</dd></div>'
                     f'<div><dt>成功包记录时刻</dt><dd>{_date(publication.get("last_success_at"))}</dd></div>')
         for title, key in [('上次成功确认时间', 'confirmed_at'), ('已到待补时槽', 'outstanding_slot'), ('失败完成', 'last_failure_at'),

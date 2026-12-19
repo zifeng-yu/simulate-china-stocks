@@ -478,11 +478,11 @@ def test_idle_delivery_expands_local_slice_but_preserves_financial_boundary(sett
     app.ledger.verify_backup_step = verify
     assert app._backup_budget() == 117.
     app._verify_sealed_deliveries({'state': 'COMPLETE', 'session': DAY})
-    assert budgets == [297.]
+    assert budgets == [397.]
     app.journal.expect_archive_verification('other', NOW)
     app.planning_deadline = datetime.fromisoformat(NOW) + timedelta(seconds=70)
     app._verify_sealed_deliveries({'state': 'COMPLETE', 'session': DAY})
-    assert budgets == [297., 67.]
+    assert budgets == [397., 67.]
 
 
 def test_interrupted_seal_records_earliest_proven_confirmation_without_backdating(settings):
@@ -1323,3 +1323,106 @@ def test_same_sealed_cursor_yields_only_its_spent_slice(settings, monkeypatch, c
     if markers:
         assert markers[0]['result']['reason'] == 'CURRENT_SLICE_CHECKPOINTED'
         assert app.journal.get_task('backup-verify:' + bid)['next_retry_at'] is None
+
+
+def test_idle_share_and_short_tail_defer_without_cooldown(settings, monkeypatch):
+    from china_stock_sim.application import workflow
+    assert [workflow.idle_delivery_seconds(*pair) for pair in
+            [(3600, 1), (3600, 5), (100, 8)]] == [900, 720, 60]
+    app = application(settings)
+    monkeypatch.setattr(workflow, 'monotonic', lambda: 100.)
+    app.scheduled = True
+    app.deadline = 111.
+    app.current_backup_id = 'current'
+    app.ledger.pending_workflow_backups = lambda: []
+    app.journal.expect_archive_verification('old', NOW)
+    app.ledger.verify_backup_step = lambda *a, **kw: pytest.fail('started short idle tail')
+    business = {'state': 'COMPLETE', 'session': DAY}
+    assert app._verify_sealed_deliveries(business) == business
+    assert app.journal.pending_archive_verifications(None, NOW) == ['old']
+
+
+def test_superseded_verified_capture_rule_rechecks_only(settings):
+    import hashlib
+    import json
+
+    from china_stock_sim.common.validator_sources import sealed_rules
+    from china_stock_sim.scheduler.state import WorkflowJournal
+
+    j = WorkflowJournal(settings)
+    day, target = '2038-01-04', '2038-01-05'
+    now = datetime.fromisoformat(day + 'T19:00:00+08:00')
+    ids = ['daily-workflow-' + policy_digest(i) for i in range(7)]
+    j.start('base', now=now)
+    j.context('base', now=now, business_session=day, target_session=target)
+    def manifest(key):
+        return json.dumps({'backup_id':key, 'state':'COMPLETE'}).encode()
+
+    for index, key in enumerate(ids):
+        versions = [[name, 28, 57+index] for name in ('LLM','S1','S1-LT','S4')]
+        folder = settings.root / 'data/backups/ledger' / key
+        folder.mkdir(parents=True)
+        (folder/'ledger.sqlite3').write_bytes(b'db')
+        (folder/'manifest.json').write_bytes(manifest(key))
+        j.expect_evening_capture(day, target, key, versions, now)
+        j.evening_delivery(day, target, key, now, versions=versions)
+        j.evening_delivery(day, target, key, now, sealed=True)
+        j.record_archive_verification(key, now, {'state':'READY','backup_id': key,
+            'manifest_sha256': hashlib.sha256(manifest(key)).hexdigest(),
+            'verification_rules_digest': policy_digest('old')}, 'base')
+    j.finish('base', now=now, state='COMPLETE')
+    original = j.read_current()['evenings'][target]['deliveries']
+    def queue():
+        return j.pending_archive_verifications(target, now)
+    assert queue() == [ids[-1]]
+    for key in ids:
+        j.save_task('backup-verify:'+key, now=now, state='WAITING', result={
+            'state':'WAITING','backup_id':key,'reason':'BACKUP_VERIFICATION_BUDGET_EXHAUSTED',
+            'recheck_target':target,'recheck_manifest_sha256':hashlib.sha256(manifest(key)).hexdigest()})
+    assert queue() == [ids[-1]]
+    j.start('schedule', now=now, metadata={'scheduled':True})
+    j.context('schedule', now=now, business_session=day, target_session=target)
+    assert all(j.get_task('backup-verify:'+key)['state']=='SKIPPED' for key in ids[:-1])
+    assert j.read_current()['evenings'][target]['deliveries'] == original
+    assert queue()==[ids[-1]]
+    assert j.pending_archive_verifications('2038-01-06', now)==[ids[-1]]
+    j.record_archive_verification(ids[-1], now, {'state':'READY','backup_id':ids[-1],
+        'manifest_sha256':hashlib.sha256(manifest(ids[-1])).hexdigest(),
+        'verification_rules_digest':policy_digest(sealed_rules())}, 'schedule')
+    assert queue()==[]
+    (settings.root/'data/backups/ledger'/ids[1]/'manifest.json').write_bytes(b'damaged')
+    (settings.root/'data/backups/ledger'/ids[2]/'failure.json').write_bytes(b'{}')
+    j.save_task('backup-verify:'+ids[3], now=now, state='FAILED', result={'reason':'INTEGRITY_ERROR'})
+    j.save_task('backup-verify:'+ids[4], now=now, state='WAITING', result={'reason':'BACKUP_EVIDENCE_CHANGED'})
+    assert set(queue())==set(ids[1:5])
+
+
+def test_weekly_progress_resumes_without_default_cooldown_and_stops_on_stall(settings):
+    now = datetime.fromisoformat("2026-12-19T12:00:00+08:00")
+    app = WorkflowApplication(settings, clock=lambda: now, test_mode=True)
+    app.scheduled = True
+    app.run_id = "weekly-resume"
+    app.journal.start(app.run_id, now=now)
+    app.deadline = monotonic() + 600
+    app.steps = []
+    key = "backup-weekly:2026-W51"
+
+    def pending(total, gained, **extra):
+        app.continuation_units = []
+        app._step(key, lambda: {
+            "state": "WAITING", "reason": "WEEKLY_CHECK_PENDING", "backup_id": "same",
+            "verification_phase": "strategy", **extra,
+            "verification_progress": {"units_completed": total, "units_this_call": gained},
+        })
+        return app.journal.get_task(key).get("next_retry_at")
+
+    assert not pending(9, 9)
+    assert app.continuation_units == [[key, 9, "strategy"]]
+    assert not pending(11, 2)
+    assert app.continuation_units == [[key, 11, "strategy"]]
+    assert pending(11, 2) and not app.continuation_units
+    key = "backup-weekly:2026-W52"
+    assert pending(11, 0) and not app.continuation_units
+    key = "backup-weekly:2026-W53"
+    retry = "2026-12-19T12:05:00+08:00"
+    assert pending(12, 1, next_retry_at=retry) == retry and not app.continuation_units

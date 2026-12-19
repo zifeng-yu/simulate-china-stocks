@@ -246,7 +246,7 @@ def evidence_manifest(repository, snapshot_ids, *, observation_ids=(), verified_
         # The parent's immutable JSON cannot prove its separate PDF is intact.
         from china_stock_sim.common.evidence_objects import verify
 
-        verify(repository.root, blob, max_bytes=6 * 1024 * 1024)
+        verify(repository.root, blob, max_bytes=12 * 1024 * 1024)
         info = blob['_evidence_ref']
         files[info['path']] = {'path': info['path'], 'sha256': info['stored_sha256'],
                                'kind': 'source_object'}
@@ -275,9 +275,9 @@ def evidence_manifest(repository, snapshot_ids, *, observation_ids=(), verified_
             raise CorruptData('导出期间快照发生变化')
         files[reference] = {'path': reference, 'sha256': checksum, 'kind': 'market_snapshot'}
     result = {'state': 'READY', 'snapshot_ids': identities,
-            'observation_ids': sorted(observations), 'files': [files[p] for p in sorted(files)],
+            'observation_ids': members, 'files': [files[p] for p in sorted(files)],
             'index_required': {'path': 'data/state/market.sqlite3',
-                               'observation_ids': sorted(observations)},
+                               'observation_ids': members.copy()},
             'read_only': True}
     if initial is not None and len(files) <= 4096 and len(observations) <= 16384 and _index_stamp(repository.path) == initial:
         payload = json.dumps(result, ensure_ascii=False, separators=(',', ':'))

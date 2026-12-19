@@ -61,6 +61,10 @@ class EvidenceChanged(LedgerError):
 
 
 def _json_value(value):
+    # Ordinary JSON leaves dominate decision documents. Subclasses still go
+    # through the full ledger type checks and conversion below.
+    if value is None or type(value) is str or type(value) is int or type(value) is bool:
+        return value
     if is_dataclass(value) and not isinstance(value, type):
         return _json_value(asdict(value))
     if isinstance(value, float):
@@ -135,17 +139,24 @@ def canonical(value, *, max_bytes=None):
     return ''.join(chunks)
 
 
+_FIELD_SEPARATORS = re.compile(r'[-_\s]')
+_SECRET_TOKEN = re.compile(r'(sk-[A-Za-z0-9_.-]{12,}|Bearer\s+\S+)', re.I)
+_SECRET_ASSIGNMENT = re.compile(r'(?:api[-_ ]?key|authorization|password)\s*[\\"\']?\s*[:=]', re.I)
+
+
 def reject_credentials(value):
     """Reject credential-bearing input before a write; never echo the rejected content."""
     # Validate once in place. Re-normalizing each subtree used to copy the same
     # execution evidence once per ancestor and amplify garbage collection.
-    if is_dataclass(value) and not isinstance(value, type):
+    if value is None or type(value) is int or type(value) is bool:
+        return
+    if type(value) is not str and is_dataclass(value) and not isinstance(value, type):
         value = asdict(value)
     if isinstance(value, dict):
         for key, item in value.items():
             if not isinstance(key, str):
                 raise LedgerError('INVALID_INPUT', '字段名必须是字符串')
-            normalized = re.sub(r'[-_\s]', '', key).lower()
+            normalized = _FIELD_SEPARATORS.sub('', key).lower()
             if normalized in {'apikey', 'authorization', 'password'}:
                 raise LedgerError('INVALID_INPUT', '账本输入禁止包含凭据字段')
             reject_credentials(item)
@@ -153,9 +164,9 @@ def reject_credentials(value):
         for item in value:
             reject_credentials(item)
     elif isinstance(value, str):
-        if re.search(r'(sk-[A-Za-z0-9_.-]{12,}|Bearer\s+\S+)', value, re.I):
+        if _SECRET_TOKEN.search(value):
             raise LedgerError('INVALID_INPUT', '账本输入禁止包含密钥或授权头')
-        if re.search(r'(?:api[-_ ]?key|authorization|password)\s*[\\"\']?\s*[:=]', value, re.I):
+        if _SECRET_ASSIGNMENT.search(value):
             raise LedgerError('INVALID_INPUT', '账本文本禁止包含凭据赋值')
     else:
         _json_value(value)

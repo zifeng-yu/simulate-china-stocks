@@ -178,7 +178,7 @@ class StrategyFourApplication:
             row is None
             or row["state"] == "WAITING_INPUT"
             or (
-                row["state"] == "PREPARED"
+                row["state"] in {"PREPARED", "PROPOSED"}
                 and row["account_revision"]
                 != self.ledger.revision_state(account_id)["account_revision"]
             )

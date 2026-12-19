@@ -14,7 +14,7 @@ MAX_PAGES = 16
 MAX_TEXT = 16_000
 MAX_STATEMENT_PAGE = 512
 STATEMENT_PAGES = 3
-EXTRACTOR_VERSION = 5
+EXTRACTOR_VERSION = 8
 METRICS = {
     "net_profit": r"归属于(?:上市公司|本公司|母公司)(?:的)?(?:(?:股东|所有者)(?:的)?)?净利润",
     "recurring_profit": r"(?:归属于(?:上市公司|本公司|母公司)(?:的)?(?:股东|所有者)(?:的)?)?"
@@ -41,6 +41,25 @@ class _SourcePage(str):
         value = super().__new__(cls, text)
         value.number = number
         return value
+
+
+def scan_pages(raw, timeout):
+    """Offline Vision only. The source is constant, the untrusted PDF is stdin."""
+    if sys.platform != "darwin" or len(raw) > PDF_BYTES or not raw.startswith(b"%PDF-"):
+        raise ValueError("OCR_UNAVAILABLE")
+    try:
+        proc = subprocess.run(["/usr/bin/swift", "-e", _VISION], input=raw,
+                              capture_output=True, timeout=timeout, check=False)
+        if proc.returncode:
+            raise ValueError("OCR_UNAVAILABLE")
+        rows = json.loads(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        raise ValueError("OCR_UNAVAILABLE") from exc
+    if (not isinstance(rows, list) or not 1 <= len(rows) <= MAX_PAGES
+            or any(not isinstance(v, str) or len(v) > MAX_TEXT for v in rows)
+            or not any(v.strip() for v in rows)):
+        raise ValueError("OCR_EMPTY")
+    return [_SourcePage(text, i) for i, text in enumerate(rows, 1)]
 
 
 def pdf_pages(raw, timeout):
@@ -416,6 +435,35 @@ def extract(pages, title, category):
             context["document_role"] = "REVISED_REPORT"
         elif category == "CORRECTION":
             body = "".join(texts)
+            if (title.endswith("关于前期会计差错更正及追溯调整的公告")
+                    and len(texts) < MAX_PAGES and all(t and len(p) < MAX_TEXT for t, p in zip(texts, pages))):
+                from china_stock_sim.market.disclosure_multi_period import statement
+
+                multi = statement(body)
+                if multi:
+                    context["multi_statement"] = multi
+            # A historical allocation is not the reporting period for an earnings signal.
+            moves = set(re.findall(
+                r"原分摊至(20[0-9]{2})[—–至-](20[0-9]{2})年度的?累计影响(?:金额|数)"
+                r"统一调整(?:计入|至)(20[0-9]{2})年度", body))
+            if len(moves) == 1:
+                first_year, last_year, booked = moves.pop()
+                if first_year <= last_year < booked:
+                    tables = sorted(set(re.findall(
+                        r"(20[0-9]{2})年度(?:合并|母公司)(?:财务)?报表调整如下[:：]", body)))
+                    unaffected = sorted(set(re.findall(
+                        r"本次更正对(20[0-9]{2})年财务报表数据无影响[。；]", body)))
+                    context["allocation_periods"] = {
+                        "original_start": first_year, "original_end": last_year,
+                        "adjustment_year": booked, "adjustment_tables": tables,
+                        "explicit_no_impact": unaffected, "statement_impact": "UNCONFIRMED"}
+            if "allocation_periods" in context and 0 < len(pages) < MAX_PAGES and all(
+                    t and len(p) < MAX_TEXT for t, p in zip(texts, pages)):
+                from china_stock_sim.market.disclosure_restatement import allocation_statement
+
+                proof = allocation_statement(body, context["allocation_periods"])
+                if proof:
+                    context["allocation_statement"] = proof
             originals = set(re.findall(
                 r"于(20\d{2})年(\d{1,2})月(\d{1,2})日披露了(?:公司)?《([^《》]{4,80})》", body))
             if len(originals) == 1:
@@ -488,6 +536,12 @@ def extract(pages, title, category):
         if statement:
             context.update(scope="CONSOLIDATED", restatement="UNSTATED", statement_basis=statement)
             restated = False
+    if (category == "CORRECTION" and context and (context.get("multi_statement")
+            or title.endswith("前期重大会计差错更正专项说明的审核报告")
+            or title.startswith("更正后的") and title.endswith("财务报表及附注"))):
+        # A single year on one table is not the period of the whole document.
+        fields = {}
+        context.update(period_end=None, review_reason="MULTIPLE_PERIODS")
     return {"extractor_version": EXTRACTOR_VERSION,
             "period_end": context["period_end"] if context else None, "financial_context": context,
             "fields": fields,
@@ -529,3 +583,26 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+_VISION = r'''import Foundation
+import PDFKit
+import Vision
+let data = FileHandle.standardInput.readDataToEndOfFile()
+guard let doc = PDFDocument(data:data) else { exit(2) }
+var result=[String]()
+for i in 0..<min(doc.pageCount,16) {
+    autoreleasepool {
+    let page = doc.page(at:i)!
+    let img = page.thumbnail(of:NSSize(width:1500,height:2000),for:.mediaBox)
+    guard let cg = img.cgImage(forProposedRect:nil,context:nil,hints:nil) else {exit(3)}
+    let req = VNRecognizeTextRequest()
+    req.recognitionLanguages = ["zh-Hans","en-US"]
+    req.recognitionLevel = .accurate
+    req.usesLanguageCorrection = false
+    do { try VNImageRequestHandler(cgImage:cg,options:[:]).perform([req]) } catch { exit(4) }
+    result.append(String((req.results ?? []).compactMap{$0.topCandidates(1).first?.string}.joined(separator:"\n").prefix(16000)))
+    }
+}
+FileHandle.standardOutput.write(try JSONEncoder().encode(result))
+'''

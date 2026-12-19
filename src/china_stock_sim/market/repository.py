@@ -104,8 +104,9 @@ class MarketRepository:
                 return selected.read(reference).body
             except (OSError, ValueError, TypeError) as exc:
                 raise CorruptData(f"源文件缺失或损坏: {reference}") from exc
-        self.validate_raw(reference)
-        return read_json(local_path(self.root, reference))
+        # Use the very object whose digest and dependencies passed. Reopening
+        # it here both repeated JSON decoding and introduced a replacement race.
+        return self._read_raw_tree(reference, set())
 
     @contextmanager
     def writer(self):
@@ -180,7 +181,9 @@ class MarketRepository:
         if self._raw_validation is not None:
             self._validated_raw(reference)
             return
-        seen = set() if _seen is None else _seen
+        self._read_raw_tree(reference, set() if _seen is None else _seen)
+
+    def _read_raw_tree(self, reference, seen):
         if reference in seen:
             return
         seen.add(reference)
@@ -192,7 +195,8 @@ class MarketRepository:
             if digest(content) != path.stem:
                 raise CorruptData("原始对象摘要不符")
             for dependency in content.get("dependencies", []):
-                self.validate_raw(dependency, seen)
+                self._read_raw_tree(dependency, seen)
+            return content
         except (OSError, ValueError) as exc:
             raise CorruptData(f"源文件缺失或损坏: {reference}") from exc
 
@@ -265,7 +269,7 @@ class MarketRepository:
                                        aware_time(origin["match_available_at"]) >
                                        aware_time(value["available_at"])))):
                         raise ValueError("备用正文来源或可用时点不一致")
-                    verify(self.root, raw["disclosure_blob"], max_bytes=6 * 1024 * 1024)
+                    verify(self.root, raw["disclosure_blob"], max_bytes=12 * 1024 * 1024)
                     historical = (value["payload"].get("financial_context") or {}).get("historical_only") or {}
                     if historical.get("attestation_ref"):
                         ref = historical["attestation_ref"]
@@ -282,7 +286,7 @@ class MarketRepository:
                                 or max(aware_time(support[key]) for key in ("fetched_at", "coverage_available_at", "published_at"))
                                 > aware_time(value["available_at"])):
                             raise ValueError("鉴证原件主体、日期或可用时间不符")
-                        verify(self.root, support["disclosure_blob"], max_bytes=6 * 1024 * 1024)
+                        verify(self.root, support["disclosure_blob"], max_bytes=12 * 1024 * 1024)
                 except (ValueError, KeyError, OSError) as exc:
                     raise CorruptData("公告正文原件缺失或损坏") from exc
             if value["kind"] == "event":
@@ -414,11 +418,20 @@ class MarketRepository:
             if connection is None and identities:
                 raise CorruptData("快照依赖的数据索引缺失")
             result, verified = [], {}
-            for identity in identities:
-                row = connection.execute("SELECT * FROM observations WHERE id=?", (identity,)).fetchone()
-                if row is None:
-                    raise CorruptData(f"快照事实缺失: {identity}")
-                result.append(self._decode(row, verified=verified))
+            # Keep the public order, duplicates and first failing ID. Each
+            # occurrence still passes the normal payload and raw-source checks.
+            if not isinstance(identities, (list, tuple)):
+                identities = list(identities)
+            for offset in range(0, len(identities), 512):
+                batch = identities[offset:offset + 512]
+                placeholders = ",".join("?" for _ in batch)
+                rows = {row["id"]: row for row in connection.execute(
+                    f"SELECT * FROM observations WHERE id IN ({placeholders})", batch)}
+                for identity in batch:
+                    row = rows.get(identity)
+                    if row is None:
+                        raise CorruptData(f"快照事实缺失: {identity}")
+                    result.append(self._decode(row, verified=verified))
             return result
 
     def save_state(self, table: str, identity: str, detail: dict):

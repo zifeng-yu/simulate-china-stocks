@@ -647,3 +647,111 @@ def test_six_capture_revisions_seal_and_restore_with_independent_progress(object
         with sqlite3.connect(restored / 'data/state/ledger.sqlite3') as db:
             ids = {json.loads(data).get('step') for (data,) in db.execute('select data from job_runs')}
             assert {i for i in ids if i and i.startswith('capture-')} == {f'capture-{i}' for i in range(index+1)}
+
+
+def test_archive_original_reuse_binds_destination_and_rejects_changes(tmp_path):
+    from types import SimpleNamespace
+    calls = []
+    row = {'id': 'item'}
+    def verify(name, rule='a', raw=b'original'):
+        root = tmp_path / name
+        root.mkdir()
+        (root / 'file').write_bytes(raw)
+        member = maintenance._verified_backup_file(root, 'file')
+        progress = SimpleNamespace(root=tmp_path, data={'binding': {'validator': rule}}, original_hits=0)
+        archive = verification.ArchiveStrategy(root, progress, {'file': member}, 'db', set())
+        def validate():
+            calls.append(name)
+            if raw != b'original':
+                raise ValueError('invalid document')
+            decision_evidence._unit_files(root, [member])
+        with decision_evidence.archive_unit_files(root) as captured:
+            archive.original('strategy_decisions', row, validate)
+        assert captured == {'file': member['file_identity']}
+        return progress.original_hits
+    assert verify('first') == 0
+    assert verify('second') == 1
+    with pytest.raises(ValueError, match='invalid document'):
+        verify('damaged', raw=b'corrupted')
+    assert verify('rule', rule='b') == 0
+    row['id'] = 'changed'
+    assert verify('row') == 0
+    assert calls == ['first', 'damaged', 'rule', 'row']
+
+
+def test_seal_rebind_unchanged_bytes_and_drop_only_changed_original(tmp_path):
+    import time
+    folder = tmp_path / 'data/backups/ledger/test/evidence'
+    folder.mkdir(parents=True)
+    progress = verification.Progress(tmp_path, 'test', time.monotonic()+60, {'backup_id':'test'})
+    data = progress.data
+    data['seal_byte_checks'] = {}
+    for name in ('one', 'two'):
+        path = folder / name
+        path.write_bytes(b'original')
+        rel = str(path.relative_to(tmp_path))
+        info = maintenance._verified_backup_file(tmp_path, rel)
+        data['guards'][rel] = info['file_identity']
+        data['seal_byte_checks'][rel] = [info['sha256'], info['file_identity']]
+        data['results']['original:'+name] = {'paths':[rel]}
+        progress.completed()
+        os.link(path, tmp_path / name)
+    progress.invalidate_changed()
+    assert progress.rebound == 2 and progress.invalidated_units == 0
+    (folder/'one').write_bytes(b'corrupted')
+    progress.invalidate_changed()
+    assert set(data['results']) == {'original:two'} and progress.invalidated_units == 1
+
+
+def test_strategy_position_resumes_after_last_completed_row_and_handles_holes(tmp_path):
+    import sqlite3
+    from types import SimpleNamespace
+    db = sqlite3.connect(':memory:')
+    db.row_factory = sqlite3.Row
+    db.execute('CREATE TABLE account_policies(account_id, id)')
+    db.executemany('INSERT INTO account_policies VALUES (?,?)', [('a', str(n)) for n in range(4)])
+    rows = verification.IndexRows(db, 'account_policies')
+    data = {'binding': {'validator':'a'}, 'results':{}}
+    progress = SimpleNamespace(root=tmp_path, data=data, reused=0, position_hits=0, before=lambda: None)
+    archive = verification.ArchiveStrategy(tmp_path/'evidence', progress, {}, 'db', set())
+    calls = []
+    def visit(key):
+        calls.append(key[1])
+        if len(calls) == 3:
+            raise verification.Paused
+        name = 'format:'+key[1]
+        data['results'][name] = True
+        return name
+    with pytest.raises(verification.Paused):
+        archive.walk('format', rows, visit)
+    progress.data = json.loads(json.dumps(data))
+    data = progress.data
+    archive.walk('format', rows, visit)
+    assert calls == ['0','1','2','2','3'] and progress.position_hits == 2
+    del data['results']['format:1']
+    archive.walk('format', rows, visit)
+    assert calls[-4:] == ['0','1','2','3']
+    db.close()
+
+
+def test_independent_archives_reuse_policy_but_reject_damaged_destination(object_book):
+    book = object_book
+    first = archive(book)
+    result = book.verify_backup_step(first['backup_id'], budget_seconds=60)
+    assert result['state'] == 'READY'
+    add_record(book, {'value': 'new'}, identity='second-capture')
+    second = book.backup(label='manual')
+    assert second['backup_id'] != first['backup_id']
+    cold(book, second)
+    result = book.verify_backup_step(second['backup_id'], budget_seconds=60)
+    assert result['state'] == 'READY'
+    assert result['verification_progress']['original_proof_hits'] > 0
+    folder = book.root / 'data/backups/ledger' / second['backup_id']
+    with verification.closing(verification.readonly_connection(folder / 'ledger.sqlite3')) as db:
+        rows = verification.IndexRows(db, 'account_policies')
+        path = folder / 'evidence' / rows[next(iter(rows))]['document']['path']
+    path.unlink()
+    path.write_bytes(b'{}')
+    cold(book, second)
+    assert book.verify_backup_step(second['backup_id'], budget_seconds=60)['state'] == 'INTEGRITY_ERROR'
+    assert book.verify_backup_step(first['backup_id'], budget_seconds=60)['state'] == 'READY'

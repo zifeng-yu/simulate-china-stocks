@@ -346,7 +346,7 @@ def _security(
     coverage = projection.read("event_coverage", code=code, start=sessions[0], end=as_of)
     price = projection.read("prices", code=code, start=sessions[0], end=as_of)
     disclosures = projection.read(
-        "disclosures", code=code, start=disclosure_start, end=end, limit=500
+        "disclosures", code=code, start=disclosure_start, end=end, limit=500, complete=True
     )
     raw, facts = _rows(price), meta.data if isinstance(meta.data, dict) else {}
     last = next((r for r in reversed(raw) if r.get("date") == as_of and r.get("code") == code), {})
@@ -467,7 +467,7 @@ def assemble_market(projection, target, day, positions, pending, event_state, ru
     # gaps stay visible and do not stop separately evidenced holding decisions.
     if (date.fromisoformat(end) - date.fromisoformat(start)).days <= 14:
         markets = {
-            market: projection.read("disclosures", market=market, start=start, end=end, limit=500)
+            market: projection.read("disclosures", market=market, start=start, end=end, limit=500, complete=True)
             for market in ("SH", "SZ")
         }
     else:
@@ -502,7 +502,7 @@ def assemble_market(projection, target, day, positions, pending, event_state, ru
         earlier_end = (date.fromisoformat(start) - timedelta(days=1)).isoformat()
         if (date.fromisoformat(earlier_end) - date.fromisoformat(earlier_start)).days <= 14:
             earlier = {venue: projection.read("disclosures", market=venue, start=earlier_start,
-                       end=earlier_end, limit=500) for venue in ("SH", "SZ")}
+                       end=earlier_end, limit=500, complete=True) for venue in ("SH", "SZ")}
         if len(earlier) == 2 and all(_readable(scope) for scope in earlier.values()):
             optional = {}
             for venue, scope in earlier.items():

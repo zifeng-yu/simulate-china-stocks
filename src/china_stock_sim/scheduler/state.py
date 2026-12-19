@@ -8,6 +8,7 @@ import re
 import tempfile
 from copy import deepcopy
 from decimal import Decimal
+from functools import lru_cache
 
 from china_stock_sim.common.fees import aware_time
 from china_stock_sim.common.wire import reject_credentials, to_wire
@@ -40,6 +41,36 @@ def legacy_capture_generation(scope, as_of=None):
         rows.append((key, row.get('versions'), row.get('sealed_at'), row.get('seal_confirmed_at'), verified, rules))
     stamp = [scope.get('expected_captures', {}), rows]
     return hashlib.sha256(json.dumps(stamp, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+@lru_cache(maxsize=256)
+def _seal_digest(path, marker, attested):
+    import hashlib
+    import stat
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError('seal is not a regular file')
+    with path.open('rb') as stream:
+        checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if attested:
+            if attested != checksum:
+                raise ValueError('sealed manifest digest changed')
+            # The positive receipt authenticates these exact bytes. Read the
+            # canonical writer's outer identifier and final status without
+            # expanding thousands of fully authenticated original-file entries.
+            stream.seek(0)
+            first = stream.read(1024)
+            stream.seek(max(0, marker[2] - 1024))
+            last = stream.read(1024)
+            identity = re.match(rb'\s*\{\s*"backup_id"\s*:\s*"(daily-workflow-[0-9a-f]{64})"\s*,', first)
+            if identity and re.search(rb'"state"\s*:\s*"COMPLETE"\s*\}\s*$', last):
+                return identity.group(1).decode('ascii'), checksum
+        # An unverified or differently ordered historical manifest needs its
+        # own structural read before making even a seal-only statement.
+        stream.seek(0)
+        manifest = json.load(stream)
+    if not isinstance(manifest, dict) or manifest.get('state') != 'COMPLETE':
+        raise ValueError('seal has no completed manifest')
+    return manifest.get('backup_id'), checksum
 
 
 def final_capture_candidates(scope):
@@ -507,13 +538,94 @@ class WorkflowJournal:
                                                    'reason': 'ARCHIVE_VERIFICATION_DUE'}})
             self._write(value)
 
+    def historical_rechecks(self, value, target):
+        """Only superseded, already verified captures can defer rule-only refresh."""
+        scope = value.get('evenings', {}).get(target, {})
+        finals = final_capture_candidates(scope)
+        if len(finals) != 1:
+            return set()
+        final = next(iter(finals))
+        rows = scope.get('deliveries', {})
+        declared = scope.get('expected_captures', {})
+        def sealed(key):
+            row = rows.get(key, {})
+            return (row.get('versions') and row['versions'] == declared.get(key, {}).get('versions')
+                    and (row.get('sealed_at') or row.get('seal_confirmed_at')))
+        if not sealed(final):
+            return set()
+        from china_stock_sim.common.policies import policy_digest
+        from china_stock_sim.common.validator_sources import sealed_rules
+        rules = policy_digest(sealed_rules())
+        skipped = set()
+        for key, row in rows.items():
+            if key == final or not sealed(key) or not row.get('verified_at'):
+                continue
+            receipt = row.get('verification_receipt') or {}
+            checksum = receipt.get('manifest_sha256')
+            if (receipt.get('state') != 'READY' or receipt.get('backup_id') != key
+                    or not re.fullmatch('[0-9a-f]{64}', checksum or '')
+                    or not re.fullmatch('[0-9a-f]{64}', receipt.get('verification_rules_digest') or '')):
+                continue
+            task = value.get('tasks', {}).get('backup-verify:' + key, {})
+            previous = task.get('result') or {}
+            if receipt['verification_rules_digest'] == rules and task.get('state') != 'WAITING':
+                continue
+            if task.get('state') == 'WAITING':
+                if (previous.get('recheck_target') != target
+                        or previous.get('recheck_manifest_sha256') != checksum
+                        or previous.get('reason') not in {'ARCHIVE_RECHECK_REGISTERED',
+                            'BACKUP_VALIDATOR_RELEASE_CHANGED', 'BACKUP_VERIFICATION_BUDGET_EXHAUSTED'}):
+                    continue
+            elif task and task.get('state') != 'COMPLETE' and not (
+                    task.get('state') == 'SKIPPED' and previous.get('reason') == 'SUPERSEDED_RULE_RECHECK'):
+                continue
+            if self._intact_capture_header(key, checksum):
+                skipped.add(key)
+        return skipped
+
+    def _intact_capture_header(self, key, checksum):
+        # Scheduling filter only. Restoration always verifies the entire archive.
+        from china_stock_sim.ledger.backup_links import owned_regular
+        from china_stock_sim.ledger.document_objects import file_identity
+        if not re.fullmatch('daily-workflow-[a-f0-9]{64}', key):
+            return False
+        try:
+            folder = owned_regular(self.settings.root, 'data/backups/ledger/' + key)
+            if any(os.path.lexists(folder / name) for name in
+                   ('failure.json', 'ledger.sqlite3-wal', 'ledger.sqlite3-shm', 'ledger.sqlite3-journal')):
+                return False
+            file_identity(owned_regular(folder, 'ledger.sqlite3'))
+            path = owned_regular(folder, 'manifest.json')
+            stamp = file_identity(path)
+            identity, digest = _seal_digest(path, tuple(stamp), checksum)
+            return (identity == key and digest == checksum
+                    and file_identity(owned_regular(folder, 'manifest.json')) == stamp)
+        except (ValueError, OSError, RecursionError):
+            return False
+
     def _register_current_archive_rechecks(self, value, evening, target, run_id, now):
         """Hand off the current batch in the same journal commit as accepting the scheduled target."""
         from china_stock_sim.common.policies import policy_digest
         from china_stock_sim.common.validator_sources import sealed_rules
 
         rules, timestamp = policy_digest(sealed_rules()), _time(now)
+        historical = self.historical_rechecks(value, target)
+        # Previously dispatched rule-only work can span a target rollover.
+        owners = {(task.get('result') or {}).get('recheck_target')
+                  for key, task in value['tasks'].items()
+                  if key.startswith('backup-verify:') and task.get('state') == 'WAITING'}
+        for owner in owners - {None}:
+            deferred = historical if owner == target else self.historical_rechecks(value, owner)
+            for identity in sorted(deferred):
+                key = 'backup-verify:' + identity
+                task = value['tasks'].get(key, {})
+                if task.get('state') == 'WAITING' and task['result'].get('recheck_target') == owner:
+                    self._assign_task(value, key, {'state': 'SKIPPED', 'recorded_at': timestamp,
+                        'next_retry_at': None, 'result': {**task['result'], 'state': 'SKIPPED',
+                            'reason': 'SUPERSEDED_RULE_RECHECK'}})
         for identity, row in evening.get('deliveries', {}).items():
+            if identity in historical:
+                continue
             prior = row.get('verification_receipt') or {}
             declared = evening.get('expected_captures', {}).get(identity)
             complete = row.get('sealed_at') or row.get('seal_confirmed_at') or _confirmed_finish(
@@ -553,10 +665,11 @@ class WorkflowJournal:
                           and proof.get('verification_rules_digest') == rules for key in final_ids
                           for proof in [current.get('deliveries', {}).get(key, {}).get('verification_receipt') or {}])
         required = set() if final_ready else final_ids
+        historical = self.historical_rechecks(value, target)
         for day, evening in value.get('evenings', {}).items():
             for identity, row in evening.get('deliveries', {}).items():
                 old = row.get('verification_receipt') or {}
-                if (day == target and old.get('state') == 'READY' and old.get('verification_rules_digest') != rules
+                if (day == target and identity not in historical and old.get('state') == 'READY' and old.get('verification_rules_digest') != rules
                         and (old.get('verification_rules_digest') or identity in evening.get('expected_captures', {}))):
                     stale.add(identity)
                 sealed = row.get('sealed_at') or row.get('seal_confirmed_at') or _confirmed_finish(tasks, identity, row, now)
@@ -564,6 +677,10 @@ class WorkflowJournal:
                     scopes[identity] = (day, row.get('captured_at') or '')
         for key, task in tasks.items():
             if key.startswith('backup-verify:') and task['state'] != 'COMPLETE':
+                if (task.get('result') or {}).get('reason') == 'SUPERSEDED_RULE_RECHECK' and task['state'] == 'SKIPPED':
+                    continue
+                if key.removeprefix('backup-verify:') in historical:
+                    continue
                 # An already dispatched recheck stays a durable background obligation
                 # across target rollover; its prior evening's receipt stays immutable.
                 scopes.setdefault(key.removeprefix('backup-verify:'), ('', task['recorded_at']))

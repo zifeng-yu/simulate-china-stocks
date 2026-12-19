@@ -341,7 +341,7 @@ def test_cold_verifier_shares_large_bytes_only_within_sealed_evidence(object_boo
     original = backup_verification.strategy_integrity
     probes = []
 
-    def strategy(root, db, *, unit):
+    def strategy(root, db, *, unit, archive):
         assert root == folder / 'evidence'
         scope = cache._SCOPE.get()
         assert scope['root'] == str(root.resolve()) and not scope['persist']
@@ -352,7 +352,7 @@ def test_cold_verifier_shares_large_bytes_only_within_sealed_evidence(object_boo
                 cache.read_business_document(root, ref)
                 assert ref['path'] in guarded
             probes.append(scope['metrics']['bytes_read'] - reads)
-        return original(root, db, unit=unit)
+        return original(root, db, unit=unit, archive=archive)
 
     monkeypatch.setattr(backup_verification, 'strategy_integrity', strategy)
     with cache.verification_scope(book.root, persist=True):
@@ -467,3 +467,79 @@ def test_source_memo_does_not_bless_a_missing_or_tampered_child_blob(tmp_path, m
         target.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
     with pytest.raises((ValueError, OSError)):
         service.evidence_manifest([], observation_ids=batches[1])
+
+
+@pytest.mark.parametrize("defect", ["valid", "ambiguous", "tamper", "missing"])
+def test_report_hardlink_recovery_requires_verified_chain(object_book, monkeypatch, defect):
+    from china_stock_sim.reporting import proof_reuse
+
+    root = object_book.root
+    with cache.report_document_scope():
+        kind, key, files = seed(object_book, compressed=True)
+        link_twice(object_book, files)
+        original = proof_reuse._verified_backup_file
+        calls = []
+
+        def checked(*args):
+            calls.append(args[1])
+            return original(*args)
+
+        monkeypatch.setattr(proof_reuse, '_verified_backup_file', checked)
+        if defect == 'missing':
+            monkeypatch.setattr(journal, 'load', lambda root: [])
+        if defect == 'ambiguous':
+            hops = journal.load(root)
+            monkeypatch.setattr(journal, 'load', lambda root: hops + hops)
+        if defect == 'tamper':
+            target = root / files[-1]['path']
+            old = target.stat()
+            raw = target.read_bytes()
+            target.chmod(0o644)
+            target.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+            os.utime(target, ns=(old.st_atime_ns, old.st_mtime_ns))
+        with cache.verification_scope(root, persist=True) as metrics:
+            ok = proof_reuse.ReportProofReuse().recover(root, kind, key, None)
+            assert ok == (defect != 'tamper')
+            assert bool(calls) == (defect != 'valid')
+            if defect == 'valid':
+                assert metrics['report_link_proof_hits'] == len(files)
+            assert cache.cached_validation(root, kind, key, persistent_only=True) == ok
+
+
+def test_compatibility_keys_are_scoped_and_unknown_releases_miss(monkeypatch):
+    from china_stock_sim.ledger import validator_release
+
+    current = cache.verification_identity()
+    assert cache._validator_for('plan_decision') == current
+    assert cache._validator_for('strategy_decision') == current
+    for kind in ('backup_document_references', 'strategy_index_binding'):
+        assert cache._validator_for(kind) == validator_release.COMPATIBLE_INVENTORY.get(current, current)
+    monkeypatch.setattr(cache, 'verification_identity', lambda: 'a' * 64)
+    for kind in ('strategy_index_binding', 'backup_document_references', 'strategy_decision'):
+        assert cache._validator_for(kind) == 'a' * 64
+
+
+def test_clone_pinned_rollback_snapshot_or_fallback(object_book, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from china_stock_sim.ledger.store import readonly_connection
+    source = object_book.settings.database
+    target = tmp_path / 'snapshot.sqlite3'
+    with closing(readonly_connection(source)) as db:
+        assert not object_book._clone_workflow_database(db, source, target)
+        db.execute('BEGIN')
+        db.execute('SELECT * FROM accounts').fetchone()
+        if not object_book._clone_workflow_database(db, source, target):
+            object_book._copy_backup_database(db, target)
+    assert source.stat().st_ino != target.stat().st_ino
+    with closing(sqlite3.connect(source)) as db:
+        db.execute('CREATE TABLE later_change(id)')
+        db.commit()
+        assert db.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal'
+        db.execute('BEGIN')
+        db.execute('SELECT * FROM accounts').fetchone()
+        assert not object_book._clone_workflow_database(db, source, tmp_path/'wal.sqlite3')
+    with closing(readonly_connection(target)) as db:
+        assert db.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='later_change'").fetchone()

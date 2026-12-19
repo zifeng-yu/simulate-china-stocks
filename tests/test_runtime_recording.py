@@ -57,6 +57,7 @@ def test_result_and_exit_are_exact_with_start_end_even_for_no_work(runtime_root,
 def test_backup_delivery_progress_keeps_only_numeric_diagnostics(runtime_root):
     def verify():
         result = {'verification_phase': 'strategy', 'verification_progress': {
+            'original_proof_hits': 7, 'strategy_rows_skipped': 9, 'dependencies_rebound': 3,
             'units_completed': 9000, 'units_this_call': 1, 'units_reused': 8999, 'units_invalidated': 2,
             'prefix_rows_reused': 12, 'prefix_rows_hashed': 3, 'prefix_bytes_hashed': 12345, 'operation': 'capture_seal',
             'checkpoint_ms': 123, 'resumed': True,
@@ -70,6 +71,7 @@ def test_backup_delivery_progress_keeps_only_numeric_diagnostics(runtime_root):
     assert row['kind'] == 'backup.delivery_progress'
     assert row['backup_id'] == 'backup1' and row['run_id'] == 'run1'
     assert row['verification_progress'] == {
+        'original_proof_hits': 7, 'strategy_rows_skipped': 9, 'dependencies_rebound': 3,
         'phase': 'strategy', 'units_completed': 9000, 'units_this_call': 1,
         'units_reused': 8999, 'units_invalidated': 2, 'prefix_rows_reused': 12, 'prefix_rows_hashed': 3,
         'prefix_bytes_hashed': 12345, 'operation': 'capture_seal', 'checkpoint_ms': 123, 'resumed': True,

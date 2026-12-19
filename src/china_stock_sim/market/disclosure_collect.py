@@ -21,8 +21,11 @@ from china_stock_sim.market.disclosure_catalog import (
     saved_page,
 )
 from china_stock_sim.market.disclosure_diagnostics import required_evidence
+from china_stock_sim.market.disclosure_multi_period import OPINION_RULE, opinion_current
+from china_stock_sim.market.disclosure_restatement import SCAN_RULE
 from china_stock_sim.market.disclosure_store import (
     DisclosureStore,
+    related_tokens,
     report_title_fields,
     source_match_key,
 )
@@ -32,6 +35,7 @@ from china_stock_sim.market.disclosure_text import (
     pdf_pages,
     quarter_report_period,
     report_period,
+    scan_pages,
 )
 from china_stock_sim.market.providers.disclosures import PDF_BYTES, attachment, request
 from china_stock_sim.market.providers.http import HTTPProviderError
@@ -45,12 +49,34 @@ from china_stock_sim.runtime.recording import emit_event
 ZONE = ZoneInfo("Asia/Shanghai")
 MIB = 1024 * 1024
 DISCOVERY_TYPES = {"FORECAST", "EXPRESS", "REPORT", "CORRECTION"}
+DIRECTORY_TIMEOUT = 8
+DECISION_SECONDS = 30
+# Leave setup time before the first network dispatch.
+DIRECTORY_MIN_SECONDS = DECISION_SECONDS + DIRECTORY_TIMEOUT + 2
 AFTER_MIDNIGHT_SECONDS = 120
 AFTER_MIDNIGHT_DIRECTORY_REQUESTS = 8
 
 
 INITIAL_LIMITS = {"seconds": 600, "directories": 128, "pdf_count": 40,
                   "pdf_bytes": 40 * MIB, "market_requests": 32}
+
+
+# Bump independently of PDF extraction: a new pairing rule needs a new
+# decision over existing evidence, not a fresh network allowance.
+PAIRING_RULE = "allocation-linked-groups-3"
+
+
+def _review_current(payload):
+    return opinion_current(payload) and not (
+        (payload.get("ocr_review") or payload.get("scan_identifiers") or "mixed_report" in payload)
+        and payload.get("scan_rule") != SCAN_RULE)
+
+
+def _bind_scan_attempts(staged):
+    # This is a per-original OCR retry cap, never a target download/time grant.
+    if staged.get("attempt_rule") != SCAN_RULE:
+        staged.pop("ocr_failures", None)
+        staged["attempt_rule"] = SCAN_RULE
 
 
 def target_limit(state, resource):
@@ -147,16 +173,18 @@ class DisclosureCollector:
         self.source_status = {}
         self.issuer_map = None
         self.earlier_start = None
+        self.earlier_result = None
         self.completed = {}
         self.midnight_reserve = 0
         self.reused_windows = set()
         self.touched = set()
         self.document_proofs = {}
+        self._scan_cache = {}
 
     def now(self):
         return aware_time(self.clock()).astimezone(ZONE)
 
-    def remaining(self, *, reserve=30):
+    def remaining(self, *, reserve=DECISION_SECONDS):
         return min(self.deadline-self.monotonic(),
                    (self.cutoff-self.now()).total_seconds()) - reserve
 
@@ -262,7 +290,7 @@ class DisclosureCollector:
             old_needed += min(old_estimates, default=3)
         kinds = {v.get("kind") for v in previous.get("issues", [])}
         documents = any(k in {"DOCUMENT_PENDING", "CANDIDATE_DATA_PENDING"} for k in kinds)
-        market_pending = bool(kinds & {"MARKET_INPUT_NOT_COMPLETE", "MARKET_GAPS", "MARKET_DATA_PENDING"})
+        market_pending = bool(kinds & {"CANDIDATE_BAR_PENDING", "MARKET_INPUT_NOT_COMPLETE", "MARKET_GAPS", "MARKET_DATA_PENDING"})
         if not routes and not documents and not market_pending:
             return
         # Only a real provider backoff expiry creates a recovery opportunity.
@@ -271,6 +299,14 @@ class DisclosureCollector:
                        sorted(self.state.get("completed", {})), len(self.state.get("attachments", {})),
                        len(self.state.get("candidates", {})), sorted(k for k in kinds if k)]
         issuers = sorted(scope for scope in routes if len(scope[0]) > 2)
+        # Bind refresh funding to the expired proof, never to scheduler ticks.
+        expired = []
+        for code, day in eligible:
+            prior = self.store.coverage(code, day, day, now, verify=False)
+            if prior and not self.store.current_coverage(code, day, day, now):
+                expired.append(prior["id"])
+        if expired:
+            unit_inputs.append(sorted(expired))
         if issuers:
             unit_inputs.append(issuers)
             # A batch may have to resolve the issuer before its first catalog call.
@@ -280,21 +316,49 @@ class DisclosureCollector:
         fallback_routes = sorted(scope for scope, sources in routes.items() if sources[0] != "cninfo")
         if fallback_routes:
             unit_inputs.append(["exchange_fallback", fallback_routes])
+        if "CANDIDATE_BAR_PENDING" in kinds:
+            unit_inputs.append(sorted(tuple(i["scope"]) for i in previous.get("issues", ())
+                                      if i.get("kind") == "CANDIDATE_BAR_PENDING" and i.get("scope")))
         unit = digest(unit_inputs)
         reserve = AFTER_MIDNIGHT_SECONDS if self.state.get("target", end) > end else 0
         if directory_preview:
             # Decide whether a new slice can dispatch, without persisting an allowance.
             # The next caller must still check its own deadline, acquire the lock and grant it.
             active_room = target_limit(self.state, "seconds") - self.state["seconds"] - reserve
-            if not needed or (active_room < 31 and unit in grants.get("seconds", {})):
+            if not needed or (active_room < DIRECTORY_MIN_SECONDS and unit in grants.get("seconds", {})):
                 return False
             return self._fund_directory_slice(unit, min(64, needed), min(64, old_needed), reserve, now,
                                               preview=True)
-        required = {"seconds": (min(budget, int(wall), 120), reserve + 31)}
+        # A positive balance after the decision reserve may still be too
+        # short to dispatch even one directory request. Fund once per proof.
+        minimum_seconds = DIRECTORY_MIN_SECONDS if needed else 31
+        required = {"seconds": (min(budget, int(wall), 120), reserve + minimum_seconds)}
         if documents:
-            required.update(pdf_count=(1,1), pdf_bytes=(PDF_BYTES,1))
+            # A new transfer may need the full file allowance. Never grow grants
+            # on a timer alone once all eligible attachments are terminal.
+            # One slot per distinct pending body, plus one possible mirror per
+            # exchange body. Bound each grant by dispatch time and candidate capacity.
+            work = {tuple(i.get("scope") or ()): i.get("kind") for i in previous.get("issues", ())
+                    if i.get("kind") in {"DOCUMENT_PENDING", "CANDIDATE_DATA_PENDING"}}
+            slots = room = 0
+            capacity = max(1, min(8, int((min(budget, wall) - DECISION_SECONDS) // 12)))
+            for scope, kind in sorted(work.items())[:capacity]:
+                exchange = kind == "DOCUMENT_PENDING" and any(
+                    str(token).startswith(("sse:", "szse:")) for token in scope)
+                slots += 2 if exchange else 1
+                room += 20 * MIB if exchange else PDF_BYTES
+            required.update(pdf_count=(slots, slots), pdf_bytes=(room, room))
+            required["seconds"] = (min(budget, int(wall)), reserve + min(budget, 200))
+            pdf_unit = digest([end, "pdf-stream", EXTRACTOR_VERSION,
+                           sorted(tuple(i.get("scope", ())) for i in previous.get("issues", [])
+                                  if i["kind"] in {"DOCUMENT_PENDING", "CANDIDATE_DATA_PENDING"}),
+                           sorted(self.state.get("pdf_cache", {})),
+                           sorted((k, v["attempts"]) for k, v in self.state.get("pdf_failures", {}).items())])
         if market_pending:
-            required["market_requests"] = (1,1)
+            missing_codes = {i["scope"][0] for i in previous.get("issues", ())
+                             if i.get("kind") == "CANDIDATE_BAR_PENDING" and i.get("scope")}
+            allowance = max(1, min(32, 4 * len(missing_codes)))
+            required["market_requests"] = (allowance, allowance)
         if prewarm:
             required["batches"] = (1,1)
         changed = False
@@ -311,18 +375,24 @@ class DisclosureCollector:
                 available = target_limit(self.state, "directories") - self.state["directories"] - protected
                 resume_funded = receipt.get("requests_required") == size and available >= size
         for name, (amount, minimum) in required.items():
+            resource_unit = pdf_unit if documents and name in {"seconds", "pdf_bytes", "pdf_count"} else unit
             limit = limits.get("batches", 2) if name == "batches" else target_limit(self.state, name)
             used = self.state.get(name, 0)
             if limit-used >= minimum:
                 continue
             applied = grants.setdefault(name, {})
-            if unit in applied:
+            if resource_unit in applied:
                 continue
             preserved = 0
             if name == "seconds":
                 preserved = reserve
-            limits[name] = max(limit, used + preserved) + amount
-            applied[unit] = {"before":limit, "after":limits[name], "at":now.isoformat()}
+            if name in {"pdf_bytes", "pdf_count"}:
+                limits[name] = used + amount
+            elif name == "seconds" and documents:
+                limits[name] = max(limit, used + preserved + amount)
+            else:
+                limits[name] = max(limit, used + preserved) + amount
+            applied[resource_unit] = {"before":limit, "after":limits[name], "at":now.isoformat()}
             changed = True
         if changed:
             self._save()
@@ -376,7 +446,7 @@ class DisclosureCollector:
         remaining = self.remaining()
         if remaining <= 0:
             raise Paused("DECISION_RESERVE")
-        default = 12 if kind == "pdf" else 8
+        default = 12 if kind == "pdf" else DIRECTORY_TIMEOUT
         if kind != "pdf":
             if self.round["directories"] >= 64 or self.state["directories"] >= target_limit(self.state, "directories"):
                 raise Paused("DIRECTORY_LIMIT")
@@ -405,6 +475,7 @@ class DisclosureCollector:
                             target_limit(self.state, "pdf_bytes")-self.state["pdf_bytes"])
             if allowance <= 0 or self.round["pdf_count"] >= 20 or self.state["pdf_count"] >= target_limit(self.state, "pdf_count"):
                 raise Paused("PDF_LIMIT")
+            self._last_pdf_limit = allowance
             self.round["pdf_count"] += 1
             self.state["pdf_count"] += 1
             # Reserve before dispatch. Killed jobs never reclaim unobserved usage.
@@ -424,7 +495,8 @@ class DisclosureCollector:
         self._save()
         self.last_request[source] = self.monotonic()
         try:
-            raw, fetched, url = measured_call("source", self.transport, kind, params, min(default, remaining),
+            timeout = min(remaining, 150 if kind == "pdf" else default)
+            raw, fetched, url = measured_call("source", self.transport, kind, params, timeout,
                                                max_bytes=allowance)
         except HTTPProviderError as exc:
             reason = getattr(exc, "transport_reason", None)
@@ -437,12 +509,18 @@ class DisclosureCollector:
                 attempt.update(result="SOURCE_ERROR", **diagnostic)
                 self._save()
             observed = getattr(exc, "body_bytes", None)
+            if kind == "pdf" and observed is None and phase == "OPEN":
+                # No response body has been opened. A worker killed mid-read
+                # without a byte count must still retain its full reservation.
+                observed = 0
             if kind == "pdf" and type(observed) is int and 0 <= observed <= allowance + 1:
                 refund = max(0, allowance - observed)
                 self.round["pdf_bytes"] -= refund
                 self.round["pdf_received_bytes"] += observed
                 self.state["pdf_bytes"] -= refund
                 self._save()
+            elif kind == "pdf":
+                self.round["pdf_unobserved_reserved"] = self.round.get("pdf_unobserved_reserved", 0) + allowance
             self.source_status[source] = "SOURCE_TIMEOUT_OR_UNAVAILABLE" if exc.retryable else "SOURCE_REJECTED"
             if exc.retryable:
                 delay = max(1, exc.retry_after_seconds or 60)
@@ -599,10 +677,9 @@ class DisclosureCollector:
             return
         try:
             if len(code) > 2 and not org:
-                # An ended, post-close window can be reused without a mapping call.
-                existing = self.store.coverage(code, start, end, self.now(), verify=False)
-                if (existing and aware_time(existing["fetched_at"]).astimezone(ZONE).date()
-                        > date.fromisoformat(end)):
+                # Apply the same freshness check as _window before requesting a mapping.
+                existing = self.store.current_coverage(code, start, end, self.now())
+                if existing:
                     self._use_coverage(key, existing)
                     return
                 org = self._issuer(code)
@@ -627,6 +704,21 @@ class DisclosureCollector:
     def _notices(self, start, end, code=None):
         notices = self.repo.select("disclosure", code=code, start=start, end=end,
                                    cutoff=self.now(), verify=False)
+        if code is None:
+            # Use the same sealed market members as the planning projection.
+            members = {}
+            for venue in MARKETS:
+                for proof in self.repo.select("disclosure_coverage", code=venue, start=start,
+                                              end=end, cutoff=self.now(), verify=False):
+                    payload = proof["payload"]
+                    if payload["start"] == proof["session"] and "source_rows" in payload:
+                        members[venue, proof["session"]] = set(payload["member_ids"])
+            notices = [v for v in notices if (v["code"][:2], v["session"]) not in members]
+            ids = set().union(*members.values())
+            if ids:
+                notices.extend(self.repo.by_ids(sorted(ids)))
+        else:
+            notices, _ = self.store.issuer_notices(notices, code, start, end, self.now())
         core, _ = self.store.core_notices(notices)
         return sorted(core, key=lambda row: (row["payload"]["published_at"], row["code"],
                                              row["payload"]["document_id"]), reverse=True)
@@ -656,21 +748,71 @@ class DisclosureCollector:
                 "document_id": match["document_id"], "match_ref": reference,
                 "match_available_at": checked_at}
 
+    def _cached_blob(self, route):
+        key = digest([route["provider"], route["path"], route["document_id"]])
+        return self.state["pdf_cache"][key]["blob"]
+
+    def _route_pdf(self, route):
+        provider, path = route["provider"], route["path"]
+        url = attachment(provider, path)
+        key = digest([provider, path, route["document_id"]])
+        cache = self.state.setdefault("pdf_cache", {})
+        failures = self.state.setdefault("pdf_failures", {})
+        if key in cache:
+            item = cache[key]
+            try:
+                raw = b"".join(iter_bytes(self.root, item["blob"], max_bytes=PDF_BYTES))
+            except ValueError:
+                # Never replace damaged evidence. A missing object can be fetched again.
+                del cache[key]
+                self._save()
+            else:
+                return raw, item["fetched"], url
+        failed = failures.get(key, {})
+        if failed.get("terminal"):
+            raise HTTPProviderError("PDF_ROUTE_EXHAUSTED", transport_reason=failed["reason"])
+        if failed.get("retry_at", "") > self.now().isoformat():
+            raise Paused("SOURCE_COOLDOWN")
+        try:
+            raw, fetched, _ = self._request("pdf", {"source": provider, "path": path})
+        except HTTPProviderError as exc:
+            # A partial local allowance says nothing about the health of this attachment.
+            if exc.transport_reason == "PDF_SIZE_LIMIT" and self._last_pdf_limit < PDF_BYTES:
+                raise Paused("PDF_LIMIT") from exc
+            attempts = failed.get("attempts", 0) + 1
+            reason = exc.transport_reason or "HTTP_ERROR"
+            terminal = attempts >= 3 or reason == "PDF_FORMAT_INVALID" or (
+                reason == "PDF_SIZE_LIMIT" and self._last_pdf_limit == PDF_BYTES)
+            failures[key] = {"attempts": attempts, "reason": reason, "terminal": terminal,
+                             "retry_at": (self.now()+timedelta(seconds=60 * attempts)).isoformat()}
+            self._save()
+            if terminal:
+                raise HTTPProviderError("PDF_ROUTE_EXHAUSTED", transport_reason=reason) from exc
+            raise
+        blob = put_blob(self.root, raw, max_bytes=PDF_BYTES, encoding="bytes+zlib")
+        cache[key] = {"blob": blob, "fetched": fetched}
+        failures.pop(key, None)
+        self._save()
+        return raw, fetched, url
+
     def _download_body(self, row):
         route = {"provider": row["source"], "path": row["attachment_path"],
                  "document_id": row["document_id"]}
         try:
             if not route["path"]:
                 raise HTTPProviderError("公告无可核的原始附件地址", category="FORMAT")
-            raw, fetched, _ = self._request("pdf", {"source": route["provider"], "path": route["path"]})
-        except HTTPProviderError as primary:
+            raw, fetched, _ = self._route_pdf(route)
+        except (HTTPProviderError, Paused) as primary:
+            if isinstance(primary, Paused) and str(primary) != "SOURCE_COOLDOWN":
+                raise
             if row["source"] not in {"sse", "szse"}:
                 raise
             try:
                 route = self._mirror_route(row)
-                raw, fetched, _ = self._request(
-                    "pdf", {"source": route["provider"], "path": route["path"]})
+                raw, fetched, _ = self._route_pdf(route)
             except (HTTPProviderError, ValueError, KeyError, Paused) as mirror:
+                if str(mirror) == "PDF_ROUTE_EXHAUSTED" and str(primary) == "PDF_ROUTE_EXHAUSTED":
+                    raise
                 raise ValueError(f"原附件失败：{primary}；备用核对失败：{mirror}") from mirror
         return raw, fetched, {**route, "url": attachment(route["provider"], route["path"])}
 
@@ -684,8 +826,8 @@ class DisclosureCollector:
         support = staged.get("cost_attestation") or {}
         if (not support or support.get("source_page_ref") != route["source_page_ref"]
                 or support.get("document_id") != route["document_id"] or support.get("path") != route["path"]):
-            raw, fetched, _ = self._request("pdf", {"source": route["provider"], "path": route["path"]})
-            blob = put_blob(self.root, raw, max_bytes=PDF_BYTES, encoding="bytes+zlib")
+            raw, fetched, _ = self._route_pdf(route)
+            blob = self._cached_blob(route)
             support = {"document_id": route["document_id"], "path": route["path"], "source_page_ref": route["source_page_ref"],
                        "blob": blob, "fetched": fetched}
             staged["cost_attestation"] = support
@@ -757,7 +899,13 @@ class DisclosureCollector:
         doc_key = (row["code"], row["document_id"])
         existing = known.get(row["document_id"])
         same_catalog = existing and existing["payload"]["catalog_observation_id"] == notice["id"]
-        if same_catalog and existing["payload"].get("extractor_version") == EXTRACTOR_VERSION:
+        version = existing["payload"].get("extractor_version") if same_catalog else None
+        if same_catalog and row["category"] == "CORRECTION" and not _review_current(existing["payload"]):
+            version = None
+        # Versions 7 and 8 refine correction metadata. Reuse unrelated verified documents.
+        if version == EXTRACTOR_VERSION or (version in (6, 7) and EXTRACTOR_VERSION == 8
+                and not (row["category"] == "CORRECTION" and ("前期会计差错更正" in row["title"] or "前期重大会计差错" in row["title"]
+                     or "更正后的" in row["title"]))):
             historical = (existing["payload"].get("financial_context") or {}).get("historical_only") or {}
             current = self.store.attestation_current(existing, self.now())
             if current:
@@ -795,24 +943,79 @@ class DisclosureCollector:
                 blob, fetched = existing["payload"]["pdf"], existing["fetched_at"]
                 raw = b"".join(iter_bytes(self.root, blob, max_bytes=PDF_BYTES))
                 staged = {"observation": notice["id"], "blob": blob, "fetched": fetched}
+                self.state["attachments"][token] = staged
                 if "attachment_source" in existing["payload"]:
                     staged["attachment"] = existing["payload"]["attachment_source"]
             else:
                 raw, fetched, source = self._download_body(row)
-                blob = put_blob(self.root, raw, max_bytes=PDF_BYTES, encoding="bytes+zlib")
+                blob = self._cached_blob(source)
                 staged = {"observation": notice["id"], "blob": blob, "fetched": fetched,
                           "attachment": source}
                 self.state["attachments"][token] = staged
                 self._save()
+            _bind_scan_attempts(staged)
             left = self.remaining()
             if left <= 0:
                 raise Paused("DECISION_RESERVE")
-            if staged.get("parsed", {}).get("extractor_version") != EXTRACTOR_VERSION:
+            parsed = staged.get("parsed")
+            if (not isinstance(parsed, dict) or parsed.get("extractor_version") != EXTRACTOR_VERSION
+                    or row["category"] == "CORRECTION" and not _review_current(parsed)):
                 if left < 8:
                     raise Paused("SLICE_TOO_SHORT")
-                pages = self.parser(raw, 8)
+                try:
+                    pages = self.parser(raw, 8)
+                except ValueError as exc:
+                    if not str(exc).startswith("公告 PDF 解析") or "越界" in str(exc):
+                        raise
+                    # Retry a slow parser from pinned bytes, without a second download.
+                    if self.remaining() < 20:
+                        raise Paused("SLICE_TOO_SHORT") from exc
+                    try:
+                        pages = self.parser(raw, 20)
+                    except ValueError:
+                        if self.parser is not pdf_pages or self.remaining() < 45:
+                            raise
+                        # An empty text layer enters the existing review-only OCR path.
+                        pages = [""]
                 data = extract(pages, row["title"], row["category"])
-                if row["category"] in {"RISK", "WITHDRAWAL", "CORRECTION"}:
+                if (self.parser is pdf_pages and row["category"] == "CORRECTION"
+                        and row["title"].endswith("前期重大会计差错更正专项说明的审核报告")
+                        and pages and pages[0].strip() and any(not p.strip() for p in pages)):
+                    from china_stock_sim.market.disclosure_multi_period import mixed_report
+
+                    if staged.get("ocr_failures", 0) >= 2:
+                        raise ValueError("OCR_UNAVAILABLE")
+                    if self.remaining() < 45:
+                        raise Paused("SLICE_TOO_SHORT")
+                    scanned = scan_pages(raw, min(110, self.remaining()))
+                    data["mixed_report"] = mixed_report(pages, scanned)
+                    data["scan_rule"] = SCAN_RULE
+                if self.parser is pdf_pages and not any(page.strip() for page in pages):
+                    if staged.get("ocr_failures", 0) >= 2:
+                        self.issues.append({"scope": list(doc_key), "kind": "DOCUMENT_FIELDS_PENDING",
+                                            "evidence_reason": "OCR_UNAVAILABLE"})
+                        return
+                    sha = blob["_evidence_ref"]["sha256"]
+                    if sha not in self._scan_cache:
+                        if self.remaining() < 45:
+                            raise Paused("SLICE_TOO_SHORT")
+                        scanned = scan_pages(raw, min(110, self.remaining()))
+                        # Hold at most one paper while resolving a mirror.
+                        self._scan_cache = {sha: scanned}
+                    pages = self._scan_cache[sha]
+                    # OCR is a review aid, never an issuer assertion or a trading field.
+                    if row["category"] == "CORRECTION":
+                        from china_stock_sim.market.disclosure_restatement import scan_identifiers
+
+                        data["scan_identifiers"] = scan_identifiers(pages)
+                        data["scan_rule"] = SCAN_RULE
+                    data["ocr_review"] = {"engine": "Vision", "pages": [
+                        {"page": page.number, "characters": len(page), "excerpt": page[:600]}
+                        for page in pages]}
+                    data["fields"] = {}
+                    data["period_end"] = None
+                    data["financial_context"] = {"review_reason": "OCR_REVIEW_REQUIRED"}
+                if "ocr_review" not in data and row["category"] in {"RISK", "WITHDRAWAL", "CORRECTION"}:
                     data["source_excerpt"] = " ".join(pages[0].split())[:600] if pages else ""
                 data["explicit_related"] = row["explicit_related"]
                 origin = staged.get("attachment", {})
@@ -845,7 +1048,16 @@ class DisclosureCollector:
                      "evidence_reason": (staged["parsed"].get("financial_context") or {}).get("review_reason")
                      or staged["parsed"].get("parse_state")})
         except (HTTPProviderError, ValueError, KeyError, RuntimeError, Paused) as exc:
-            self.issues.append({"scope": list(doc_key), "kind": "DOCUMENT_PENDING", "reason": str(exc),
+            if str(exc) in {"OCR_UNAVAILABLE", "OCR_EMPTY"}:
+                item = self.state["attachments"][token]
+                item["ocr_failures"] = item.get("ocr_failures", 0) + 1
+                self._save()
+                if item["ocr_failures"] >= 2:
+                    self.issues.append({"scope": list(doc_key), "kind": "DOCUMENT_FIELDS_PENDING",
+                                        "evidence_reason": str(exc)})
+                    return
+            kind = "DOCUMENT_FIELDS_PENDING" if str(exc) == "PDF_ROUTE_EXHAUSTED" else "DOCUMENT_PENDING"
+            self.issues.append({"scope": list(doc_key), "kind": kind, "reason": str(exc),
                                 "evidence_reason": getattr(exc, "transport_reason", None)})
 
     def _bodies(self, code, start, end):
@@ -874,7 +1086,9 @@ class DisclosureCollector:
                                     "kind": "DOCUMENT_PENDING", "reason": "DECISION_RESERVE"})
                 return
             self._body(row, known)
-        self._try_window((code, history, end), stock)
+        if not self.store.current_coverage(code, history, end, self.now()) and not self.store.incremental_coverage(
+                code, history, end, self.now()):
+            self._try_window((code, history, end), stock)
         if self.remaining() <= 0:
             self.issues.append({"scope": [code], "kind": "CANDIDATE_DATA_PENDING"})
             return
@@ -893,6 +1107,21 @@ class DisclosureCollector:
         for event in recent:
             if event["payload"]["category"] in DISCOVERY_TYPES and self.remaining() > 0:
                 self._comparables(code, event, history_rows, known)
+
+        # Only new candidates reach this path. Confirm both originals after the issuer window closes.
+        if any(r["payload"]["category"] == "CORRECTION" for r in recent) and self.remaining() > 0:
+            result = self.store.query(code=code, start=history, end=end, cutoff=self.now(), limit=500, complete=True)
+            if result.state == "READY":
+                resolved = set()
+                for row in result.data["notices"]:
+                    ctx = (row.get("document") or {}).get("financial_context") or {}
+                    if (ctx.get("historical_only") or {}).get("paired_sha256"):
+                        resolved.add(row["document_id"])
+                        resolved.update(a["document_id"] for a in row.get("confirmed_catalog_aliases", []))
+                self.issues[:] = [i for i in self.issues if not (
+                    i["kind"] == "DOCUMENT_FIELDS_PENDING" and len(i["scope"]) == 2
+                    and i["scope"][0] == code and i["scope"][1] in resolved
+                    and i.get("evidence_reason") in {"MULTIPLE_PERIODS", "OCR_REVIEW_REQUIRED"})]
 
     def _linked_bodies(self, code, recent, history, known):
         # Same-source IDs are stronger than title/year similarity. Keep unresolved links explicit.
@@ -933,7 +1162,11 @@ class DisclosureCollector:
                         self.issues.append({"scope": [code, row["document_id"]],
                                             "kind": "RELATED_DOCUMENT_UNCONFIRMED"})
 
-            for token in links if isinstance(links, list) else [links]:
+            tokens, invalid = related_tokens(links)
+            if invalid:
+                self.issues.append({"scope": [code, row["document_id"]],
+                                    "kind": "RELATED_DOCUMENT_UNCONFIRMED"})
+            for token in tokens:
                 related = None
                 if isinstance(token, str):
                     related = by_id.get((notice["provider"], token))
@@ -1031,16 +1264,6 @@ class DisclosureCollector:
                         and row["code"] not in candidates and len(candidates) < 8):
                     candidates[row["code"]] = notice["id"]
             self._save()
-            for code, notice_id in candidates.items():
-                if self.remaining() <= 0:
-                    self.issues.append({"scope": [code], "kind": "CANDIDATE_DATA_PENDING"})
-                    break
-                notice = self.repo.by_ids([notice_id])[0]
-                latest = next((row for row in self._notices(start, end, code)
-                               if row["payload"]["document_id"] == notice["payload"]["document_id"]),
-                              None)
-                if latest:
-                    self._issuer_and_candidate(code, latest, end, start)
         elif candidates:
             # Partial new windows can carry forward the last sealed candidate set.
             # Honor proven historical membership while retiring obsolete document types.
@@ -1051,14 +1274,27 @@ class DisclosureCollector:
         market_result = None
         bounded = self.state.get("quota_contract") == "TARGET_RESOURCES"
         allowance = resource_balance(self.state)["remaining_market_requests"] if bounded else 32
+        # Once both directories are sealed, price work cannot depend on PDF parsing.
+        earlier = None
+        if complete_required and self.earlier_start and bounded:
+            try:
+                earlier = self._earlier_candidates(start, self.earlier_start, priority)
+            except (ValueError, RuntimeError, OSError) as exc:
+                earlier = {"state": "PARTIAL", "issues": [{"kind": "EARLIER_SOURCE_PENDING",
+                                                         "reason": type(exc).__name__}]}
+        reserve = 0
+        if (download_market and earlier and earlier.get("codes") and candidates and not priority
+                and allowance >= 8 and self.remaining() >= 20):
+            # Reserve inside the existing target cap. Holdings and pending obligations keep priority.
+            reserve = min(4 * len(earlier["codes"]), allowance // 4)
         if download_market and (priority or candidates) and allowance and self.remaining() >= 5:
             dispatched_before = self.state.get("market_requests", 0)
             try:
                 update = self.market.update(DataRequest(
                     as_of, candidates=tuple(candidates), holdings=priority,
                     history_sessions=20, pending_event_ranges=pending_ranges),
-                    download=True, max_requests=allowance,
-                    budget_seconds=min(60, int(self.remaining())), reuse_business_session=True,
+                    download=True, max_requests=allowance - reserve,
+                    budget_seconds=min(60, max(5, int(self.remaining()) - (15 if reserve else 0))), reuse_business_session=True,
                     index_history_code="SH000300", clock=self.clock,
                     before_provider_request=self._charge_market_request if bounded else None)
                 market_result = {"state": update["state"], "requests": update["requests_this_run"],
@@ -1069,13 +1305,39 @@ class DisclosureCollector:
         if (download_market and (priority or candidates)
                 and (market_result is None or market_result["state"] != "COMPLETE")):
             self.issues.append({"kind": "MARKET_INPUT_NOT_COMPLETE"})
+        if complete_required and self.earlier_start and download_market and candidates and market_result:
+            missing = self._missing_bars(candidates, as_of)
+            market_result.update(as_of=as_of, missing_bars=missing)
+            for code in missing:
+                self.issues.append({"kind": "CANDIDATE_BAR_PENDING", "scope": [code, as_of]})
+        if earlier and earlier.get("codes"):
+            price_start = self.monotonic()
+            self._earlier_market_work(as_of, earlier, download_market)
+            earlier["price_seconds"] = self.monotonic() - price_start
+        if complete_required:
+            for code, notice_id in candidates.items():
+                if self.remaining() <= 0:
+                    self.issues.append({"scope": [code], "kind": "CANDIDATE_DATA_PENDING"})
+                    break
+                notice = self.repo.by_ids([notice_id])[0]
+                latest = next((row for row in self._notices(start, end, code)
+                               if row["payload"]["document_id"] == notice["payload"]["document_id"]),
+                              None)
+                if latest:
+                    try:
+                        self._issuer_and_candidate(code, latest, end, start)
+                    except (ValueError, OSError, Paused) as exc:
+                        self.issues.append({"kind": "CANDIDATE_DATA_PENDING", "scope": [code],
+                                            "reason": type(exc).__name__})
+        if earlier and earlier.get("codes"):
+            self._earlier_bodies(earlier, start, end)
+        self.earlier_result = earlier
         return complete_required, market_result
 
-    def _earlier_market_work(self, as_of, start, end, earlier_start, priority, download_market):
-        # The primary directory, issuer, position and event obligations always run first.
+    def _earlier_candidates(self, start, earlier_start, priority):
         primary = self.state["candidates"]
         slots = 8 - len(primary)
-        if (self.issues or self.remaining() < 5 or slots <= 0
+        if (self.remaining() < 5 or slots <= 0
                 or self.state.get("quota_contract") != "TARGET_RESOURCES"):
             return {"state": "SKIPPED", "reason": "PRIMARY_WORK_OR_BUDGET"}
         earlier_end = date.fromisoformat(start) - timedelta(days=1)
@@ -1086,7 +1348,7 @@ class DisclosureCollector:
         found = {}
         for venue in MARKETS:
             scope = self.market.disclosures(market=venue, start=earlier_start,
-                end=earlier_end.isoformat(), knowledge_cutoff=known, limit=500)
+                end=earlier_end.isoformat(), knowledge_cutoff=known, limit=500, complete=True)
             if not scope.ready or not scope.observation_ids:
                 return {"state": "SKIPPED", "reason": "EARLIER_DIRECTORY_UNAVAILABLE"}
             for row in scope.data["notices"]:
@@ -1101,41 +1363,69 @@ class DisclosureCollector:
         codes = sorted(found, key=lambda code: found[code][0], reverse=True)[:slots]
         if not codes:
             return {"state": "COMPLETE", "codes": [], "requests": 0}
-        # Use at most a minute of remaining work; never consume the decision reserve.
-        deadline, primary_issues = self.deadline, self.issues
-        self.deadline = min(deadline, self.monotonic() + 90)
-        self.issues = []
-        before_market = self.state.get("market_requests", 0)
-        market = None
+        return {"codes": codes, "observations": {code: found[code][1] for code in codes},
+                "market": None, "requests": 0, "issues": []}
+
+    def _missing_bars(self, codes, day):
+        missing = []
+        for code in codes:
+            try:
+                result = self.market.prices(code, day, day, knowledge_cutoff=self.now().isoformat())
+                if result.ready and result.observation_ids and any(
+                        r.get("date") == day and r.get("code") == code for r in result.data):
+                    continue
+            except (ValueError, RuntimeError, OSError):
+                pass
+            missing.append(code)
+        return missing
+
+    def _earlier_market_work(self, as_of, work, download):
+        work["market_requested"] = download
+        if not download:
+            return
+        before = self.state.get("market_requests", 0)
+        allowance = resource_balance(self.state)["remaining_market_requests"]
+        budget = min(60, int(self.remaining()))
+        codes = work["codes"]
+        if budget >= 5 and allowance:
+            try:
+                updated = self.market.update(
+                    DataRequest(as_of, candidates=tuple(codes), history_sessions=20),
+                    download=True, max_requests=allowance, budget_seconds=budget,
+                    reuse_business_session=True, index_history_code="SH000300", clock=self.clock,
+                    before_provider_request=self._charge_market_request)
+                work["market"] = {"state": updated["state"], "job_id": updated["job_id"]}
+            except (ValueError, RuntimeError, OSError) as exc:
+                work["issues"].append({"kind": "EARLIER_MARKET_PENDING", "reason": type(exc).__name__})
+        work["requests"] = self.state.get("market_requests", 0) - before
+        work["as_of"] = as_of
+        work["missing_bars"] = self._missing_bars(codes, as_of)
+        for code in work["missing_bars"]:
+            work["issues"].append({"kind": "EARLIER_BAR_PENDING", "scope": [code, as_of]})
+
+    def _earlier_bodies(self, work, start, end):
+        # Optional originals still yield to primary obligations. Keep their errors separate.
+        deadline, primary = self.deadline, self.issues
+        observations = work.pop("observations")
+        remaining = max(0, 60 - work["price_seconds"])
+        self.deadline = min(deadline, self.monotonic() + DECISION_SECONDS + remaining)
+        self.issues = work["issues"]
         try:
-            if download_market:
-                allowance = resource_balance(self.state)["remaining_market_requests"]
-                if self.remaining() >= 5 and allowance:
-                    try:
-                        updated = self.market.update(
-                            DataRequest(as_of, candidates=tuple(codes), history_sessions=20),
-                            download=True, max_requests=allowance, budget_seconds=min(60, int(self.remaining())),
-                            reuse_business_session=True, index_history_code="SH000300", clock=self.clock,
-                            before_provider_request=self._charge_market_request)
-                        market = {"state": updated["state"], "job_id": updated["job_id"]}
-                    except (ValueError, RuntimeError, OSError) as exc:
-                        self.issues.append({"kind": "EARLIER_MARKET_PENDING", "reason": type(exc).__name__})
-            for code in codes:
-                if self.remaining() <= 0:
+            for code in work["codes"]:
+                if primary or self.remaining() <= 0:
                     self.issues.append({"kind": "CANDIDATE_DATA_PENDING", "scope": [code]})
-                    break
+                    continue
                 try:
-                    notice, = self.repo.by_ids([found[code][1]])
-                    self._issuer_and_candidate(code, notice, end, earlier_start, financial_history_start=start)
+                    notice, = self.repo.by_ids([observations[code]])
+                    self._issuer_and_candidate(code, notice, end, self.earlier_start, financial_history_start=start)
                 except (ValueError, KeyError, TypeError, RuntimeError, OSError, Paused) as exc:
                     self.issues.append({"kind": "EARLIER_SOURCE_PENDING", "scope": [code], "reason": type(exc).__name__})
         finally:
-            issues = self.issues
-            self.issues, self.deadline = primary_issues, deadline
-        ready = not issues and (not download_market or market and market["state"] == "COMPLETE")
-        return {"state": "COMPLETE" if ready else "PARTIAL", "codes": codes, "issues": issues[:16],
-                "market": market, "market_requested": download_market,
-                "requests": self.state.get("market_requests", 0) - before_market}
+            self.issues, self.deadline = primary, deadline
+        ready = not work["issues"] and (not work["market_requested"]
+                                        or (work["market"] or {}).get("state") == "COMPLETE")
+        work["state"] = "COMPLETE" if ready else "PARTIAL"
+        work["issues"] = work["issues"][:16]
 
     def prewarm(self, *, start, end, market=None, download=False, budget_seconds=210, monotonic_deadline=None):
         """Verify or fill explicit closed calendar days using the normal directory proofs."""
@@ -1236,6 +1526,10 @@ class DisclosureCollector:
                     missing.append({"market": market, "date": token})
                 day -= timedelta(days=1)
         if missing:
+            if state.get("quota_contract") == "TARGET_RESOURCES" and any(
+                    self.store.coverage(g["market"], g["date"], g["date"], now, verify=False)
+                    for g in missing):
+                return None
             return {"quota": digest(state), "missing_windows": missing,
                     **(resource_balance(state) if state.get("quota_contract") else {"remaining_batches": 0}),
                     "directories_complete": (now.date() - date.fromisoformat(start)).days * 2 + 2 - len(missing),
@@ -1325,9 +1619,16 @@ class DisclosureCollector:
             scope["open_entries"] = list(open_entries)
         def related_documents():
             relevant = set(priority) | set(self.state.get("candidates", {}))
+            relevant.update(self.state.get("earlier_codes", []))
             identities = []
+            history = (date.fromisoformat(start)-timedelta(days=500)).isoformat()
             for code in sorted(relevant):
-                for doc in self.store.documents(code, (date.fromisoformat(start)-timedelta(days=500)).isoformat(),
+                # A provider switch can change the interpretation without changing a single PDF.
+                catalogs = self.repo.select("disclosure_coverage", code=code, start=start, end=end,
+                                            cutoff=self.now(), verify=False)
+                identities.append((code, "catalogs", sorted(c["id"] for c in catalogs
+                                  if c["payload"]["start"] <= history)))
+                for doc in self.store.documents(code, history,
                                                 end, cutoff=self.now(), verify=False):
                     identity = (code, doc["id"])
                     if ((doc["payload"].get("financial_context") or {}).get("historical_only") or {}).get("attestation_ref"):
@@ -1338,10 +1639,22 @@ class DisclosureCollector:
                             current = False
                         identity += (current,)
                     identities.append(identity)
+            # Market directory membership, including a switch back to the previous feed.
+            for venue in MARKETS:
+                versions = self.repo.select("disclosure_coverage", code=venue, start=self.earlier_start or start,
+                                            end=end, cutoff=self.now(), verify=False)
+                identities.append(sorted(c["id"] for c in versions if c["payload"]["start"] == c["session"]))
+                expired = sorted(c["id"] for c in versions if self.store.expired_market_snapshot(c, self.now()))
+                if expired:
+                    identities.append(["expired", expired])
             return digest(identities)
 
         def current_notices():
-            return digest([EXTRACTOR_VERSION, [r["id"] for r in self._notices(start, end)]])
+            identity = [EXTRACTOR_VERSION, PAIRING_RULE, SCAN_RULE, OPINION_RULE,
+                        [r["id"] for r in self._notices(self.earlier_start or start, end)]]
+            if self.earlier_start and download_market:
+                identity.append("price-before-documents")
+            return digest(identity)
 
         previous_scope = self.state.get("scope") or {}
         same_discovery = (self.state.get("end") == end
@@ -1349,7 +1662,19 @@ class DisclosureCollector:
                           and self.state.get("discovery_identity") == current_notices()
                           and ("document_identity" not in self.state or self.state["document_identity"] == related_documents()))
         same_input = same_discovery and previous_scope == scope
-        if (same_input and self.state.get("issuer_window_bodies_checked") is True
+        previous_optional = (self.state.get("last_result") or {}).get("earlier_collection") or {}
+        retry_optional = previous_optional.get("retry_at")
+        optional_due = bool(retry_optional and self.now() >= aware_time(retry_optional))
+        # A completed collection is reusable only while the day-specific bars remain valid.
+        if same_input and download_market and self.earlier_start:
+            prior_codes = [*self.state.get("candidates", {}), *previous_optional.get("codes", [])]
+            previously_missing = previous_optional.get("missing_bars", [])
+            if (self._missing_bars([c for c in prior_codes if c not in previously_missing], as_of)
+                    and not any(i.get("kind") == "CANDIDATE_BAR_PENDING"
+                                for i in self.state.get("last_result", {}).get("issues", []))):
+                same_input = same_discovery = False
+        if (same_input and not optional_due
+                and self.state.get("issuer_window_bodies_checked") is True
                 and self.state.get("status") == "COMPLETE" and self.state.get("scope") == scope
                 and self.state.get("end") == end):
             previous = self.state.get("last_result") or {}
@@ -1368,6 +1693,9 @@ class DisclosureCollector:
                            or row["date"] >= as_of for row in gaps)):
                 return {"state": "PARTIAL", "target": target, "reason": "HISTORICAL_GAP_RECOVERY_NOT_ELIGIBLE"}
         previous = self.state.get("last_result") or {}
+        if previous_optional:
+            # Returning a prior checkpoint must not report the previous provider calls again.
+            previous = {**previous, "earlier_collection": {**previous_optional, "requests": 0}}
         retry = previous.get("next_retry_at")
         def missing_locally(gap):
             market, day = gap["market"], gap["date"]
@@ -1394,7 +1722,14 @@ class DisclosureCollector:
                 self.state["seconds"] + 31 > target_limit(self.state, "seconds")):
             return {"state":"PARTIAL", "target":target, "reason":"TARGET_BUDGET_EXHAUSTED",
                     "progress":{**previous, **resource_balance(self.state)}}
-        if same_input and not proof_arrived and retry and self.now() < aware_time(retry) and not recover_historical_gaps:
+        if gaps and self.state.get("quota_contract") == "TARGET_RESOURCES":
+            protected = AFTER_MIDNIGHT_SECONDS if end < target else 0
+            room = target_limit(self.state, "seconds") - self.state["seconds"] - protected
+            if min(room, budget, (self.cutoff - self.now()).total_seconds()) < DIRECTORY_MIN_SECONDS:
+                return {**previous, "state": "PARTIAL", "target": target, "round": {},
+                        "reason": "SLICE_TOO_SHORT", **resource_balance(self.state)}
+        if (same_input and not proof_arrived and retry and self.now() < aware_time(retry)
+                and not recover_historical_gaps and not optional_due):
             return {**previous, "round": {}, "reused_market_update": None,
                     "reason": previous.get("wait_reason", "SOURCE_COOLDOWN")}
         try:
@@ -1417,7 +1752,7 @@ class DisclosureCollector:
                         "reason": "WAIT_FOR_WINDOW_CAPACITY_OR_SOURCE"}
         market_pending = (download_market and self.state.get("candidates")
                           and (previous.get("reused_market_update") or {}).get("state") != "COMPLETE")
-        if (not recover_historical_gaps and not priority and same_discovery and not market_pending
+        if (not recover_historical_gaps and not priority and same_discovery and not market_pending and not optional_due
                 and self.state["batches"] >= 1 and previous.get("issues")
                 and all(i["kind"] in {"DOCUMENT_FIELDS_PENDING", "MISSING_PDF_ROUTE", "RELATED_DOCUMENT_UNCONFIRMED"}
                         for i in previous["issues"]) and not previous.get("missing_windows")):
@@ -1441,9 +1776,7 @@ class DisclosureCollector:
         self.midnight_reserve = AFTER_MIDNIGHT_DIRECTORY_REQUESTS if before_target else 0
         complete, market_result = self._run(as_of, start, end, days, holding_start, priority, open_entries,
                                             download_market, pending_ranges)
-        optional = None
-        if self.earlier_start and complete:
-            optional = self._earlier_market_work(as_of, start, end, self.earlier_start, priority, download_market)
+        optional = self.earlier_result
         status = "COMPLETE" if complete and not self.issues else "PARTIAL"
         result = {"state": status, "target": target, "as_of": as_of, "start": start, "end": end,
                   "directories_complete": sum((m, day, day) in self.completed
@@ -1457,6 +1790,17 @@ class DisclosureCollector:
                   "round": self._finish_batch(started, reserve), "batches": self.state["batches"],
                   "issues": self.issues, "reused_market_update": market_result}
         if optional is not None:
+            self.state["earlier_codes"] = optional.get("codes", [])
+            transient = any(not (self.issues and i["kind"] == "CANDIDATE_DATA_PENDING")
+                            and i["kind"] not in {"DOCUMENT_FIELDS_PENDING", "MISSING_PDF_ROUTE",
+                            "RELATED_DOCUMENT_UNCONFIRMED"} for i in optional.get("issues", []))
+            market_wait = download_market and (optional.get("market") or {}).get("state") != "COMPLETE"
+            if ((optional["state"] == "PARTIAL" and (transient or market_wait))
+                    or (optional.get("reason") == "PRIMARY_WORK_OR_BUDGET" and len(self.state.get("candidates", {})) < 8)):
+                attempts = previous_optional.get("retries", 0) + 1 if same_input else 0
+                optional["retries"] = attempts
+                if attempts < 3:
+                    optional["retry_at"] = (self.now() + timedelta(seconds=60 * 2**attempts)).isoformat()
             result["earlier_collection"] = optional
         if self.state.get("quota_contract"):
             pages = [{"scope": entry["scope"], "source": entry.get("source"),

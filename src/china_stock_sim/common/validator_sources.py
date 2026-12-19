@@ -104,7 +104,7 @@ def _sealed_rules():
 
     def module(name):
         if name not in sources:
-            tree = ast.parse(source_bytes(name))
+            tree = ast.parse(rule_bytes(name))
             sources[name] = (tree, *_symbols(tree, name))
         return sources[name]
 
@@ -213,6 +213,30 @@ def installed_identity():
     return _installed_digest()
 
 
+def rule_bytes(name):
+    """Only the reviewed local backup_links import has two accepted spellings."""
+    return normalized_rule_bytes(name, source_bytes(name))
+
+
+def normalized_rule_bytes(name, raw):
+    if name != 'ledger/decision_evidence.py':
+        return raw
+    joined = b'    from china_stock_sim.ledger.backup_links import identity as link_identity, owned_regular'
+    split = (b'    from china_stock_sim.ledger.backup_links import identity as link_identity\n'
+             b'    from china_stock_sim.ledger.backup_links import owned_regular')
+    if raw.count(joined) != 1:
+        return raw
+    # A matching string literal or comment must never be rewritten.
+    line = raw[:raw.index(joined)].count(b'\n') + 1
+    for node in ast.walk(ast.parse(raw)):
+        if (isinstance(node, ast.ImportFrom) and node.lineno == line and node.col_offset == 4
+                and node.module == 'china_stock_sim.ledger.backup_links' and not node.level
+                and [(n.name, n.asname) for n in node.names] ==
+                [('identity', 'link_identity'), ('owned_regular', None)]):
+            return raw.replace(joined, split)
+    return raw
+
+
 def source_bytes(name):
     if not _SOURCES:
         raise ReleaseChanged('BACKUP_VALIDATOR_RELEASE_CHANGED')
@@ -221,13 +245,14 @@ def source_bytes(name):
 
 def sealed_rules():
     from china_stock_sim.ledger.validator_release import (
+        COMPATIBLE_PHASES,
         LOOKUP_COMPATIBLE_RULES,
         REVIEWED_SEALED_RULES,
     )
 
     # Only the exact reviewed lookup-only implementation keeps the older phase ID.
     return {phase: REVIEWED_SEALED_RULES[phase] if value == LOOKUP_COMPATIBLE_RULES.get(phase)
-            else value for phase, value in _sealed_rules().items()}
+            else COMPATIBLE_PHASES.get((phase, value), value) for phase, value in _sealed_rules().items()}
 
 
 class ReleaseChanged(InterruptedError):

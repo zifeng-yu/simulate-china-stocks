@@ -260,8 +260,20 @@ class StrategyDecisionsMixin:
                              and prior['document'] == grant['prior_decision_ref'])
             if grant and not reopening and prior.get('retry_authorization_document') != grant['authorization_document']:
                 raise LedgerError('CONFLICT', '未绑定当前目标续办授权')
+            # Recompute only an unexecuted S4 proposal whose financial snapshot expired.
+            stale_s4 = bool(prior and prior["state"] == "PROPOSED" and state == "PREPARED"
+                            and tx.account["strategy_id"] == prior["strategy_id"] == "S4"
+                            and prior["account_revision"] < tx.state["account_revision"]
+                            and prior["policy_id"] == policy["policy_id"]
+                            and prior["policy_hash"] == policy["policy_hash"]
+                            and prior["strategy_implementation_hash"] == registered["implementation_hash"]
+                            and prior["market_as_of"] == payload["market_as_of"]
+                            and cutoff >= aware_time(prior["input_cutoff"])
+                            and not prior["plan_id"] and not prior.get("parent_task_id")
+                            and not attempts and not grant and not prior.get("model_attempt_ids")
+                            and not any(o.get("target_session") == target for o in tx.list("orders")))
             if ((attempts[2:] if grant else attempts)
-                    or prior and prior['state'] not in {'WAITING_INPUT', 'PREPARED'} and not reopening):
+                    or prior and prior['state'] not in {'WAITING_INPUT', 'PREPARED'} and not reopening and not stale_s4):
                 raise LedgerError('CONFLICT', '已有模型占位或最终提案，禁止替换准备输入')
             row = {'decision_id': identity, 'account_id': account_id, 'target_session': target,
                    'state': state, 'market_as_of': payload['market_as_of'],
@@ -283,7 +295,7 @@ class StrategyDecisionsMixin:
                    'history': prior['history'] if prior else []}
             if grant:
                 row['retry_authorization_document'] = grant['authorization_document']
-            row = _append_history(self.root, row, tx.now, 'PREPARE')
+            row = _append_history(self.root, row, tx.now, 'S4_REPREPARE_STALE' if stale_s4 else 'PREPARE')
             tx.save('strategy_decisions', identity, row)
             return {'decision_id': identity, 'decision_state': state, 'sequence': row['sequence'],
                     'input_hash': input_hash, 'policy_id': row['policy_id'], 'policy_hash': row['policy_hash']}

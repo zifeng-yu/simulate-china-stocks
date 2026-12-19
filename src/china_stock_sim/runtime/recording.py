@@ -718,6 +718,7 @@ def _backup_delivery_progress(result):
     if not isinstance(progress, dict):
         return {}
     fields = ('units_completed', 'units_this_call', 'units_reused', 'units_invalidated',
+              'original_proof_hits', 'strategy_rows_skipped', 'dependencies_rebound', 'daily_units_reused', 'daily_rows_reused', 'daily_exports_reused',
               'prefix_rows_hashed', 'prefix_rows_reused', 'checkpoint_ms',
               'slice_elapsed_ms', 'slice_overrun_ms', 'changed_dependency_count', 'required_unit_ms')
     summary = {key: progress[key] for key in fields
@@ -731,7 +732,7 @@ def _backup_delivery_progress(result):
             summary[key] = progress[key]
     if isinstance(progress.get('checkpoint_digest'), str) and re.fullmatch('[0-9a-f]{64}', progress['checkpoint_digest']):
         summary['checkpoint_digest'] = progress['checkpoint_digest']
-    if phase in ('core', 'members', 'strategy', 'original', 'binding', 'export', 'copy', 'closure', 'final', 'cached', 'complete'):
+    if phase in ('core', 'members', 'strategy', 'original', 'binding', 'export', 'copy', 'closure', 'final', 'cached', 'complete', 'restore'):
         summary['phase'] = phase
     for key in ('resumed', 'proof_reused', 'extended_first_unit'):
         if type(progress.get(key)) is bool:

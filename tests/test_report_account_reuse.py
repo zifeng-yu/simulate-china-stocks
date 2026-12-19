@@ -538,3 +538,19 @@ def test_report_distinguishes_inputs_and_validator(four_accounts, input_changed,
         if input_changed:
             scope = replace(scope, key='x')
         assert account_cache.lookup(book.root, 'LLM', scope, 'changed' if rule_changed else version) == (None, reason)
+
+
+def test_report_document_rule_isolates_export_but_keeps_document_reader(monkeypatch):
+    from china_stock_sim.ledger import decision_evidence as evidence
+
+    identity = evidence.verification_identity()
+    hashes = dict(evidence._RULE_CACHE[0])
+    rule = evidence._report_document_rule(identity)
+    try:
+        for name, expected in [('market/evidence.py', True), ('ledger/document_objects.py', False)]:
+            updated = {**hashes, name: '7' * 64}
+            monkeypatch.setattr(evidence, '_RULE_CACHE', (tuple(updated.items()), identity))
+            evidence._report_document_rule.cache_clear()
+            assert (evidence._report_document_rule(identity) == rule) is expected
+    finally:
+        evidence._report_document_rule.cache_clear()

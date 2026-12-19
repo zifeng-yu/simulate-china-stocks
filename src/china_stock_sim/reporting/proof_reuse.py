@@ -6,6 +6,7 @@ from contextlib import closing
 from time import monotonic
 
 from china_stock_sim.ledger import decision_evidence as evidence
+from china_stock_sim.ledger.backup_links import identity as link_identity
 from china_stock_sim.ledger.backup_links import owned_regular
 from china_stock_sim.ledger.backup_verification import IndexRows
 from china_stock_sim.ledger.document_objects import file_identity
@@ -75,10 +76,17 @@ class ReportProofReuse:
                     if self.hashes.get(token) != expected:
                         if already_read:
                             return None
-                        verified = _verified_backup_file(root, name, expected)
-                        if verified['file_identity'] != stamp:
+                        chains = evidence.scope_link_chains(root)
+                        current = link_identity(owned_regular(root, name))
+                        if current['stamp'] != stamp:
                             raise EvidenceChanged(name)
-                        evidence._metric('proof_rehash_bytes', stamp[2])
+                        if evidence._chain_reaches(root, chains, before, current, expected):
+                            evidence._metric('report_link_proof_hits')
+                        else:
+                            verified = _verified_backup_file(root, name, expected)
+                            if verified['file_identity'] != stamp:
+                                raise EvidenceChanged(name)
+                            evidence._metric('proof_rehash_bytes', stamp[2])
                         if len(self.hashes) < 4096:
                             self.hashes[token] = expected
                     changed = True

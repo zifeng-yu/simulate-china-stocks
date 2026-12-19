@@ -69,7 +69,7 @@ def test_pdf_accounting_survives_restart(tmp_path):
 
         return fail
 
-    for n, charged in [(33, 33), (None, 6 * MIB), (-1, 6 * MIB), (6 * MIB + 1, 6 * MIB)]:
+    for n, charged in [(33, 33), (None, 12 * MIB), (-1, 12 * MIB), (12 * MIB + 1, 12 * MIB)]:
         c = make(failed(n))
         before = c.state["pdf_bytes"]
         with pytest.raises(HTTPProviderError):
@@ -77,7 +77,7 @@ def test_pdf_accounting_survives_restart(tmp_path):
         assert state_value(path, {})["pdf_bytes"] == before + charged
 
 
-@pytest.mark.parametrize("scenario,expected", [("404", 0), ("bad", 4), ("read_timeout", None)])
+@pytest.mark.parametrize("scenario,expected", [("404", 0), ("bad", 4), ("read_timeout", 0)])
 def test_worker_reports_observed_bytes(monkeypatch, scenario, expected):
     stdin = SimpleNamespace(
         buffer=io.BytesIO(
@@ -99,9 +99,15 @@ def test_worker_reports_observed_bytes(monkeypatch, scenario, expected):
         def __exit__(self, *exc):
             return False
 
-        def read(self, _):
+        def getheader(self, key):
+            return None
+
+        def read1(self, _):
             if scenario == "read_timeout":
                 raise TimeoutError()
+            if getattr(self, "sent", False):
+                return b""
+            self.sent = True
             return b"junk"
 
     def open_(*a, **kw):

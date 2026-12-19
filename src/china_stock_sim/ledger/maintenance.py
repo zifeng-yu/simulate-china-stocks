@@ -176,7 +176,7 @@ def _references(value, paths, snapshots, observations, documents, objects=None, 
                 snapshots.add(item)
             pdf = key == 'pdf' and evidence_objects.is_reference(item) and (
                 item['_evidence_ref']['encoding'] == 'bytes+zlib'
-                and item['_evidence_ref']['bytes'] <= 6 * 1024 * 1024)
+                and item['_evidence_ref']['bytes'] <= 12 * 1024 * 1024)
             _references(item, paths, snapshots, observations, documents, objects,
                         opaque=pdf or key in {'original_record_ref', 'account_view_evidence'})
     elif isinstance(value, (list, tuple)):
@@ -367,6 +367,9 @@ class MaintenanceMixin:
         # Share the same inode index across semantic checks and export batches.
         link_transitions = scope_link_chains(self.root)
         files, market = [], []
+        if progress:
+            from .backup_delta import prepare
+            prepare(progress, db)
         issues = (strategy_integrity(self.root, db, unit=progress.unit) if progress
                   else _strategy_integrity(self.root, db))
         snapshots, observations = set(), set()
@@ -390,9 +393,14 @@ class MaintenanceMixin:
                     except (ValueError, TypeError):
                         pass
         snapshots, observations = sorted(snapshots), sorted(observations)
-        snapshot_chunk, obs_chunk = (1, 256) if progress else (1000, 100000)
+        if progress:
+            from . import backup_delta
+            backup_delta.begin_exports(progress, self.market)
+        snapshot_chunk, obs_chunk = (8, 1024) if progress else (1000, 100000)
         snapshot_batches = [snapshots[i:i+snapshot_chunk] for i in range(0, len(snapshots), snapshot_chunk)]
-        observation_batches = [observations[i:i+obs_chunk] for i in range(0, len(observations), obs_chunk)]
+        observation_batches = (backup_delta.observation_batches(progress, observations, obs_chunk)
+                               if progress and not snapshots else
+                               [observations[i:i+obs_chunk] for i in range(0, len(observations), obs_chunk)])
         for index in range(max(len(snapshot_batches), len(observation_batches))):
             batch = snapshot_batches[index] if index < len(snapshot_batches) else []
             observed = observation_batches[index] if index < len(observation_batches) else []
@@ -402,7 +410,7 @@ class MaintenanceMixin:
                 def export():
                     return self.market.evidence_manifest(batch, observation_ids=observed,
                                                          verified_transitions=link_transitions)
-                exported = progress.unit('export:' + digest([batch, observed]), export) if progress else export()
+                exported = backup_delta.export(progress, self.market, batch, observed, export) if progress else export()
                 if exported.get('state') != 'READY':
                     raise ValueError('市场证据清单未就绪')
                 files.extend(exported['files'])
@@ -416,6 +424,8 @@ class MaintenanceMixin:
                 market.append({'snapshot_ids': batch, 'observation_ids': observed, 'verified': False})
                 issues.append({'kind': 'MARKET_EVIDENCE_UNAVAILABLE',
                                'snapshot_ids': batch, 'reason': str(exc)})
+        if progress:
+            backup_delta.begin_exports(progress, self.market)
         return {'files': list({item['path']: item for item in files}.values()), 'market_snapshots': market, 'issues': issues,
                 'state': 'COMPLETE' if not issues else 'PARTIAL',
                 'market_archive_scope': 'Verified snapshot and recursive source files are copied; the mutable market index must be restored separately.'}
@@ -480,6 +490,7 @@ class MaintenanceMixin:
         try:
             if captured and progress:
                 progress.bind_capture_rows(destination)
+                progress.database_stamp = file_identity(destination)
             with closing(readonly_connection(destination if captured else self.settings.database)) as source:
                 source.execute('BEGIN')
                 version = check_schema(source, legacy=legacy)
@@ -546,9 +557,10 @@ class MaintenanceMixin:
             expected_manifest = hashlib.sha256((json.dumps(manifest, ensure_ascii=False,
                 indent=2, allow_nan=False) + '\n').encode()).hexdigest()
             core_files.append(_verified_backup_file(folder, 'manifest.json', expected_manifest))
-            if label == 'daily':
+            if label == 'daily' and not captured:
                 candidates = sorted((p for p in folder.parent.glob('daily-*')
-                                     if (p / 'manifest.json').is_file()
+                                     if not p.name.startswith('daily-workflow-') and not p.is_symlink()
+                                     and (p / 'manifest.json').is_file()
                                      and not (p / 'failure.json').exists()
                                      and json.loads((p / 'manifest.json').read_text()).get('state') == 'COMPLETE'),
                                     key=lambda p: (json.loads((p / 'manifest.json').read_text())['created_at'],
@@ -621,6 +633,37 @@ class MaintenanceMixin:
             if copy.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                 raise ValueError('备份库完整性检查失败')
 
+    @staticmethod
+    def _clone_workflow_database(db, source, destination):
+        """Clone a pinned rollback-mode snapshot, never a live WAL or hard link."""
+        import sys
+        if (sys.platform != 'darwin' or not db.in_transaction
+                or db.execute('PRAGMA journal_mode').fetchone()[0] != 'delete'
+                or db.execute('PRAGMA database_list').fetchone()[2] != str(source)
+                or source.is_symlink() or any(os.path.lexists(str(source) + suffix)
+                                              for suffix in ('-wal', '-journal', '-shm'))):
+            return False
+        # The caller holds the ledger lock and SELECT has pinned the shared
+        # SQLite lock. APFS separates the files on the first changed block.
+        import ctypes
+        clone = getattr(ctypes.CDLL(None), 'clonefile', None)
+        if clone is None:
+            return False
+        clone.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
+        clone.restype = ctypes.c_int
+        before = file_identity(source)
+        if clone(os.fsencode(source), os.fsencode(destination), 0):
+            if os.path.lexists(destination):
+                raise ValueError('备份克隆目标不完整')
+            return False
+        after = file_identity(destination)
+        if (file_identity(source) != before or before[:2] == after[:2] or before[2] != after[2]):
+            raise ValueError('备份克隆期间数据库身份变化')
+        with closing(readonly_connection(destination)) as copied:
+            if copied.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                raise ValueError('备份库完整性检查失败')
+        return True
+
     def capture_workflow_backup(self, backup_id, versions):
         """Capture each workflow revision independently before deferring evidence work."""
         if not re.fullmatch(r'daily-workflow-[0-9a-f]{64}', backup_id):
@@ -647,7 +690,9 @@ class MaintenanceMixin:
                                      'SELECT account_id,data FROM account_state ORDER BY account_id')]
                     if observed != versions:
                         return {'state': 'STALE_ACCOUNT', 'reason': 'BACKUP_REVISIONS_CHANGED'}
-                    self._copy_backup_database(db, staging / 'ledger.sqlite3')
+                    destination = staging / 'ledger.sqlite3'
+                    if not self._clone_workflow_database(db, self.settings.database, destination):
+                        self._copy_backup_database(db, destination)
                 for item in config:
                     destination = staging / 'configuration' / item['path']
                     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -772,6 +817,10 @@ class MaintenanceMixin:
                     return {'state': 'WAITING', 'backup_id': backup_id, 'reason': 'BACKUP_ARCHIVE_IN_PROGRESS',
                             'verification_phase': progress.phase, 'verification_progress': progress.summary()}
                 if result.get('state') == 'COMPLETE':
+                    from .backup_delta import publish
+                    with closing(readonly_connection(folder / 'ledger.sqlite3')) as db:
+                        db.execute('BEGIN')
+                        publish(progress, db)
                     result = {**result, 'verification_phase': 'complete',
                               'verification_progress': progress.summary()}
                 progress.clear()
@@ -812,10 +861,28 @@ class MaintenanceMixin:
 
         return verify_archive_step(self, backup_id, budget_seconds=budget_seconds)
 
-    def restore_backup(self, backup_id, target_root):
+    def weekly_backup_check(self, backup_id, *, week, budget_seconds, protected=(), verified=None):
+        from .backup_weekly import drill
+        return drill(self, backup_id, week, budget_seconds, protected, verified or {})
+
+    def restore_backup(self, backup_id, target_root, *, deadline=None, wall_deadline=None):
         """Restore only into a new isolated directory; never overwrite a running ledger."""
         if not isinstance(backup_id, str) or Path(backup_id).name != backup_id:
             raise ValueError('备份ID无效')
+        if deadline is not None and wall_deadline is None:
+            wall_deadline = wall_time() + max(0, deadline - monotonic())
+
+        def check_budget():
+            if ((deadline is not None and monotonic() >= deadline)
+                    or (wall_deadline is not None and wall_time() >= wall_deadline)):
+                raise TimeoutError('恢复演练到达调度边界')
+
+        def members(items):
+            for item in items:
+                check_budget()
+                yield item
+
+        check_budget()
         folder = local_path(self.root, f'data/backups/ledger/{backup_id}')
         verification = self.verify_backup(backup_id)
         if verification['state'] not in {'READY', 'PARTIAL'}:
@@ -845,7 +912,7 @@ class MaintenanceMixin:
             raise ValueError('备份缺少自身配置，拒绝使用当前配置恢复')
         allowed = {f'configs/{name}' for name in BACKUP_CONFIGS}
         seen, default = set(), None
-        for item in configuration:
+        for item in members(configuration):
             relative = item.get('path')
             if relative not in allowed or relative in seen:
                 raise ValueError('备份配置清单包含未知或重复路径')
@@ -863,7 +930,7 @@ class MaintenanceMixin:
         if not database.is_relative_to(target / 'data/state'):
             raise ValueError('备份账本路径必须保存于data/state下')
         # Verify every copied evidence byte before creating the recovery tree.
-        layouts, _ = _backup_evidence_layouts(folder / 'evidence', manifest['evidence']['files'])
+        layouts, _ = _backup_evidence_layouts(folder / 'evidence', members(manifest['evidence']['files']))
         # A PARTIAL creation proof can include recorded index failures. Only
         # READY certifies strategy indexes for this exact authenticated manifest.
         if verification['state'] == 'PARTIAL':
@@ -875,6 +942,7 @@ class MaintenanceMixin:
         _archive_flags(folder)
         if database_guard != file_identity(source):
             raise EvidenceChanged('ledger.sqlite3')
+        check_budget()
         target.mkdir(parents=True, exist_ok=True)
         database.parent.mkdir(parents=True)
         with closing(readonly_connection(source)) as db, closing(sqlite3.connect(database)) as dest:
@@ -888,7 +956,7 @@ class MaintenanceMixin:
             balances = dict(verified.execute('SELECT account_id,SUM(amount_fen) FROM cash_entries GROUP BY account_id'))
             if balances != manifest['balances_fen']:
                 raise ValueError('恢复后的账户余额与备份不符')
-        for item in manifest['evidence']['files']:
+        for item in members(manifest['evidence']['files']):
             dest = local_path(target, item['path'])
             dest.parent.mkdir(parents=True, exist_ok=True)
             layout = layouts[item['path']]
@@ -900,7 +968,7 @@ class MaintenanceMixin:
                 shutil.copyfile(folder / 'evidence' / item['path'], dest)
             if file_hash(dest) != item['sha256']:
                 raise ValueError('恢复后的证据文件摘要不符')
-        for item in configuration:
+        for item in members(configuration):
             dest = local_path(target, item['path'])
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(folder / 'configuration' / item['path'], dest)

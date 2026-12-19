@@ -463,6 +463,7 @@ def target_app(settings, scope, monkeypatch):
     monkeypatch.setattr(workflow, "policy_digest", lambda _: "rules")
     app = object.__new__(workflow.WorkflowApplication)
     app.root, app.settings, app._now = settings.root, settings, lambda: NOW
+    app.scheduled = False
     app._target_archive_scope = lambda *_: scope
     return app
 
@@ -507,6 +508,7 @@ def test_intermediate_verification_waits_for_real_target_end_then_is_serviced(se
     assert direct["state"] == "PARTIAL" and direct["reason"] == "TARGET_PROCESS_END_UNOBSERVED"
     assert visits == [middle] and not direct.get("target_close_required")
     visits.clear()
+    app.scheduled = True
     monkeypatch.setattr(recording, "_now", lambda: T2)
     def close_observed():
         close = app._verify_sealed_deliveries(business)

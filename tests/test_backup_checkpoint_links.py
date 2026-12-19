@@ -346,7 +346,7 @@ def test_sealed_peer_stays_recoverable_through_writer_pause_and_restart(book_wit
         assert book.verify_backup(bid)['state'] == 'READY'
 
 
-def test_rotation_at_seal_preserves_writers_own_members_from_previous_slice(book_with_originals, monkeypatch, tmp_path):
+def test_automatic_seal_defers_rotation_and_preserves_members_from_previous_slice(book_with_originals, monkeypatch, tmp_path):
     from datetime import timedelta
 
     book = book_with_originals
@@ -364,4 +364,5 @@ def test_rotation_at_seal_preserves_writers_own_members_from_previous_slice(book
     assert result['state'] == 'COMPLETE', result
     assert book.verify_backup_step(bid, budget_seconds=60)['state'] == 'READY'
     assert book.restore_backup(bid, tmp_path/'rotation-restore')['state'].startswith('RESTORED')
-    assert len(list((book.root/'data/backups/ledger').glob('daily-*'))) == 30
+    # Scheduled seals may not prune the prior points before a weekly restore drill.
+    assert len(list((book.root/'data/backups/ledger').glob('daily-*'))) == 31

@@ -244,7 +244,7 @@ def test_same_document_issue_skips_both_modes_and_keeps_midnight_budget(root):
              "end": "2026-11-22", "scope": scope, "batches": 4, "seconds": 465,
              "status": "PARTIAL", "directories": 12, "pdf_count": 1, "pdf_bytes": 0,
              "attachments": {}, "candidates": {CODE: "saved"}, "completed": {},
-             "discovery_identity": digest([EXTRACTOR_VERSION, []]),
+             "discovery_identity": state_value(path, {})["discovery_identity"],
              "last_result": {"state": "PARTIAL", "missing_windows": [],
                              "reused_market_update": {"state": "COMPLETE"},
                              "issues": [{"kind": "DOCUMENT_FIELDS_PENDING"}]}}
@@ -253,7 +253,7 @@ def test_same_document_issue_skips_both_modes_and_keeps_midnight_budget(root):
         result = c.run(**{**CASE, "download_market": with_market}, holding_since="2026-11-18")
         assert result["reason"] == "WAIT_FOR_NEW_DISCLOSURE_OR_DATE"
         assert state_value(path, {})["batches"] == 4
-    state["discovery_identity"] = "outdated"
+    state["discovery_identity"] = digest([EXTRACTOR_VERSION, []])
     save_state(path, state)
     result = c.run(**CASE, holding_since="2026-11-18")
     assert result["reason"] == "WAIT_FOR_MIDNIGHT_WINDOWS"
@@ -639,7 +639,7 @@ def test_open_entry_reuses_issuer_priority_without_a_second_new_candidate_slot(r
     assert c.store.query(code=CODE, start="2025-07-06", end=NOW[:10], cutoff=NOW).ready
 
 
-def test_two_undated_corrections_one_issuer_and_one_history_window(root):
+def test_two_undated_corrections_one_issuer_and_one_history_window(root, monkeypatch):
     calls = []
     def dispatch(kind, params):
         if kind == "pdf":
@@ -656,6 +656,27 @@ def test_two_undated_corrections_one_issuer_and_one_history_window(root):
     calls.clear()
     again = c.run(**CASE)
     assert again["reason"] == "WAIT_FOR_NEW_DISCLOSURE_OR_DATE" and again["batches"] == 1 and not calls
+
+    from china_stock_sim.market import disclosure_collect as rules
+
+    for i, key in enumerate(("PAIRING_RULE", "SCAN_RULE"), 2):
+        monkeypatch.setattr(rules, key, "updated")
+        refreshed = c.run(**CASE)
+        assert refreshed["batches"] == i and not calls
+        assert c.run(**CASE)["batches"] == i and not calls
+    assert not rules._review_current({"ocr_review": {"engine": "Vision"}, "scan_rule": "old"})
+    assert rules._review_current({"ocr_review": {"engine": "Vision"}, "scan_rule": "updated"})
+    for metadata in ({"ocr_review": {"engine": "Vision"}}, {"scan_identifiers": {"issuer": "verified"}},
+                     {"mixed_report": None}):
+        assert not rules._review_current(metadata)
+        assert not rules._review_current(dict(metadata, scan_rule="previous"))
+        assert rules._review_current(dict(metadata, scan_rule="updated"))
+    staged = {"ocr_failures": 2, "attempt_rule": "old", "blob": "same"}
+    rules._bind_scan_attempts(staged)
+    assert staged == {"attempt_rule": "updated", "blob": "same"}
+    staged["ocr_failures"] = 2
+    rules._bind_scan_attempts(staged)
+    assert staged["ocr_failures"] == 2
 
 
 def test_explicit_related_older_undated_body_is_collected_with_current_version(root):
@@ -1090,3 +1111,155 @@ def test_directory_continuation_checks_funds_and_cooldowns_without_changing_chec
     # No progress, exhausted grant, and unrelated provider availability cannot bypass a wait.
     save_state(c.state_dir / "cooldowns.json", {k: TARGET + "T00:00:00+08:00" for k in ("sse", "cninfo")})
     assert not c._grant_work(*args, directory_preview=True)
+
+
+@pytest.mark.parametrize("remaining", [31.11, 33, 38])
+@pytest.mark.parametrize("midnight_reserve", [0, 120])
+def test_directory_slice_can_dispatch_after_decision_reserve(root, remaining, midnight_reserve):
+    c, (missing, previous, end, budget) = _checkpoint_for_quota(root, 10, 13)
+    if not midnight_reserve:
+        end = TARGET
+        c.clock = lambda: datetime.fromisoformat(TARGET + "T00:08:00+08:00")
+    c.state["seconds"] = 600 - midnight_reserve - remaining
+    c.state["granted_limits"]["directories"] = 247
+    c.state["directories"] = 211
+    assert c._grant_work(missing, previous, end, budget)
+    assert c.state["granted_limits"]["seconds"] == 720
+    c.state["seconds"] += 120
+    assert not c._grant_work(missing, previous, end, budget)
+    assert c.state["granted_limits"]["seconds"] == 720
+
+
+def test_midnight_reopens_both_market_directories_before_resuming(root):
+    from china_stock_sim.market.disclosure_collect import save_state, state_value
+
+    stamp = datetime.fromisoformat(NOW)
+    calls = []
+
+    def source(kind, params, *args, **kwargs):
+        calls.append(kind)
+        return json.dumps(body([], 0)).encode(), stamp.isoformat(), ""
+
+    def run():
+        return DisclosureCollector(root, clock=lambda: stamp, sleeper=lambda _: None,
+                                   transport=source).run(**CASE)
+
+    assert run()["directories_complete"] == 10
+    path = root / f"data/state/disclosures/target-{TARGET}.json"
+    state = state_value(path, {})
+    state["seconds"] = 568.887
+    save_state(path, state)
+    stamp += timedelta(hours=4)
+    calls.clear()
+    result = run()
+    assert result["state"] == "COMPLETE"
+    assert result["directories_complete"] == result["directories_required"] == 12
+    assert len(calls) == 8
+
+
+def test_evening_refreshes_completed_morning_snapshot_and_rechecks_after_two_hours(root):
+    calls = []
+    now = datetime.fromisoformat(NOW).replace(hour=0, minute=5)
+    def fetch(kind, params, timeout, **kw):
+        calls.append(requested_day(params))
+        return json.dumps(body([], 0)).encode(), now.isoformat(), "https://www.cninfo.com.cn/"
+    c = DisclosureCollector(root, transport=fetch, clock=lambda: now, sleeper=lambda _: None)
+    assert c.run(**CASE)["state"] == "COMPLETE"
+    calls.clear()
+    now = now.replace(hour=18, minute=10)
+    assert not c.store.current_coverage("SH", now.date().isoformat(), now.date().isoformat(), now)
+    assert c.run(**CASE)["state"] == "COMPLETE"
+    assert calls == ["2026-11-22"] * 4
+    assert c.run(**CASE)["state"] == "UNCHANGED"
+    now += timedelta(hours=2, seconds=1)
+    assert c.run(**CASE)["state"] == "COMPLETE"
+    assert len(calls) == 8
+
+
+def test_pending_document_grants_scale_with_unique_work_once(root):
+    c = collector(root, None)
+    c.cutoff = c.now() + timedelta(hours=1)
+    c.target_path = c.state_dir / "test.json"
+    c.state = dict(target=TARGET, directories=1, seconds=600, pdf_count=40, pdf_bytes=40*1024**2,
+                   market_requests=0)
+    pending = [{"kind": "DOCUMENT_PENDING", "scope": [CODE, doc]} for doc in ("cn:a", "sse:b", "cn:a")]
+    assert c._grant_work([], {"issues": pending}, NOW[:10], 120)
+    assert c.state["granted_limits"]["pdf_count"] == 43
+    c.state["pdf_count"] = 43
+    assert not c._grant_work([], {"issues": pending}, NOW[:10], 120)
+
+
+@pytest.mark.parametrize("count", [9, 20, 101])
+@pytest.mark.parametrize("qualified", [False, True])
+def test_sealed_candidate_limit_matches_assembly_and_empty_decision(root, monkeypatch, count, qualified):
+    from test_strategy_four import SESSIONS, bundle, packet, plan, security, upgraded
+
+    from china_stock_sim.common import strategy_four_market as market_input
+    from china_stock_sim.market.contracts import DataResult
+
+    codes = [f"SZ002{i:03d}" for i in range(count)]
+    def dispatch(kind, params):
+        if params["column"] != "szse" or requested_day(params) != DAY:
+            return body([], 0)
+        index = params["pageNum"]
+        rows = [{**row(DAY, i+1), "secCode": code[2:]} for i, code in enumerate(codes)]
+        return body(rows[(index-1)*30:index*30], count, index)
+    c = collector(root, fake_source(dispatch, []))
+    seen = []
+    monkeypatch.setattr(c, "_issuer_and_candidate", lambda code, *a: seen.append(code))
+    result = c.run(**CASE)
+    assert result["directories_complete"] == 10 and seen == sorted(codes, reverse=True)[:8]
+    facts = {code: security(upgraded(code, scope="CONSOLIDATED" if qualified and code == seen[0]
+                                     else "PARENT_ONLY")) for code in codes}
+    ctx = packet(facts)
+    class Projection:
+        cutoff = datetime.fromisoformat(NOW)
+
+        def read(self, method, **kwargs):
+            if method == "disclosures":
+                return c.market.disclosures(**kwargs, knowledge_cutoff=NOW)
+            if method == "prices":
+                return DataResult("WAITING_DATA")
+            return DataResult("READY", list(SESSIONS[-20:]), observation_ids=("calendar",))
+    monkeypatch.setattr(market_input, "_security", lambda projection, code, *a: facts[code])
+    assembled = market_input.assemble_market(Projection(), TARGET, DAY, [], [], {"entry_history": []}, {})
+    assert assembled["selected_new_issuers"] == seen
+    bundle(ctx)["selected_new_issuers"] = seen
+    for code in set(codes)-set(seen):
+        del ctx.securities[code]
+    decision = plan(ctx)
+    assert decision.state == "READY" and len(decision.ordered_intents) == int(qualified)
+    outside = [i for i in decision.calculation["exclusions"] if i["kind"] == "OUTSIDE_NEW_ISSUER_LIMIT"]
+    assert len(outside) == count - 8 and all(i["evidence"] for i in outside)
+
+
+def test_bar_only_deficit_grants_one_slice_per_distinct_scope(root):
+    c = collector(root, None)
+    c.cutoff = c.now() + timedelta(hours=1)
+    c.target_path = c.state_dir / "test.json"
+    c.state = dict(target=TARGET, directories=128, seconds=600, pdf_count=0, pdf_bytes=0, market_requests=32)
+    issues = [{"kind": "CANDIDATE_BAR_PENDING", "scope": [CODE, DAY]}]
+    assert c._grant_work([], {"issues": issues}, NOW[:10], 120)
+    assert c.state["granted_limits"]["market_requests"] == 36
+    c.state["market_requests"] = 36
+    assert not c._grant_work([], {"issues": issues}, NOW[:10], 120)
+
+
+def test_parser_retry_pins_body_without_duplicate_download(root):
+    calls, attempts = [], []
+    def parse(raw, timeout):
+        attempts.append(timeout)
+        if len(attempts) == 1:
+            raise ValueError("公告 PDF 解析超时")
+        return ["2026年前三季度业绩预增公告"]
+    c = collector(root, fake_source(make_market_case, calls), parser=parse)
+    c.run(**CASE)
+    assert attempts == [8, 20] and sum(k == "pdf" for k, _ in calls) == 1
+
+def test_link_objects_and_ambiguity():
+    from china_stock_sim.market.disclosure_store import related_tokens
+
+    assert related_tokens([{"announcementId": 123}, {"id": "123"}, {"document_id": "cn:124"}]) == (
+        ["123", "cn:124"], False)
+    for bad in ({"id": "1", "announcementId": "2"}, {"unexpected": "1"}, True, {"id": None}):
+        assert related_tokens(bad)[1]

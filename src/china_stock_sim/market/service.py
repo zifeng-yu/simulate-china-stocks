@@ -546,12 +546,12 @@ class MarketDataService:
             previous[key] = row
         return DataResult(facts.state, data, facts.issues, facts.observation_ids)
 
-    def disclosures(self, *, start, end, code=None, market=None, knowledge_cutoff=None, limit=100):
+    def disclosures(self, *, start, end, code=None, market=None, knowledge_cutoff=None, limit=100, complete=False):
         """Verified local disclosure facts. Never generates an order or contacts a source."""
         from china_stock_sim.market.disclosure_store import DisclosureStore
 
         return DisclosureStore(self.repository.root).query(
-            start=start, end=end, code=code, market=market, cutoff=knowledge_cutoff, limit=limit)
+            start=start, end=end, code=code, market=market, cutoff=knowledge_cutoff, limit=limit, complete=complete)
 
     def update(self, request, **kwargs):
         """Explicit write/network entry, deliberately separate from all read methods."""

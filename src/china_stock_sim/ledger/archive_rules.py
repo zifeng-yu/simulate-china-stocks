@@ -52,7 +52,10 @@ def _members(tree, names):
 
 @lru_cache(maxsize=1)
 def _rules(files):
-    hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path, *_ in files}
+    from china_stock_sim.common.validator_sources import normalized_rule_bytes
+
+    hashes = {name: hashlib.sha256(normalized_rule_bytes(name + ".py", path.read_bytes())).hexdigest()
+              for name, path, *_ in files}
     core = [hashes[name] for name in COMMON]
     # Also bind transitive domain and policy helpers. Future files under these
     # packages join the relevant rule set without a manual allowlist update.

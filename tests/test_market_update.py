@@ -582,3 +582,54 @@ def test_short_slice_tail_never_dispatches_or_counts_a_provider_failure(market_r
     assert all('dispatched_at' not in row for row in observed.values() if row['state'] == 'PAUSED')
     assert any(i.get("reason") == "SLICE_TOO_SHORT" for i in first["issues"])
     assert collect(market_root, sources, clock)["state"] == "COMPLETE"
+
+
+@pytest.mark.parametrize("jump", [3700, -5])
+def test_automatic_collection_rechecks_wall_time_after_provider(market_root, sources, clock, jump):
+    source = sources["baostock"]
+    provider = source.fetch
+
+    def suspend(query, params):
+        clock.advance(jump)
+        return provider(query, params)
+
+    source.fetch = suspend
+    result = collect(market_root, sources, clock, budget_seconds=60, reuse_business_session=True)
+    counts = result["request_counts"]
+    assert counts["budget_paused"] and result["state"] != "COMPLETE"
+    assert counts["dispatched"] == counts["succeeded"] == len(source.calls) == 1
+    assert not counts["failed"]
+    source.fetch = provider
+    assert collect(market_root, sources, clock, reuse_business_session=True)["state"] == "COMPLETE"
+
+
+def test_automatic_sleep_while_recording_never_dispatches_or_invents_failures(
+        market_root, sources, clock, monkeypatch):
+    save = MarketRepository.save_state
+
+    def suspend(repo, table, key, state):
+        save(repo, table, key, state)
+        if table == "requests" and state["state"] == "RUNNING":
+            clock.advance(3610)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MarketRepository, "save_state", suspend)
+        result = collect(market_root, sources, clock, budget_seconds=60, reuse_business_session=True)
+    assert not sources["baostock"].calls and not result["requests_this_run"]
+    assert not result["request_counts"]["failed"]
+    assert result["request_counts"]["budget_paused"] > 0
+    states = MarketRepository(market_root).states("requests")
+    assert states and all(s["state"] == "PAUSED" and not s["attempts"] for s in states.values())
+    assert collect(market_root, sources, clock, reuse_business_session=True)["state"] == "COMPLETE"
+
+
+def test_explicit_collection_uses_original_uptime_budget(market_root, sources, clock):
+    provider = sources["baostock"].fetch
+
+    def delayed(query, params):
+        clock.advance(90)
+        return provider(query, params)
+
+    sources["baostock"].fetch = delayed
+    result = collect(market_root, sources, clock, budget_seconds=60)
+    assert result["state"] == "COMPLETE" and result["requests_this_run"] > 1

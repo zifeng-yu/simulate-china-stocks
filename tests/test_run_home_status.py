@@ -1264,6 +1264,10 @@ def test_sealed_intermediate_can_await_extra_verification_after_valid_final_deli
     yes=sample()
     assert yes['backup_counts']['verified']==1 and yes['backup_counts']['historical_pending']==1
     assert yes['delivery_evidence']['complete'] and yes['delivered_at']==native
+    assert yes['backup_counts']['on_demand'] == 0
+    (home_settings.root/'data/backups/ledger'/mid/'ledger.sqlite3').write_bytes(b'db')
+    day['deliveries'][mid]['verification_receipt']['verification_rules_digest'] = policy_digest('previous')
+    assert sample()['backup_counts']['on_demand'] == 1
     (home_settings.root/'data/backups/ledger'/mid/'manifest.json').write_bytes(b'wrong')
     bad=sample()
     assert bad['backup_counts']['unsealed']==1 and bad['delivered_at'] is None
@@ -1559,3 +1563,32 @@ def test_cloud_slot_and_report_revisions_are_distinct(home_settings, delivered, 
     for page in [render_home(view), render_home(view, scope='cloud', cloud_publication=projection)]:
         assert f'S4 · 应交 {required} · 本机交易页 {local} · 云端包 {delivered or "待核"}' in page
         assert '时槽' in page
+
+
+def test_sleep_deferral_is_local_and_preserves_previous_failure(home_settings):
+    view = project_status(home_settings, facts=account_facts())
+    slot = '2026-11-02T21:30:00+08:00'
+    view['publication'] = {
+        'configured': True, 'enabled': True, 'state': 'WAITING_WAKE', 'scheduled_for': slot,
+        'outstanding_slot': slot, 'last_error': 'TRANSFER_FAILED',
+    }
+    local = render_home(view)
+    assert '暂缓上传' in local and '已到待补时槽' in local and '最近一次同步未成功' in local
+    assert '暂缓上传' not in render_home(view, scope='cloud', cloud_publication={'scheduled_for': slot})
+
+
+def test_live_weekly_drill_is_not_daily_delivery(settings):
+    now = '2028-01-04T20:10:00+08:00'
+    journal = journal_at(now)
+    attempt = journal['runs'][journal['current']]['attempts'][-1]
+    step = {'step_id': 'backup-weekly:2028-W01', 'state': 'RUNNING', 'recorded_at': now}
+    attempt['steps'] = [step]
+    def sample():
+        return project_status(settings, now=now, journal=journal)['current_run']
+    current = sample()
+    assert current['phase'] == 'backup_weekly' and '周检与恢复演练' in current['label']
+    assert 'backup_target' not in current
+    step['state'] = 'COMPLETE'
+    assert sample()['phase'] is None
+    step.update(state='RUNNING', step_id='backup-weekly:2027-W52')
+    assert sample()['phase'] is None

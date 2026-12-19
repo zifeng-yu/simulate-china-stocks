@@ -22,7 +22,7 @@ CN = "https://www.cninfo.com.cn"
 REFERER = CN + "/new/commonUrl?url=disclosure/list/notice"
 SSE = "https://www.sse.com.cn"
 SZSE = "https://www.szse.cn"
-PDF_BYTES = 6 * 1024 * 1024
+PDF_BYTES = 12 * 1024 * 1024
 JSON_BYTES = 2_000_000
 
 
@@ -111,14 +111,32 @@ def main():
         })
         opener = build_opener(_NoRedirect())
         with network_wait(phase="OPEN"):
-            opened = opener.open(req, timeout=timeout)
+            opened = opener.open(req, timeout=min(timeout, 15) if kind == "pdf" else timeout)
         with opened as response:
             if response.status != 200:
                 body_bytes = 0
                 raise HTTPProviderError("公告来源返回非成功状态", retryable=True)
             reading_body = True
             with network_wait(phase="RESPONSE_BODY"):
-                raw = response.read(limit + 1)
+                if kind == "pdf":
+                    body_bytes = 0
+                    expected = response.getheader("Content-Length")
+                    if expected and expected.isdecimal() and int(expected) > limit:
+                        raise DisclosureHTTPError(message="公告正文超过本次字节上限", category="FORMAT",
+                                                  transport_reason="PDF_SIZE_LIMIT")
+                    buf = bytearray()
+                    while body_bytes < limit + 1:
+                        chunk = response.read1(min(65536, limit + 1 - body_bytes))
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        body_bytes += len(chunk)
+                    if expected and expected.isdecimal() and body_bytes != int(expected):
+                        raise DisclosureHTTPError(message="公告正文传输不完整", retryable=True,
+                                                  transport_reason="PDF_INCOMPLETE")
+                    raw = bytes(buf)
+                else:
+                    raw = response.read(limit + 1)
             body_bytes = len(raw)
         if len(raw) > limit:
             raise DisclosureHTTPError(message="公告正文超过本次字节上限", category="FORMAT",

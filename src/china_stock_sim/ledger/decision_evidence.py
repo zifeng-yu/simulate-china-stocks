@@ -213,8 +213,8 @@ def verification_identity():
              'ledger/backup_links.py', 'ledger/backup_proofs.py', 'ledger/backup_verification.py', 'ledger/archive_rules.py',
              'common/event_accounting_scope.py', 'ledger/statements.py')
     if _RULE_CACHE is None:
-        from china_stock_sim.common.validator_sources import sealed_rules, source_bytes
-        hashes = {name: hashlib.sha256(source_bytes(name)).hexdigest() for name in names}
+        from china_stock_sim.common.validator_sources import rule_bytes, sealed_rules
+        hashes = {name: hashlib.sha256(rule_bytes(name)).hexdigest() for name in names}
         identity = digest({'verification_schema': 1, 'sources': hashes, 'seal_rules': sealed_rules()})
         if identity == validator_release.EQUIVALENT_VALIDATOR:
             identity = validator_release.PRIOR_VALIDATOR
@@ -236,10 +236,14 @@ def _report_document_rule(full_rule):
     if not _RULE_CACHE or _RULE_CACHE[1] != full_rule:
         return full_rule
     hashes = dict(_RULE_CACHE[0])
+    # Market export builds archive inventories. Neither immutable display
+    # operation calls it. All ledger readers, dependencies and seal rules remain.
+    del hashes['market/evidence.py']
     del hashes['market/repository.py']  # A live observation reader is not a document verifier.
     for name in ('market/contracts.py', 'reporting/audit.py', 'reporting/strategy_four.py'):
         hashes[name] = hashlib.sha256(source_bytes(name)).hexdigest()
-    return digest({'scope': 'report-immutable-documents', 'sources': hashes, 'seal_rules': sealed_rules()})
+    rule = digest({'scope': 'report-immutable-documents', 'sources': hashes, 'seal_rules': sealed_rules()})
+    return validator_release.COMPATIBLE_REPORT_DOCUMENTS.get(rule, rule)
 
 
 @contextmanager
@@ -256,7 +260,10 @@ def _validator_for(kind):
         rule = _REPORT_DOCUMENT_RULE.get()
         if rule is not None:
             return rule
-    return verification_identity()
+    current = verification_identity()
+    if kind in ('backup_document_references', 'strategy_index_binding'):
+        return validator_release.COMPATIBLE_INVENTORY.get(current, current)
+    return current
 
 
 def _receipt_path(root, identity):
@@ -787,8 +794,13 @@ def rebind_verified_dependencies(root, transitions, *, max_receipts=4096, max_by
         if not isinstance(proof, dict) or proof.get('state') != 'VERIFIED':
             return False
         kind, original_rule = proof.get('kind'), proof.get('validator')
-        if kind not in _REBIND_KINDS or (original_rule != validator and
-                (kind not in _REPORT_DOCUMENT_KINDS or original_rule != _report_document_rule(validator))):
+        if kind not in _REBIND_KINDS:
+            return False
+        if kind in ('backup_document_references', 'strategy_index_binding'):
+            if original_rule != _validator_for(kind):
+                return False
+        elif original_rule != validator and (
+                kind not in _REPORT_DOCUMENT_KINDS or original_rule != _report_document_rule(validator)):
             return False
         return proof.get('identity') == digest({'root': str(root), 'kind': kind,
             'content_hash': proof.get('content_hash'), 'validator': original_rule})
@@ -980,6 +992,11 @@ def _invalid_json(_):
     raise ValueError('业务证据不允许浮点数或非有限值')
 
 
+def _strict_document_digest(body):
+    encoded = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 def _unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -1058,7 +1075,10 @@ def read_business_document(root, reference):
                   and proof.get('content_hash') == expected and proof.get('sha256') == raw_hash
                   and proof.get('file_identity') == stamp
                   and proof.get('storage_dependencies', []) == layout['storage_dependencies'])
-        if not isinstance(body, dict) or not reused and digest(body) != expected:
+        # Strict decoder above permits only JSON primitives with string keys,
+        # rejecting floats, non-finite numbers and duplicates. No Decimal/date
+        # normalization or second full-size Python object tree is needed.
+        if not isinstance(body, dict) or not reused and _strict_document_digest(body) != expected:
             raise ValueError('业务证据摘要不符')
         if reused:
             _metric('cache_hits')

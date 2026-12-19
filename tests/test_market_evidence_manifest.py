@@ -163,3 +163,31 @@ def test_uncheckpointed_index_change_invalidates_warm_manifest(facts):
         writer.commit()
         with pytest.raises(CorruptData):
             service.evidence_manifest([identity])
+
+
+def test_batched_read_preserves_order_duplicate_independence_and_failures(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    repo = MarketRepository(tmp_path)
+    ids = repo.put('calendar', [{'date': '2026-10-28'}, {'date': '2026-10-29'}], source(rows=[]))
+    original = repo.connection
+    queries = []
+
+    @contextmanager
+    def traced():
+        with original() as db:
+            db.set_trace_callback(queries.append)
+            yield db
+
+    monkeypatch.setattr(repo, 'connection', traced)
+    wanted = [ids[1], ids[0]] * 257
+    result = repo.by_ids(wanted)
+    assert [item['id'] for item in result] == wanted
+    assert len([s for s in queries if 'FROM observations WHERE id' in s]) == 2
+    result[0]['payload'].clear()
+    assert result[2]['payload']
+    with pytest.raises(CorruptData, match='missing-first'):
+        repo.by_ids([ids[0], 'missing-first', 'missing-second'])
+    (repo.root / result[1]['raw_ref']).write_bytes(b'{}')
+    with pytest.raises(CorruptData):
+        repo.by_ids(wanted)

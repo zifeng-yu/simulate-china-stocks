@@ -9,7 +9,7 @@ from inspect import getsource
 from pathlib import Path
 from time import monotonic
 
-from china_stock_sim.ledger import decision_evidence
+from china_stock_sim.ledger import decision_evidence, validator_release
 from china_stock_sim.ledger.backup_links import owned_regular
 from china_stock_sim.ledger.kernel import _WRITE_DEADLINE, LedgerError, digest
 from china_stock_sim.ledger.report_inputs import ReportDeferred, files_current
@@ -82,7 +82,10 @@ def _source_hashes(package, signatures, validator):
         ]
     )
     display_version = checksum([source(p) for p, _, _ in signatures])
-    return cache_version, display_version
+    # Only the reviewed account projection may retain its predecessor. The
+    # display identity, account inputs, policy files and dependency proofs
+    # are still checked independently.
+    return validator_release.COMPATIBLE_ACCOUNT_CACHE.get(cache_version, cache_version), display_version
 
 
 _PROOF_REUSE = ContextVar("report_proof_reuse", default=None)

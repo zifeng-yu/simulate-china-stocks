@@ -77,7 +77,7 @@ def _definition(settings, strategy_id, *, allow_unknown=False):
 
 
 def _policy_row(root, account, definition, parameters, revision, effective, recorded_at,
-                display_name, reason, status='REGISTERED', transition=None):
+                display_name, reason, status='REGISTERED', transition=None, amendment=None):
     identity = 'policy:' + digest({'account_id': account['account_id'], 'revision': revision})
     policy = {'policy_id': identity, 'account_id': account['account_id'],
               'strategy_id': account['strategy_id'],
@@ -89,6 +89,8 @@ def _policy_row(root, account, definition, parameters, revision, effective, reco
     if transition is not None:
         body['transition'] = {**deepcopy(transition), 'to_policy_id': identity,
             'to_policy_hash': digest(policy), 'effective_session': effective, 'recorded_at': recorded_at}
+    if amendment:
+        body["s4_amendment"] = amendment
     reject_credentials(body)
     return {**body, 'policy_id': identity, 'effective_session': effective,
             'policy_hash': digest(policy), 'document': document(root, 'policies', body)}
@@ -114,6 +116,8 @@ def verified_policy(root, row):
                                         'definition_status', 'display_name', 'reason']}
         if 'transition' in row:
             expected['transition'] = row['transition']
+        if 's4_amendment' in row:
+            expected['s4_amendment'] = row['s4_amendment']
         policy = row['policy']
         if (canonical(body) != canonical(expected) or row['policy_hash'] != digest(policy)
                 or row['policy_id'] != policy['policy_id']
@@ -125,6 +129,39 @@ def verified_policy(root, row):
         return deepcopy(row)
     except (KeyError, TypeError, ValueError):
         raise LedgerError('INTEGRITY_ERROR', '账户政策索引与不可变原件不一致') from None
+
+
+def _enable_s4_amendment(db):
+    """Only the explicit, locked amendment operation can enable this index layout."""
+    name = 'one_account_policy_session'
+    sql = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()
+    if not sql:
+        raise LedgerError('INTEGRITY_ERROR', '政策日期索引缺失')
+    if 's4_amendment' in sql[0]:
+        return
+    # DDL participates in the same transaction as the document and operation receipt.
+    db.execute("""CREATE UNIQUE INDEX one_s4_amendment_parent ON account_policies(
+        account_id,json_extract(data,'$.s4_amendment.policy_id'))
+        WHERE json_extract(data,'$.s4_amendment.policy_id') IS NOT NULL""")
+    db.execute("DROP INDEX one_account_policy_session")
+    db.execute("""CREATE UNIQUE INDEX one_account_policy_session ON account_policies(
+        account_id,json_extract(data,'$.effective_session'))
+        WHERE json_extract(data,'$.effective_session') IS NOT NULL AND
+        (json_extract(data,'$.policy.strategy_id') IS NOT 'S4'
+         OR json_extract(data,'$.s4_amendment.policy_id') IS NULL)""")
+
+
+def verify_s4_parent(row, parent):
+    if (not parent or row['s4_amendment'] != {'policy_id': parent['policy_id'],
+            'policy_hash': parent['policy_hash'], 'document': parent['document']}
+            or row['policy_revision'] != parent['policy_revision'] + 1
+            or row['effective_session'] != parent['effective_session']
+            or row['policy']['strategy_id'] != 'S4'
+            or row['display_name'] != parent['display_name']
+            or any(row['policy'][k] != parent['policy'][k] for k in
+                   ('strategy_id', 'strategy_version', 'account_id', 'parameters'))
+            or row['definition']['implementation_hash'] == parent['definition']['implementation_hash']):
+        raise LedgerError('INTEGRITY_ERROR', '策略四追加修订与前序政策不匹配')
 
 
 class AccountPoliciesMixin:
@@ -148,6 +185,11 @@ class AccountPoliciesMixin:
         result = verified_policy(self.root, row)
         if result['policy']['strategy_id'] != tx.account['strategy_id']:
             raise LedgerError('INTEGRITY_ERROR', '政策策略与持久账户身份不一致')
+        cursor = result
+        while 's4_amendment' in cursor:
+            parent = verified_policy(self.root, tx.get('account_policies', cursor['s4_amendment']['policy_id']))
+            verify_s4_parent(cursor, parent)
+            cursor = parent
         self._verify_policy_transition_tx(tx, result)
         return result
 
@@ -304,7 +346,7 @@ class AccountPoliciesMixin:
     def schedule_account_policy(self, account_id, payload, *, operation_id, expected_revision):
         payload = self._payload(payload)
         allowed = {'effective_session', 'strategy_parameters', 'model_ref', 'display_name', 'reason',
-                   'transition', 'expected_policy'}
+                   'transition', 'expected_policy', 'amend_future_s4'}
         if payload.keys() - allowed or not {'effective_session', 'reason'} <= payload.keys():
             raise LedgerError('INVALID_INPUT', '政策更新字段无效；必须明确生效日与原因')
         if 'transition' in payload and not isinstance(payload['transition'], dict):
@@ -327,7 +369,11 @@ class AccountPoliciesMixin:
                 if any(row['target_session'] >= target for row in tx.list(table)):
                     raise LedgerError('CONFLICT', '生效区间已有决策、模型尝试或计划，不可改政策')
             policies = tx.list('account_policies')
-            if any(p['effective_session'] == target for p in policies):
+            amend = payload.get('amend_future_s4') is True
+            if 'amend_future_s4' in payload and (not amend or set(payload) != {
+                    'effective_session', 'reason', 'expected_policy', 'amend_future_s4'}):
+                raise LedgerError('INVALID_INPUT', '策略四追加修订只接受未来同参数实现')
+            if not amend and any(p['effective_session'] == target for p in policies):
                 raise LedgerError('CONFLICT', '同一生效日已有不可变政策')
             old = self._account_policy_tx(tx, target)
             definition, _ = _definition(self.settings, tx.account['strategy_id'])
@@ -340,6 +386,15 @@ class AccountPoliciesMixin:
                             'new_implementation_hash': definition['implementation_hash']}
                 if old['policy_id'] != latest['policy_id'] or expected != payload['expected_policy']:
                     raise LedgerError('CONFLICT', '最新政策或待采用实现已变更')
+            amendment = None
+            if amend:
+                if (old['effective_session'] != target
+                        or old['definition']['implementation_hash'] == definition['implementation_hash']
+                        or old['definition']['strategy_version'] != definition['strategy_version']
+                        or any(o.get('target_session', '') >= target for o in tx.list('orders'))):
+                    raise LedgerError('CONFLICT', '追加修订须为同一未来生效日且没有后续订单')
+                amendment = {k: old[k] for k in ('policy_id', 'policy_hash', 'document')}
+                _enable_s4_amendment(tx.db)
             changes = deepcopy(payload.get('strategy_parameters', {}))
             if not isinstance(changes, dict):
                 raise LedgerError('INVALID_INPUT', '策略参数须为对象')
@@ -402,7 +457,9 @@ class AccountPoliciesMixin:
                     transition['parameters_hash'] = digest(parameters)
             revision = max(row['policy_revision'] for row in policies) + 1
             row = _policy_row(self.root, tx.account, definition, parameters, revision, target,
-                              tx.now, name, reason, transition=transition)
+                              tx.now, name, reason, transition=transition, amendment=amendment)
+            if amendment:
+                verify_s4_parent(row, old)
             tx.append('account_policies', row['policy_id'], row)
             return {'policy_id': row['policy_id'], 'policy_hash': row['policy_hash'],
                     'policy_revision': revision, 'effective_session': target}

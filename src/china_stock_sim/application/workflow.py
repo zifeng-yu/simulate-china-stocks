@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import sqlite3
 from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -60,11 +61,17 @@ from china_stock_sim.scheduler.workspace import writer_lock
 SUCCESS = {'APPLIED', 'ALREADY_APPLIED', 'COMPLETE', 'READY', 'FROZEN', 'SKIPPED', 'UNCHANGED'}
 STRATEGY_KEYS = {'S1': 's1', 'S1-LT': 's1_lt', 'LLM-Daily': 'llm'}
 MANUAL_BACKUP_SLICE_SECONDS = 120
-IDLE_DELIVERY_SLICE_SECONDS = 300
+MIN_IDLE_VERIFY_SECONDS = 10
+RENEWAL_INTERVAL_SECONDS = 300
 FROZEN_TAIL_SLICE_SECONDS = 600
 BACKUP_CHECKPOINT_RESERVE_SECONDS = 3
 PLAN_TIME_RESERVE_SECONDS = 300
 COLD_REPORT_SECONDS = 2900
+
+
+def idle_delivery_seconds(remaining, pending):
+    # Give each waiting archive a turn, bounded by the next financial deadline.
+    return min(900, max(60, int(remaining / max(1, pending))))
 
 
 def _remaining_requests_key(paused):
@@ -94,6 +101,7 @@ def compact(value):
             'requests_this_run', 'request_counts', 'next_retry_at', 'collection_guard', 'changed', 'exception_type', 'published',
             'accounting_status', 'valuation_status', 'budget_exhausted', 'cooldown',
             'target_close_required', 'target_close_witness', 'target_delivery_missing', 'pending_archive_count', 'deferred_historical_verifications'}
+    keys.update({'week', 'restored', 'removed', 'market_archive_required', 'manifest_sha256'})
     keys.update({'failure_fingerprint', 'deterministic_failure', 'validation_metrics',
                  'verification_phase', 'verification_progress', 'run_budget_exhausted',
                  'restate_from', 'restate_through', 'transaction_phase', 'elapsed_ms',
@@ -313,6 +321,16 @@ class WorkflowApplication:
             self.deadline = min(self.deadline, tick + max(0, (self.round_handoff_at - self._now()).total_seconds()))
         return max(0, self.deadline - tick)
 
+    def _s4_work_reserve(self):
+        """Keep a decision slice ahead of discretionary report and archive work."""
+        cutoff = getattr(self, "s4_cutoff", None)
+        if not self.scheduled or not cutoff or cutoff <= self._now():
+            return 0
+        retry = getattr(self, "s4_backup_retry_at", None)
+        if retry and retry > self._now():
+            return 0
+        return min(60, max(0, (cutoff - self._now()).total_seconds()))
+
     def _backup_budget(self, *, prerequisite=False):
         remaining = max(0, self._remaining())
         if not self.scheduled:
@@ -358,7 +376,7 @@ class WorkflowApplication:
             return min(30, available)
         if getattr(self, 'defer_backup', False) or getattr(self, 'evening_finance_pending', False):
             return 0
-        return available
+        return max(0, min(available, remaining - self._s4_work_reserve() - reserve))
 
     def _archive_first_unit_window(self):
         from china_stock_sim.ledger.backup_verification import first_unit_window
@@ -567,6 +585,54 @@ class WorkflowApplication:
                             'target_delivery_missing':close.get('missing', []), 'pending_archive_count':max(1,len(close.get('missing', [])))}
         return result
 
+    def _weekly_drill(self, business):
+        now = self._now()
+        if (now.weekday() < 5 or business.get('state') != 'COMPLETE'
+                or business.get('target_close_required') or self.evening_finance_pending
+                or not isinstance(self.ledger, LedgerService)):
+            return business
+        week = now.strftime('%G-W%V')
+        key = 'backup-weekly:' + week
+        prior = self.journal.get_task(key) or {}
+        if prior.get('state') == 'COMPLETE':
+            return business
+        scope = self._target_archive_scope(business)
+        final = final_capture_candidates(scope)
+        if len(final) != 1 or self._pending_target_archives(scope):
+            return business
+        identity = next(iter(final))
+        if (self.ledger.pending_workflow_backups() or self._remaining() < 60
+                or self._finance_can_advance(self._schedule(), [a.id for a in self.settings.accounts])):
+            return business
+        self.delivery_slice_seconds = 900
+        self.archive_slice_deadline = monotonic() + self.delivery_slice_seconds
+        budget = self._backup_budget()
+        if budget < 30:
+            return business
+        journal = self.journal.read_current()
+        tasks = journal['tasks']
+        verified = {}
+        for evening in journal.get('evenings', {}).values():
+            for bid, record in evening.get('deliveries', {}).items():
+                proof = record.get('verification_receipt') or {}
+                if (proof.get('state') == 'READY' and proof.get('backup_id') == bid
+                        and record.get('verified_at') and (record.get('sealed_at') or record.get('seal_confirmed_at'))):
+                    verified[bid] = proof.get('manifest_sha256')
+        protected = set(scope['expected_captures'])
+        for name, task in tasks.items():
+            if task.get('state') not in SUCCESS:
+                bid = (task.get('result') or {}).get('backup_id')
+                if bid:
+                    protected.add(bid)
+                if name.startswith(('backup-finish:', 'backup-verify:')):
+                    protected.add(name.split(':', 1)[1])
+        outcome = self._step(key, lambda: stage('backup.weekly', lambda:
+            self.ledger.weekly_backup_check(identity, week=week, budget_seconds=budget, protected=protected, verified=verified),
+            run_id=self.run_id, backup_id=identity, session=business['session']))
+        if outcome.get('state') not in SUCCESS:
+            return {**business, 'state': 'PARTIAL', 'reason': outcome.get('reason') or 'WEEKLY_CHECK_PENDING'}
+        return business
+
     def _run_archive_verifications(self, business):
         if not callable(getattr(self.journal, 'pending_archive_verifications', None)):
             return business
@@ -590,7 +656,7 @@ class WorkflowApplication:
         candidates = [identity for identity in candidates if identity not in unsealed]
         if not candidates:
             return business
-        self.delivery_slice_seconds = (IDLE_DELIVERY_SLICE_SECONDS
+        self.delivery_slice_seconds = (idle_delivery_seconds(self._remaining(), len(candidates))
                                        if business.get('state') == 'COMPLETE'
                                        and self.current_backup_id not in candidates
                                        else MANUAL_BACKUP_SLICE_SECONDS)
@@ -619,7 +685,9 @@ class WorkflowApplication:
         # A fresh slice may continue only within this invocation's finite horizon.
         # Re-read due boundaries before each renewal. A completed or unsuccessful
         # attempt leaves the rotation, genuinely advanced work goes to its tail.
-        renewals = int(max(0,self._remaining()) // self.delivery_slice_seconds)
+        # A long idle allowance can yield early. Keep the rotation limit
+        # independent of that extension while still bounding rapid retries.
+        renewals = int(max(0, self._remaining()) // min(RENEWAL_INTERVAL_SECONDS, self.delivery_slice_seconds))
         # A registered capture needs its own seal, including every superseded revision.
         # As long as that work progresses, defer optional checks of already sealed revisions.
         declared = scope.get('expected_captures', {})
@@ -680,6 +748,10 @@ class WorkflowApplication:
                 break
             available = self._backup_budget()
             if available <= 0:
+                break
+            if (self.scheduled and business.get('state') == 'COMPLETE' and identity not in required
+                    and identity not in current_ids and identity != self.current_backup_id
+                    and available < MIN_IDLE_VERIFY_SECONDS):
                 break
             if self._checkpointed_slice_tail(identity, available):
                 stage('backup.checkpoint_handoff', lambda: {'state': 'SKIPPED', 'reason': 'CURRENT_SLICE_CHECKPOINTED'},
@@ -814,12 +886,24 @@ class WorkflowApplication:
         if retry and aware_time(retry) <= self._now():
             retry = None
         progress = result.get('verification_progress') or {}
+        # A durable weekly checkpoint can resume after releasing the writer.
+        # Never spin on repeated progress, a failed drill or a provider retry.
+        weekly = key.startswith('backup-weekly:')
+        old_count = (previous.get('verification_progress') or {}).get('units_completed', 0)
+        count = progress.get('units_completed')
+        weekly_advanced = (weekly and status == 'WAITING' and result.get('reason') == 'WEEKLY_CHECK_PENDING'
+                           and result.get('backup_id') and progress.get('units_this_call', 0) > 0
+                           and type(count) is int and count > 0
+                           and (previous.get('backup_id') != result.get('backup_id')
+                                or (type(old_count) is int and count > old_count)))
         saved_archive_cursor = self.scheduled and (
-            result.get('reason') == 'BACKUP_ARCHIVE_IN_PROGRESS' and progress.get('units_this_call', 0) > 0
+            weekly_advanced
+            or result.get('reason') == 'BACKUP_ARCHIVE_IN_PROGRESS' and progress.get('units_this_call', 0) > 0
             or (key.startswith('backup:') and result.get('reason') == 'BACKUP_CAPTURED_PENDING'
                 and result.get('advanced') is True))
-        if self.scheduled and progress.get('units_this_call', 0) > 0:
-            self.continuation_units.append([key, progress.get('units_completed'), result.get('verification_phase')])
+        if self.scheduled and progress.get('units_this_call', 0) > 0 and (
+                not weekly or (weekly_advanced and not retry)):
+            self.continuation_units.append([key, count, result.get('verification_phase')])
         if self.scheduled and result.get('advanced') and result.get('reason') == 'REPORT_BUDGET_EXHAUSTED':
             self.continuation_units.append([key, 'report', result.get('progress_key') or self._versions()])
         if self.scheduled and state == 'COMPLETE' and previous.get('state') not in SUCCESS:
@@ -1207,7 +1291,7 @@ class WorkflowApplication:
                     seconds = min(seconds, (horizon - now).total_seconds())
             if getattr(self, 'frozen_archive_tail', False):
                 seconds = min(seconds, self._backup_budget())
-            limit = min(limit, monotonic() + seconds)
+            limit = min(limit - self._s4_work_reserve(), monotonic() + seconds)
         options = ({'deadline': limit, 'planning': planning, 'planning_guard': self._report_planning}
                    if self.renderer is write_ledger_report else {})
         outcome = (stage('report.verify_release', lambda: recover_ledger_report(self.settings, self.ledger, planning=planning),
@@ -1416,6 +1500,8 @@ class WorkflowApplication:
         own_due = False
         if revision['simulation_start_session']<=day and (existing['state']=='READY' or waiting or not can_plan):
             own_due = bool(revision.get('restate_from') or self._due(account,schedule))
+        if existing["state"] == "READY":
+            self.s4_cutoff = None
         if not own_due and (existing['state']=='READY' or not can_plan):
             return None
         if waiting and not own_due:
@@ -1436,10 +1522,20 @@ class WorkflowApplication:
                                     session=day)
             protected = capture['state'] == 'READY' and self.ledger.check_workflow_capture(backup_id, versions, allow_sealed=True)
         if not protected or self._versions() != versions or self._remaining() < 5:
+            reason = ("S4_CAPTURE_UNVERIFIED" if not protected else
+                      "S4_CAPTURE_REVISION_CHANGED" if self._versions() != versions else "S4_ROUND_BUDGET_EXHAUSTED")
+            self.steps.append({"step": "s4-protection", "state": "WAITING", "reason": reason})
             return None
-        if self.renderer is write_ledger_report:
-            self._pin_report(backup_id, versions, day)
-        elif recover_ledger_report(self.settings, self.ledger) is None:
+        # Delivery is separately tracked. A failed report must never bless a failed capture.
+        try:
+            if self.renderer is write_ledger_report:
+                self._pin_report(backup_id, versions, day)
+            elif recover_ledger_report(self.settings, self.ledger) is None:
+                self.steps.append({"step": "pre-s4-report", "state": "WAITING", "reason": "REPORT_PENDING"})
+        except (OSError, ValueError, RuntimeError, KeyError, sqlite3.Error) as exc:
+            self.steps.append({"step": "pre-s4-report", **safe_error(exc)})
+        if self._versions() != versions or self._remaining() < 5:
+            self.steps.append({"step": "s4-protection", "state": "WAITING", "reason": "S4_CAPTURE_RECHECK_REQUIRED"})
             return None
         current = self._schedule()
         if (current.get('completed_session') != day or current.get('planning_target') != target
@@ -1449,6 +1545,8 @@ class WorkflowApplication:
         primary = {'state': 'COMPLETE', 'session': day, 'target_session': target}
         try:
             outcome = optional_round(self, primary, download)
+            if outcome and outcome.get("state") == "FROZEN":
+                self.s4_cutoff = None
         except Exception:
             outcome = {'state': 'FAILED', 'reason': 'S4_OBSERVATION_FAILED'}
         try:
@@ -1852,6 +1950,7 @@ class WorkflowApplication:
                     result = self._run(download)
                     if scheduled:
                         result = self._verify_sealed_deliveries(result)
+                        result = self._weekly_drill(result)
                 result = {**result, 'validation_metrics': dict(verification_metrics)}
             except Exception as exc:
                 result = safe_error(exc)

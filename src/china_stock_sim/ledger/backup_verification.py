@@ -13,7 +13,7 @@ import re
 import sqlite3
 import stat
 import tempfile
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
@@ -28,6 +28,7 @@ from china_stock_sim.ledger.archive_rules import retained_progress
 from china_stock_sim.ledger.backup_links import identity as regular_identity
 from china_stock_sim.ledger.backup_links import owned_regular
 from china_stock_sim.ledger.decision_evidence import (
+    _unit_files,
     archive_unit_files,
     business_references,
     cached_validation,
@@ -308,7 +309,7 @@ def _cleanup_progress(root, deadline):
                         break
                     saved = _checkpoint_data(path, raw, byte_budget=remaining, read_tally=result)
                     _bounded(saved)
-                    if (set(saved) - {'unit_cost_ms'} != {'schema', 'binding', 'results', 'guards', 'closure', 'completed_units'}
+                    if (set(saved) - {'unit_cost_ms', 'strategy_positions', 'seal_byte_checks', 'rejected_proof'} != {'schema', 'binding', 'results', 'guards', 'closure', 'completed_units'}
                             or saved['schema'] != PROGRESS_SCHEMA
                             or not isinstance(saved['results'], dict)
                             or not isinstance(saved['guards'], dict)
@@ -526,6 +527,7 @@ class Progress:
         self.wall_started = wall_time() if wall_started is None else wall_started
         self.last_unit_cost = {}
         self.unit_times = {}
+        self.original_hits = self.position_hits = self.rebound = 0
         self.changed_dependencies = {}
         self.units_this_call = 0
         self.reused = 0
@@ -604,6 +606,30 @@ class Progress:
         guards = self.data['guards']
         changed = {path for path, stamp in guards.items()
                    if file_identity(owned_regular(self.root, path)) != stamp}
+        # A link operation changes ctime even for unchanged physical bytes.
+        # Only rebind sealed semantic dependencies with a previous byte witness.
+        if changed and not semantic_retry and 'backup_id' in self.data['binding']:
+            from china_stock_sim.ledger.maintenance import _verified_backup_file
+            checks = self.data.get('seal_byte_checks', {})
+            prefix = 'data/backups/ledger/' + self.data['binding']['backup_id'] + '/evidence/'
+            # Cold member results carry their own physical stamps. Rebuild
+            # those units through the normal selective invalidation path.
+            member_paths = set()
+            for name, member in self.data['results'].items():
+                if name.startswith('member:'):
+                    member_paths.update(prefix + item['path'] for item in
+                                        [member, *member['storage_dependencies']])
+            for path in sorted(changed - member_paths):
+                if self.started + self.elapsed() >= self.deadline:
+                    break
+                witness = checks.get(path)
+                if not path.startswith(prefix) or not witness or witness[1] != guards[path]:
+                    continue
+                info = _verified_backup_file(self.root, path)
+                if info['sha256'] == witness[0]:
+                    guards[path] = witness[1] = info['file_identity']
+                    changed.remove(path)
+                    self.rebound += 1
         if dependency_id:
             changed.update(path for path in guards if hashlib.sha256(path.encode()).hexdigest() == dependency_id)
         if not changed and not semantic_retry:
@@ -772,7 +798,8 @@ class Progress:
         return max(monotonic() - self.started, wall_time() - self.wall_started)
 
     def summary(self):
-        return {**self.changed_dependencies, **self.checkpoint_stats, **self.admission, 'resumed': self.resumed,
+        return {'original_proof_hits': self.original_hits, 'strategy_rows_skipped': self.position_hits,
+                'dependencies_rebound': self.rebound, **self.changed_dependencies, **self.checkpoint_stats, **self.admission, 'resumed': self.resumed,
                 'units_completed': self.data['completed_units'],
                 'units_this_call': self.units_this_call, 'units_reused': self.reused,
                 'units_invalidated': self.invalidated_units,
@@ -1101,7 +1128,83 @@ class IndexRows(Mapping):
         return {**value, 'id': row['id'], 'account_id': row['account_id']}
 
 
-def strategy_integrity(root, db, *, unit=None):
+# Only successful semantic checks are shared. No source path, SQL relationship
+# or backup-level success is portable. The progress writer lock serializes use.
+_ORIGINALS = OrderedDict()
+
+
+class ArchiveStrategy:
+    def __init__(self, root, progress, archived, database, expected):
+        self.root, self.progress, self.archived = root, progress, archived
+        self.database, self.expected = database, expected
+        self.rule = progress.data['binding']['validator']
+        self.prefix = str(root.relative_to(progress.root)) + '/'
+
+    def original(self, table, row, validate):
+        key = (str(self.progress.root), self.rule, table, digest(row))
+        proof = _ORIGINALS.get(key)
+        if proof and all(self.archived.get(path, {}).get('sha256') == checksum
+                         for path, checksum in proof):
+            files = {path: self.archived[path]['file_identity'] for path, _ in proof}
+            self.progress.original_hits += 1
+        else:
+            with archive_unit_files(self.root) as files:
+                validate()
+            if 0 < len(files) <= 512 and all(
+                    self.archived.get(path, {}).get('file_identity') == stamp
+                    for path, stamp in files.items()):
+                _ORIGINALS[key] = tuple((path, self.archived[path]['sha256']) for path in files)
+                if len(_ORIGINALS) > 256:
+                    _ORIGINALS.popitem(last=False)
+        # Bind the destination stamps to this unit and the final pre-publish guard.
+        _unit_files(self.root, [{'path': path, 'file_identity': stamp} for path, stamp in files.items()])
+        checks = self.progress.data.setdefault('seal_byte_checks', {})
+        for path, stamp in files.items():
+            info = self.archived.get(path)
+            if info and info['file_identity'] == stamp and len(checks) < MAX_PROGRESS_UNITS:
+                checks[self.prefix + path] = [info['sha256'], stamp]
+
+    def walk(self, kind, rows, check):
+        # Position is an optional hint. A changed DB, rule or missing unit
+        # falls back to indexed traversal with individual checkpoint lookups.
+        data = self.progress.data
+        if not isinstance(data.get('strategy_positions'), dict):
+            data['strategy_positions'] = {}
+        positions = data['strategy_positions']
+        group = kind + ':' + rows.table
+        entry = positions.get(group)
+        last, keys = None, []
+        if isinstance(entry, list) and len(entry) == 3:
+            end, tokens, checksum = entry
+            if (type(end) is int and -(2**63) <= end < 2**63 and isinstance(tokens, list)
+                    and 0 < len(tokens) <= 4096
+                    and all(isinstance(k, str) and k.startswith(kind + ':') and k in data['results']
+                            for k in tokens)
+                    and checksum == digest([self.database, self.rule, group, end, tokens])
+                    and len(set(tokens)) == len(tokens)
+                    and rows.db.execute(f'SELECT COUNT(*) FROM {rows.table} WHERE rowid<=?', (end,)).fetchone()[0] == len(tokens)):
+                last, keys = end, tokens.copy()
+                self.progress.before()
+                self.expected.update(keys)
+                self.progress.reused += len(keys)
+                self.progress.position_hits += len(keys)
+        sql = f'SELECT rowid,account_id,id FROM {rows.table}'
+        if last is not None:
+            sql += ' WHERE rowid>?'
+        try:
+            for row in rows.db.execute(sql + ' ORDER BY rowid', () if last is None else (last,)):
+                token = check((row['account_id'], row['id']))
+                last = row[0]
+                if len(keys) <= 4096:
+                    keys.append(token)
+                    if len(keys) > 4096:
+                        positions.pop(group, None)
+        finally:
+            if keys and len(keys) <= 4096:
+                positions[group] = [last, keys, digest([self.database, self.rule, group, last, keys])]
+
+
+def strategy_integrity(root, db, *, unit=None, archive=None):
     """Same policy/decision/attempt checks, with no all-history index materialization."""
     from china_stock_sim.common.strategy_transitions import verify_transition_chain
     from china_stock_sim.ledger.account_policies import verified_policy
@@ -1148,11 +1251,34 @@ def strategy_integrity(root, db, *, unit=None):
         if unit is None:
             checked()
         else:
-            unit(kind + ':' + digest([kind, table, *key]), checked)
+            # Replaying a checkpoint still goes through unit() and its budget
+            # and file guards. SQLite TEXT keys need no ledger conversion.
+            parts = [kind, table, *key]
+            if all(type(value) is str for value in parts):
+                token = hashlib.sha256(_encoded(parts)).hexdigest()
+            else:
+                token = digest(parts)
+            name = kind + ':' + token
+            unit(name, checked)
+            return name
+
+    # One fixed DB snapshot per traversal. Keep only a bounded policy set,
+    # materialized lazily so a resumed, completed binding reads no policy rows.
+    policy_rows = None
+    cache_policies = None
 
     def selected_policy(account_id, target):
+        nonlocal policy_rows, cache_policies
+        if cache_policies is None:
+            count, size = db.execute(
+                'SELECT count(*),sum(length(CAST(data AS BLOB))) FROM account_policies'
+            ).fetchone()
+            cache_policies = 0 < count <= 128 and size <= 2 * 1024 * 1024
+            if cache_policies:
+                policy_rows = tuple(records['account_policies'].items())
         target = session_date(target)
-        applicable = [row for (account, _), row in records['account_policies'].items()
+        rows = policy_rows if policy_rows is not None else records['account_policies'].items()
+        applicable = [row for (account, _), row in rows
                       if account == account_id and (row['effective_session'] is None
                                                     or row['effective_session'] <= target)]
         return max(applicable, key=lambda row: (row['effective_session'] or '', row['policy_revision']))
@@ -1165,10 +1291,18 @@ def strategy_integrity(root, db, *, unit=None):
         _document_projection(root, reference['path'], expected, layout, business_only=True, reuse=True)
 
     def validate_policy(row, table, validator):
-        if table == 'strategy_decisions':
-            validator(root, row, materialize=False)
+        def validate():
+            if table == 'strategy_decisions':
+                validator(root, row, materialize=False)
+            else:
+                validator(root, row)
+        if archive is None:
+            validate()
         else:
-            validator(root, row)
+            archive.original(table, row, validate)
+        if table == 'account_policies' and 's4_amendment' in row:
+            from china_stock_sim.ledger.account_policies import verify_s4_parent
+            verify_s4_parent(row, records['account_policies'][row['account_id'], row['s4_amendment']['policy_id']])
         if table == 'account_policies' and 'transition' in row:
             verify_transition_chain(row,
                 {identity: policy for (account, identity), policy in records['account_policies'].items()
@@ -1366,22 +1500,26 @@ def strategy_integrity(root, db, *, unit=None):
                 or row['status'] == 'SUCCEEDED' and row.get('accepted_decision_id') != decision_id):
             raise ValueError('模型尝试与准备时原件不一致')
 
-    for table, rows in records.items():
-        for key in rows:
-            check('format', table, key, lambda row: None)
+    def walk(kind, table, function):
+        def visit(key):
+            return check(kind, table, key, function)
+        if archive is not None:
+            archive.walk(kind, records[table], visit)
+        else:
+            for key in records[table]:
+                visit(key)
+
+    for table in records:
+        walk('format', table, lambda row: None)
     for table, validator in (('account_policies', verified_policy),
                              ('strategy_decisions', verify_decision_record)):
-        for key in records[table]:
-            check('original', table, key,
-                  lambda row, t=table, v=validator: validate_policy(row, t, v))
+        walk('original', table, lambda row, t=table, v=validator: validate_policy(row, t, v))
     if grant_keys:
         records['job_runs'] = retry_rows
         for key in sorted(grant_keys):
             check('binding', 'job_runs', key, validate_grant)
-    for key in records['strategy_decisions']:
-        check('binding', 'strategy_decisions', key, validate_decision)
-    for key in records['model_attempts']:
-        check('binding', 'model_attempts', key, validate_attempt)
+    walk('binding', 'strategy_decisions', validate_decision)
+    walk('binding', 'model_attempts', validate_attempt)
     return issues
 
 
@@ -1539,7 +1677,8 @@ def _verify_archive(service, backup_id, folder, manifest, manifest_info, progres
 
         def strategy():
             issues = (m._strategy_integrity(folder / 'evidence', db) if progress is None else
-                      strategy_integrity(folder / 'evidence', db, unit=run))
+                      strategy_integrity(folder / 'evidence', db, unit=run, archive=ArchiveStrategy(
+                          folder / 'evidence', progress, archived, manifest['database_sha256'], expected_units)))
             if issues:
                 raise ValueError('备份政策或决策索引与原件不一致')
 

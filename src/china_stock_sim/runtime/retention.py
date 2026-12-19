@@ -149,6 +149,35 @@ def _declarations(root, references, resolutions, budget):
     return protected, resolved, evidence
 
 
+def _published_homepage(rows):
+    """A successful refresh alone says nothing about its maintenance stages."""
+    start, end = rows[0], rows[-1]
+    if (end.get('result_state') != 'DASHBOARD_PUBLISHED' or end.get('exit_code') != 0
+            or end.get('dropped_events') != 0 or start.get('scheduled') is not True
+            or any(r.get('task') != 'homepage' for r in rows)):
+        return False
+    stages = ('homepage.refresh', 'runtime.archive', 'runtime.maintenance')
+    starts = [r for r in rows if r.get('event') == 'STAGE_START']
+    stops = [r for r in rows if r.get('event') == 'STAGE_END']
+    events = [r for r in rows if r.get('event') == 'EVENT']
+    if (tuple(r.get('stage') for r in starts) != stages
+            or tuple(r.get('stage') for r in stops) != stages
+            or tuple(r.get('kind') for r in events) != ('archive', 'maintenance')
+            or len(rows) != 10):
+        return False
+    for i, (first, last) in enumerate(zip(starts, stops, strict=True)):
+        if (not first.get('stage_id') or first['stage_id'] != last.get('stage_id')
+                or first['sequence'] >= last['sequence']):
+            return False
+        state = (last.get('result') or {}).get('state')
+        if i == 0:
+            if state != 'DASHBOARD_PUBLISHED':
+                return False
+        elif state not in {'COMPLETE', 'SKIPPED'} or events[i - 1].get('status') != state:
+            return False
+    return True
+
+
 def _log_status(raw, resolved, probe):
     """Unclosed or uncertain logs always remain protected; a later success is not resolution."""
     if len(raw) > 64 * 1024 * 1024 or not raw.endswith(b'\n'):
@@ -169,7 +198,7 @@ def _log_status(raw, resolved, probe):
                 or sum(r.get('event') == 'START' for r in rows) != 1
                 or sum(r.get('event') == 'END' for r in rows) != 1):
             return 'CORRUPT_LOG', None
-        fault = (rows[-1].get('result_state') not in SUCCESS
+        fault = ((rows[-1].get('result_state') not in SUCCESS and not _published_homepage(rows))
                  or rows[-1].get('exit_code') not in (0, None)
                  or any(r.get('event') == 'STAGE_ERROR' or r.get('exception') for r in rows))
         if fault and identity not in resolved:

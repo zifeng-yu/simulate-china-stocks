@@ -18,18 +18,27 @@ CORE = {"FORECAST", "EXPRESS", "REPORT", "CORRECTION", "WITHDRAWAL", "RISK"}
 
 def is_annual_report_accountability_policy(title):
     """Match the named governance document, keeping composite/ambiguous notices in scope."""
-    subject = (r"(?:(?:年报|年度报告)信息披露重大差错责任追究(?:制度|办法)"
-               r"|审计委员会年报工作规程|独立董事年报工作制度)")
+    subject = (r"(?:(?:年报|年度报告)信息披露重大差错责任追究(?:管理)?(?:制度|办法)"
+               r"|(?:董事会)?审计委员会年报工作规程|独立董事年报工作制度)")
     version = r"(?:[（(](?:[0-9]{4}年(?:[0-9]{1,2}月(?:[0-9]{1,2}日)?)?)?修订(?:稿|版)?[）)])?"
     normalized = re.sub(r"\s+", "", title)
     # Exchange titles may prefix the issuer's short name. Do not discard an
     # operative qualifier (e.g. “更正公告：”) or a compound announcement.
-    prefix, colon, suffix = normalized.replace("：", ":").partition(":")
-    if (colon and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9*]{2,10}", prefix)
-            and not re.search(r"公告|更正|修正|修订|风险|差错|撤回|业绩|报告|关于", prefix)):
-        normalized = suffix
-    return bool(re.fullmatch(
-        rf"(?:(?:{subject}|《{subject}》){version}|关于修订《{subject}》的公告)", normalized))
+    named = rf"(?:(?:{subject}|《{subject}》){version}|关于修订《{subject}》的公告)"
+    if re.fullmatch(named, normalized):
+        return True
+    # Only a short issuer label or a complete company name can precede the document.
+    match = re.fullmatch(
+        rf"([一-鿿A-Za-z0-9*]{{2,34}}?)[:：]?({named})", normalized)
+    if not match:
+        return False
+    prefix = match[1]
+    return ((len(prefix) <= 10 or prefix.endswith("股份有限公司"))
+            and not re.search(r"公告|更正|修正|修订|风险|差错|撤回|业绩|报告|关于|预告|年报|补充|取消|撤销|暨|及|与|说明|财务|快报|季报|半年报|澄清|会计|致歉|变更|调整", prefix))
+
+
+def catalog_title(title):
+    return re.sub(r"\s+", "", title).translate(str.maketrans("（）：", "():"))
 
 
 def classify(title):

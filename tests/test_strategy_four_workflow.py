@@ -504,3 +504,25 @@ def test_s4_own_settlement_precedes_persisted_disclosure_wait(env,monkeypatch):
     app.ledger.get_account_policy=lambda *a:{'policy':{'strategy_id':'S4'}}
     result=s4._work(app,ACCOUNT,{'session':D,'target_session':N},True)
     assert events==['settled'] and result['reason']=='DISCOVERY_COVERAGE_PENDING'
+
+
+@pytest.mark.parametrize("cooldown, expected", [(True, 1), (False, 2)])
+def test_preflight_continues_once_within_budget_and_respects_backoff(env, monkeypatch, cooldown, expected):
+    from china_stock_sim.application import workflow_strategy_four as s4
+    settings, _, market, book, clock = env
+    enable(settings)
+    app = WorkflowApplication(settings, market=market, ledger=book, clock=clock, test_mode=True)
+    app.scheduled = True
+    app.deadline = monotonic() + 90
+    settings.raw["market"]["enabled"] = True
+    calls = []
+    def collect(workflow, account, day, target, seconds):
+        calls.append(seconds)
+        return dict(collection_state="PARTIAL", advanced=True, requests_this_run=2,
+                    blocker="DOCUMENT_PENDING", source_cooldowns={"sse": N} if cooldown else {})
+    monkeypatch.setattr(s4, "_collect", collect)
+    monkeypatch.setattr(s4.StrategyFourApplication, "publish",
+                        lambda *a, **kw: {"state": "WAITING_INPUT", "reasons": []})
+    result = s4._plan(app, ACCOUNT, D, N, True)
+    assert len(calls) == expected and calls[-1] <= calls[0] <= 90
+    assert result["requests_this_run"] == 2 * expected
